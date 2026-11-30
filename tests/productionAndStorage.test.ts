@@ -164,6 +164,12 @@ test('Deployment config builds and launches root Express server instead of Pytho
   assert.match(renderYaml, /dockerfilePath:\s*\.\/Dockerfile/);
   assert.match(renderYaml, /dockerContext:\s*\./);
   assert.match(renderYaml, /healthCheckPath:\s*\/health/);
+
+  const deployPagesYml = fs.readFileSync(path.join(ROOT, '.github/workflows/deploy-pages.yml'), 'utf8');
+  assert.match(deployPagesYml, /jobs:\s*\n\s*build:/);
+  assert.match(deployPagesYml, /upload-pages-artifact@v3/);
+  assert.match(deployPagesYml, /deploy:\s*\n\s*needs:\s*build/);
+  assert.match(deployPagesYml, /deploy-pages@v4/);
 });
 
 test('Videos three-dot menu renders via portal and exposes Save to phone, Convert to audio, Favorites, and bulk delete safety notice', () => {
