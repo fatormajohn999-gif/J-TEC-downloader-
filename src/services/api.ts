@@ -368,11 +368,15 @@ export async function probeDevAuthStatus(
         });
         if (healthRes.ok) {
           const healthJson = await healthRes.json();
-          const serviceName = healthJson?.service || '';
-          if (serviceName && serviceName !== 'omnidrop-express') {
+          const serviceName = String(healthJson?.service || '').toLowerCase().trim();
+          const isOmniDropService =
+            !serviceName ||
+            serviceName.startsWith('omnidrop') ||
+            serviceName.includes('downloader');
+          if (!isOmniDropService) {
             lastFailure = {
               kind: 'http_error',
-              message: 'Connected service is not the OmniDrop Express backend (wrong-service or outdated-deployment problem).',
+              message: 'Connected service is not recognized as an OmniDrop backend (wrong-service or outdated-deployment problem).',
             };
             clearTimeout(timeoutId);
             continue;

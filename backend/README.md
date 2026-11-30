@@ -61,18 +61,33 @@ uvicorn main:app --host 0.0.0.0 --port 8000 --reload
 
 ## 📡 API Endpoints
 
-### 1. Health Check
-`GET /health`
+### 1. Health Check & Diagnostics
+`GET /health` and `GET /api/health`
 
 Response:
 ```json
 {
-  "status": "ok"
+  "status": "ok",
+  "service": "omnidrop-backend",
+  "version": "1.2.0",
+  "buildId": "omnidrop-fastapi-prod",
+  "routes": {
+    "health": true,
+    "info": true,
+    "download": true,
+    "speedtest": true,
+    "devStatus": true
+  },
+  "devAuth": {
+    "mounted": true,
+    "routes": ["/api/dev", "/dev"],
+    "configured": true
+  }
 }
 ```
 
 ### 2. Video Inspection
-`POST /info`
+`POST /info` and `POST /api/info`
 
 Headers:
 - `Content-Type: application/json`
@@ -99,7 +114,7 @@ Response:
 ```
 
 ### 3. Video Download
-`POST /download`
+`POST /download` and `POST /api/download`
 
 Body:
 ```json
@@ -111,3 +126,73 @@ Body:
 
 Response:
 - Binary video file stream (`video/mp4` or `audio/mpeg`) with `Content-Disposition: attachment; filename="..."`.
+
+---
+
+## 🔐 Developer Authentication Setup (FastAPI / Render)
+
+The FastAPI backend includes full, production-grade developer authentication (`backend/dev_auth.py`) compatible with the OmniDrop Android app and Web clients. It provides:
+- Scrypt password verification with timing-safe comparison.
+- RFC 6238 TOTP (30s step, 6 digits, +/-1 step window) with replay protection.
+- AES-256-GCM encrypted persistence (`v1:<iv>:<tag>:<cipher>`).
+- 8 single-use cryptographically random recovery codes (Scrypt hashed).
+- 72-hour non-sliding cryptographically signed sessions.
+- In-memory rate limiting with automated lockouts.
+- Strict owner authorization (`fatormajohn999@gmail.com`).
+
+### Environment Variables for Developer Authentication
+Configure these on your Render Web Service under **Environment**:
+
+| Variable | Description |
+|---|---|
+| `DEV_OWNER_EMAIL` | Owner email (`fatormajohn999@gmail.com`) |
+| `DEV_PASSWORD_HASH` | Scrypt password hash (`scrypt$N=16384,r=8,p=1$salt$hash`) |
+| `DEV_ENCRYPTION_KEY` | 32-byte hexadecimal or base64 key for AES-256-GCM |
+| `DEV_SESSION_SECRET` | Secret key for signing session tokens (HMAC-SHA256) |
+| `DEV_TOTP_SECRET` | *(Optional)* Pre-seeded Base32 TOTP secret |
+| `DEV_AUTH_STORE_FILE` | *(Optional)* Path to store state file (defaults to `/tmp/omnidrop_dev_auth_state.json`) |
+
+---
+
+## 📦 Deployment to `J-TEC-Downloader-backend-` Repository
+
+If your Render deployment pulls directly from the separate GitHub repository `J-TEC-Downloader-backend-`:
+
+1. **Copy `dev_auth.py`**:
+   - Copy `backend/dev_auth.py` into your repository at `app/api/dev_auth.py` (or `app/dev_auth.py`).
+
+2. **Update `requirements.txt`**:
+   - Add the following dependencies:
+     ```text
+     cryptography>=43.0.0
+     qrcode>=7.4.2
+     ```
+
+3. **Mount Router in `app/main.py`**:
+   ```python
+   from app.api.dev_auth import dev_auth_router, cfg as dev_auth_cfg
+
+   # Inside app initialization:
+   app.include_router(dev_auth_router, prefix="/api/dev")
+   app.include_router(dev_auth_router, prefix="/dev")
+   ```
+
+4. **Add Route Aliases in `app/main.py`**:
+   Ensure `/api/health`, `/api/info`, and `/api/download` are mounted as aliases alongside the root paths so both frontend and Android app endpoints succeed:
+   ```python
+   @app.get("/health")
+   @app.get("/api/health")
+   def health_check():
+       return {
+           "status": "ok",
+           "service": "omnidrop-backend",
+           "devAuth": {
+               "mounted": True,
+               "routes": ["/api/dev", "/dev"],
+               "configured": bool(dev_auth_cfg.ready)
+           }
+       }
+   ```
+
+5. **Commit & Push to GitHub**:
+   Push the changes to `J-TEC-Downloader-backend-`. Render will automatically redeploy the web service with both download engine and developer authentication fully functional.

@@ -18,6 +18,15 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 import yt_dlp
 
+try:
+    from dev_auth import dev_auth_router, cfg as dev_auth_cfg
+except ImportError:
+    try:
+        from .dev_auth import dev_auth_router, cfg as dev_auth_cfg
+    except ImportError:
+        dev_auth_router = None
+        dev_auth_cfg = None
+
 app = FastAPI(title="OmniDrop Video & Photo Downloader API", version="1.2.0")
 
 # CORS middleware allowing all origins
@@ -28,6 +37,11 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Mount developer authentication endpoints under both canonical /api/dev and /dev
+if dev_auth_router is not None:
+    app.include_router(dev_auth_router, prefix="/api/dev")
+    app.include_router(dev_auth_router, prefix="/dev")
 
 APP_API_KEY = os.getenv("APP_API_KEY", "").strip()
 TEMP_DOWNLOAD_DIR = "/tmp/omnidrop_downloads"
@@ -400,10 +414,29 @@ def download_gallery_photos(target_url: str, title: str) -> Tuple[str, str, str]
         raise HTTPException(status_code=400, detail="Could not get the photos from this post.")
 
 @app.get("/health")
+@app.get("/api/health")
 def health_check():
-    return {"status": "ok"}
+    return {
+        "status": "ok",
+        "service": "omnidrop-backend",
+        "version": "1.2.0",
+        "buildId": "omnidrop-fastapi-prod",
+        "routes": {
+            "health": True,
+            "info": True,
+            "download": True,
+            "speedtest": True,
+            "devStatus": bool(dev_auth_router is not None),
+        },
+        "devAuth": {
+            "mounted": bool(dev_auth_router is not None),
+            "routes": ["/api/dev", "/dev"],
+            "configured": bool(dev_auth_cfg and dev_auth_cfg.ready),
+        },
+    }
 
 @app.get("/speedtest", dependencies=[Depends(verify_api_key)])
+@app.get("/api/speedtest", dependencies=[Depends(verify_api_key)])
 async def speedtest(size: int = Query(default=2000000, ge=1)):
     capped_size = min(size, 5_000_000)
 
@@ -426,6 +459,7 @@ async def speedtest(size: int = Query(default=2000000, ge=1)):
     )
 
 @app.post("/info", dependencies=[Depends(verify_api_key)])
+@app.post("/api/info", dependencies=[Depends(verify_api_key)])
 async def get_video_info(payload: InfoRequest):
     url = validate_url(payload.url)
     loop = asyncio.get_running_loop()
@@ -570,6 +604,7 @@ async def get_video_info(payload: InfoRequest):
     }
 
 @app.post("/download", dependencies=[Depends(verify_api_key)])
+@app.post("/api/download", dependencies=[Depends(verify_api_key)])
 async def download_media(payload: DownloadRequest, background_tasks: BackgroundTasks):
     url = validate_url(payload.url)
     quality = (payload.quality or "best").lower().strip()
