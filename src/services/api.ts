@@ -332,17 +332,64 @@ export async function probeDevAuthStatus(
 
   for (const candidate of candidates) {
     const baseClean = candidate.baseUrl ? candidate.baseUrl.replace(/\/api\/*$/, '') : '';
-    const endpointUrl = baseClean ? `${baseClean}/api/dev/status` : '/api/dev/status';
+    const healthUrl = baseClean ? `${baseClean}/health` : '/health';
+    const apiStatusUrl = baseClean ? `${baseClean}/api/dev/status` : '/api/dev/status';
+    const devStatusUrl = baseClean ? `${baseClean}/dev/status` : '/dev/status';
+
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
-      const res = await fetchFn(endpointUrl, {
+      let devAuthMountedReported = true;
+      try {
+        const healthRes = await fetchFn(healthUrl, {
+          method: 'GET',
+          credentials: isNative ? 'omit' : 'include',
+          cache: 'no-store',
+          signal: controller.signal,
+        });
+        if (healthRes.ok) {
+          const healthJson = await healthRes.json();
+          const serviceName = healthJson?.service || '';
+          if (serviceName && serviceName !== 'omnidrop-express') {
+            lastFailure = {
+              kind: 'http_error',
+              message: 'Connected service is not the OmniDrop Express backend (wrong-service or outdated-deployment problem).',
+            };
+            clearTimeout(timeoutId);
+            continue;
+          }
+          if (healthJson?.devAuth && typeof healthJson.devAuth.mounted === 'boolean') {
+            devAuthMountedReported = healthJson.devAuth.mounted;
+          }
+        }
+      } catch {}
+
+      if (!devAuthMountedReported) {
+        lastFailure = {
+          kind: 'http_error',
+          message: 'Connected service reports developer routes are not mounted (outdated deployment).',
+        };
+        clearTimeout(timeoutId);
+        continue;
+      }
+
+      let res = await fetchFn(apiStatusUrl, {
         method: 'GET',
         credentials: isNative ? 'omit' : 'include',
         cache: 'no-store',
         signal: controller.signal,
       });
+
+      if (res.status === 404) {
+        res = await fetchFn(devStatusUrl, {
+          method: 'GET',
+          credentials: isNative ? 'omit' : 'include',
+          cache: 'no-store',
+          signal: controller.signal,
+        });
+      }
+
       clearTimeout(timeoutId);
 
       if (!res.ok) {
@@ -351,7 +398,7 @@ export async function probeDevAuthStatus(
           httpStatus: res.status,
           message:
             res.status === 404
-              ? 'Developer authentication endpoint was not found on the server (HTTP 404).'
+              ? 'Developer authentication endpoints (/api/dev/status and /dev/status) returned HTTP 404 (wrong service or outdated backend deployment).'
               : res.status >= 500
               ? `Authentication server is temporarily unavailable (HTTP ${res.status}).`
               : `Authentication server rejected the status check (HTTP ${res.status}).`,

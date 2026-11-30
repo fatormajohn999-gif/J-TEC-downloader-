@@ -91,6 +91,8 @@ const handleHealth = (_req: Request, res: Response) => {
   res.json({
     status: 'ok',
     service: 'omnidrop-express',
+    version: '1.0.0',
+    buildId: 'omnidrop-prod-mjs',
     timestamp: new Date().toISOString(),
     routes: {
       health: true,
@@ -101,6 +103,7 @@ const handleHealth = (_req: Request, res: Response) => {
     },
     devAuth: {
       mounted: true,
+      routes: ['/api/dev', '/dev'],
       configured: devAuth.validation.ready,
     },
   });
