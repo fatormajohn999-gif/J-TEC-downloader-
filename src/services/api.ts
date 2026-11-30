@@ -98,19 +98,25 @@ export interface ServerTarget {
   apiKey: string;
 }
 
-export function buildCandidateServers(settings: AppSettings): ServerTarget[] {
+export function buildCandidateServers(
+  settings: AppSettings,
+  options?: { isNative?: boolean; stickyActive?: 'primary' | 'backup' }
+): ServerTarget[] {
+  const isNative = options?.isNative ?? Capacitor.isNativePlatform();
   const primaryBase = cleanBackendUrl(settings.backendUrl || '');
   const backupBase = cleanBackendUrl(settings.backupBackendUrl || '');
   const autoSwitch = settings.autoSwitchToBackup ?? true;
+  const hasPrimary = Boolean(primaryBase);
+  const hasBackup = Boolean(backupBase) && (autoSwitch || !hasPrimary);
 
-  const primaryTarget: ServerTarget | null = primaryBase || !Capacitor.isNativePlatform()
+  const primaryTarget: ServerTarget | null = hasPrimary || !isNative
     ? { role: 'primary', baseUrl: primaryBase, apiKey: (settings.apiKey || '').trim() }
     : null;
-  const backupTarget: ServerTarget | null = autoSwitch && backupBase
+  const backupTarget: ServerTarget | null = hasBackup
     ? { role: 'backup', baseUrl: backupBase, apiKey: (settings.backupApiKey || '').trim() }
     : null;
 
-  const active = getStickyActiveServer(settings);
+  const active = options?.stickyActive ?? getStickyActiveServer(settings);
   if (active === 'backup' && backupTarget) {
     return primaryTarget ? [backupTarget, primaryTarget] : [backupTarget];
   }
@@ -300,7 +306,7 @@ export async function probeDevAuthStatus(
   options?: {
     isNative?: boolean;
     stickyActive?: 'primary' | 'backup';
-    candidates?: AuthServerCandidate[];
+    candidates?: Array<ServerTarget | AuthServerCandidate>;
     fetchImpl?: typeof fetch;
     timeoutMs?: number;
     online?: boolean;
@@ -309,14 +315,20 @@ export async function probeDevAuthStatus(
   const isNative = options?.isNative ?? Capacitor.isNativePlatform();
   const fetchFn = options?.fetchImpl ?? fetch;
   const timeoutMs = options?.timeoutMs ?? 15000;
-  const candidates =
+  const rawCandidates =
     options?.candidates ??
-    getAuthServerCandidates(settings, {
+    buildCandidateServers(settings, {
       isNative,
       stickyActive: options?.stickyActive,
     });
 
-  if (candidates.length === 0) {
+  const targets: ServerTarget[] = rawCandidates.map((c) => ({
+    role: c.role,
+    baseUrl: c.baseUrl,
+    apiKey: (c as ServerTarget).apiKey || (c.role === 'backup' ? (settings.backupApiKey || '') : (settings.apiKey || '')),
+  }));
+
+  if (targets.length === 0) {
     return {
       ok: false,
       kind: 'missing_config',
@@ -330,11 +342,16 @@ export async function probeDevAuthStatus(
     message: string;
   } | null = null;
 
-  for (const candidate of candidates) {
-    const baseClean = candidate.baseUrl ? candidate.baseUrl.replace(/\/api\/*$/, '') : '';
+  for (const target of targets) {
+    const baseClean = target.baseUrl ? target.baseUrl.replace(/\/api\/*$/, '') : '';
     const healthUrl = baseClean ? `${baseClean}/health` : '/health';
     const apiStatusUrl = baseClean ? `${baseClean}/api/dev/status` : '/api/dev/status';
     const devStatusUrl = baseClean ? `${baseClean}/dev/status` : '/dev/status';
+
+    const headers: Record<string, string> = {};
+    if (target.apiKey) {
+      headers['x-api-key'] = target.apiKey;
+    }
 
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
@@ -344,6 +361,7 @@ export async function probeDevAuthStatus(
       try {
         const healthRes = await fetchFn(healthUrl, {
           method: 'GET',
+          headers,
           credentials: isNative ? 'omit' : 'include',
           cache: 'no-store',
           signal: controller.signal,
@@ -376,6 +394,7 @@ export async function probeDevAuthStatus(
 
       let res = await fetchFn(apiStatusUrl, {
         method: 'GET',
+        headers,
         credentials: isNative ? 'omit' : 'include',
         cache: 'no-store',
         signal: controller.signal,
@@ -384,6 +403,7 @@ export async function probeDevAuthStatus(
       if (res.status === 404) {
         res = await fetchFn(devStatusUrl, {
           method: 'GET',
+          headers,
           credentials: isNative ? 'omit' : 'include',
           cache: 'no-store',
           signal: controller.signal,
@@ -433,8 +453,8 @@ export async function probeDevAuthStatus(
 
       return {
         ok: true,
-        baseUrl: candidate.baseUrl,
-        role: candidate.role,
+        baseUrl: target.baseUrl,
+        role: target.role,
         status: parsed as DevAuthStatusData,
       };
     } catch (err: any) {

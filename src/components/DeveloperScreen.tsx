@@ -25,6 +25,8 @@ import { Capacitor } from '@capacitor/core';
 import { AppSettings, ServerHealthProbe, SpeedTestResult } from '../types';
 import {
   AuthServerCandidate,
+  ServerTarget,
+  buildCandidateServers,
   checkServerHealth,
   DevAuthProbeErrorKind,
   getAuthServerCandidates,
@@ -136,13 +138,16 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
   const nativeBearerRef = useRef<string | null>(null);
   const resolvedAuthBaseRef = useRef<string | null>(null);
   const effectiveSettingsRef = useRef<AppSettings>(settings);
-  const effectiveCandidatesRef = useRef<AuthServerCandidate[] | null>(null);
+  const effectiveTargetsRef = useRef<ServerTarget[] | null>(null);
   const effectiveStickyRef = useRef<'primary' | 'backup'>('primary');
 
   const resolveEffectiveSettings = useCallback(async (): Promise<ResolvedAuthoritativeServerConfig> => {
     const resolved = await resolveAuthoritativeServerConfig(settings, { isNative });
     effectiveSettingsRef.current = resolved.settings;
-    effectiveCandidatesRef.current = resolved.candidates;
+    effectiveTargetsRef.current = buildCandidateServers(resolved.settings, {
+      isNative,
+      stickyActive: resolved.stickyActive,
+    });
     effectiveStickyRef.current = resolved.stickyActive;
     return resolved;
   }, [isNative, settings]);
@@ -150,7 +155,7 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
   const devFetch = useCallback(
     async (endpoint: string, init: RequestInit = {}) => {
       const method = (init.method || 'GET').toUpperCase();
-      const buildHeaders = () => {
+      const buildHeaders = (target: ServerTarget) => {
         const headers = new Headers(init.headers || {});
         if (method !== 'GET' && method !== 'HEAD') {
           headers.set('X-Requested-With', 'OmniDrop');
@@ -161,65 +166,65 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
         if (isNative && nativeBearerRef.current) {
           headers.set('Authorization', `Bearer ${nativeBearerRef.current}`);
         }
+        if (target.apiKey && !headers.has('x-api-key')) {
+          headers.set('x-api-key', target.apiKey);
+        }
         return headers;
       };
 
-      if (effectiveCandidatesRef.current === null) {
+      if (effectiveTargetsRef.current === null) {
         await resolveEffectiveSettings();
       }
 
-      const candidates =
-        effectiveCandidatesRef.current && effectiveCandidatesRef.current.length > 0
-          ? effectiveCandidatesRef.current
-          : getAuthServerCandidates(effectiveSettingsRef.current, {
-              isNative,
-              stickyActive: effectiveStickyRef.current,
-            });
+      const targets =
+        effectiveTargetsRef.current && effectiveTargetsRef.current.length > 0
+          ? effectiveTargetsRef.current
+          : buildCandidateServers(effectiveSettingsRef.current);
 
-      const orderedCandidates: AuthServerCandidate[] = [];
+      const orderedTargets: ServerTarget[] = [];
       if (resolvedAuthBaseRef.current !== null) {
-        const matched = candidates.find((c) => c.baseUrl === resolvedAuthBaseRef.current);
-        orderedCandidates.push(
-          matched ?? { role: 'primary', baseUrl: resolvedAuthBaseRef.current }
+        const matched = targets.find((c) => c.baseUrl === resolvedAuthBaseRef.current);
+        orderedTargets.push(
+          matched ?? { role: 'primary', baseUrl: resolvedAuthBaseRef.current, apiKey: '' }
         );
       }
-      for (const c of candidates) {
-        if (!orderedCandidates.some((item) => item.baseUrl === c.baseUrl)) {
-          orderedCandidates.push(c);
+      for (const c of targets) {
+        if (!orderedTargets.some((item) => item.baseUrl === c.baseUrl)) {
+          orderedTargets.push(c);
         }
       }
-      if (orderedCandidates.length === 0 && !isNative) {
-        orderedCandidates.push({ role: 'primary', baseUrl: '' });
+      if (orderedTargets.length === 0 && !isNative) {
+        orderedTargets.push({ role: 'primary', baseUrl: '', apiKey: '' });
       }
-      if (orderedCandidates.length === 0) {
+      if (orderedTargets.length === 0) {
         throw new Error('MISSING_CONFIG');
       }
 
       let lastErr: unknown = null;
       let lastRes: globalThis.Response | null = null;
 
-      for (let i = 0; i < orderedCandidates.length; i++) {
-        const candidate = orderedCandidates[i];
+      for (let i = 0; i < orderedTargets.length; i++) {
+        const target = orderedTargets[i];
         try {
-          const baseClean = candidate.baseUrl ? candidate.baseUrl.replace(/\/api\/*$/, '') : '';
+          const baseClean = target.baseUrl ? target.baseUrl.replace(/\/api\/*$/, '') : '';
           const cleanEndpoint = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
           const requestUrl = baseClean ? `${baseClean}${cleanEndpoint}` : cleanEndpoint;
           const res = await fetch(requestUrl, {
             ...init,
-            headers: buildHeaders(),
+            headers: buildHeaders(target),
             credentials: isNative ? 'omit' : 'include',
           });
           // If current server returned 404/502/503/504 and a backup candidate exists, try next candidate
           if (
             (res.status === 404 || res.status === 502 || res.status === 503 || res.status === 504) &&
-            i < orderedCandidates.length - 1
+            i < orderedTargets.length - 1
           ) {
             lastRes = res;
             continue;
           }
-          resolvedAuthBaseRef.current = candidate.baseUrl;
+          resolvedAuthBaseRef.current = target.baseUrl;
           if (
-            candidate.role === 'backup' &&
+            target.role === 'backup' &&
             (effectiveSettingsRef.current.autoSwitchToBackup ?? true)
           ) {
             setStickyActiveServer('backup');
@@ -396,7 +401,7 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
       setRecoveryCodeInput('');
       setUseRecoveryMode(false);
       resolvedAuthBaseRef.current = null;
-      effectiveCandidatesRef.current = null;
+      effectiveTargetsRef.current = null;
 
       try {
         if (isNative) {
@@ -858,7 +863,7 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
       ...overrides,
     };
     effectiveSettingsRef.current = updated;
-    effectiveCandidatesRef.current = null;
+    effectiveTargetsRef.current = null;
     resolvedAuthBaseRef.current = null;
     onUpdateSettings(updated);
   };
