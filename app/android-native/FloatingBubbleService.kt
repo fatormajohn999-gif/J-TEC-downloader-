@@ -44,6 +44,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
 import android.view.animation.LinearInterpolator
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -268,6 +269,7 @@ class FloatingBubbleService : Service() {
     private var queueStatusText: TextView? = null
     private var pingGraphView: PingGraphView? = null
     private var todayStatsText: TextView? = null
+    private var autoDownloadSwitchTrack: FrameLayout? = null
     private var autoDownloadToggleLed: View? = null
     private var autoDownloadToggleText: TextView? = null
 
@@ -370,7 +372,7 @@ class FloatingBubbleService : Service() {
             if (!isDownloading || !isWaitingForBytes || isDownloadCancelled || isServiceDestroyed) return
             val elapsedSec = ((System.currentTimeMillis() - downloadWaitStartedAt) / 1000L).coerceAtLeast(1L)
             val override = wakeRetryStatusText
-            progressStatusText?.text = if (override != null) override else "CONNECTING... ${elapsedSec}s"
+            progressStatusText?.text = if (override != null) override else "Connecting... ${elapsedSec}s"
             mainHandler.postDelayed(this, 1000L)
         }
     }
@@ -1038,8 +1040,14 @@ class FloatingBubbleService : Service() {
     }
 
     // -------------------------------------------------------------------------
-    // 2. ROBOTIC MACHINE GLASS PANEL OVERLAY
+    // 2. GAMING-STYLE TRANSLUCENT CHARCOAL OVERLAY PANEL
     // -------------------------------------------------------------------------
+    private fun applyTabularDigits(tv: TextView) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            tv.fontFeatureSettings = "tnum"
+        }
+    }
+
     private fun initPanelOverlay() {
         val density = resources.displayMetrics.density
         val screenWidth = resources.displayMetrics.widthPixels
@@ -1074,7 +1082,7 @@ class FloatingBubbleService : Service() {
         }
 
         val card = MachineCardView(this).apply {
-            this.setPadding((16 * density).toInt(), (14 * density).toInt(), (16 * density).toInt(), (14 * density).toInt())
+            this.setPadding((14 * density).toInt(), (13 * density).toInt(), (14 * density).toInt(), (14 * density).toInt())
         }
         panelMachineCard = card
 
@@ -1109,6 +1117,10 @@ class FloatingBubbleService : Service() {
     }
 
     private fun buildMachineContent(card: MachineCardView, density: Float) {
+        val displayFont = Typeface.create("sans-serif-medium", Typeface.BOLD)
+        val mediumFont = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        val bodyFont = Typeface.create("sans-serif", Typeface.NORMAL)
+
         val rootScroll = ScrollView(this).apply {
             this.isVerticalScrollBarEnabled = false
             this.overScrollMode = View.OVER_SCROLL_NEVER
@@ -1119,114 +1131,171 @@ class FloatingBubbleService : Service() {
         rootScroll.addView(content)
         card.addView(rootScroll)
 
-        // --- 1. MACHINED HEADER ROW ---
+        // --- 1. GAMING OVERLAY HEADER BAR ---
         val header = LinearLayout(this).apply {
             this.orientation = LinearLayout.HORIZONTAL
             this.gravity = Gravity.CENTER_VERTICAL
-            this.setPadding(0, 0, 0, (6 * density).toInt())
+            this.setPadding(0, 0, 0, (10 * density).toInt())
         }
 
-        val emblem = TextView(this).apply {
-            this.text = "⚡"
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            this.setPadding((4 * density).toInt(), 0, (6 * density).toInt(), 0)
+        val brandBadge = FrameLayout(this).apply {
+            val blp = LinearLayout.LayoutParams((26 * density).toInt(), (26 * density).toInt()).apply {
+                this.rightMargin = (8 * density).toInt()
+            }
+            this.layoutParams = blp
+            this.background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(Color.parseColor("#FF6D38"), Color.parseColor("#E64A19"))
+            ).apply {
+                this.shape = GradientDrawable.RECTANGLE
+                this.cornerRadius = 8 * density
+                this.setStroke((1 * density).toInt(), Color.parseColor("#55FFFFFF"))
+            }
+            val bolt = TextView(this@FloatingBubbleService).apply {
+                this.text = "⚡"
+                this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                this.setTextColor(Color.WHITE)
+                this.gravity = Gravity.CENTER
+                this.includeFontPadding = false
+                this.layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+            }
+            this.addView(bolt)
         }
+
+        val titleCol = LinearLayout(this).apply {
+            this.orientation = LinearLayout.HORIZONTAL
+            this.gravity = Gravity.CENTER_VERTICAL
+            this.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
         val titleTv = TextView(this).apply {
-            this.text = "OMNIDROP"
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            this.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            this.setTextColor(Color.parseColor("#E0F2FE"))
-            this.letterSpacing = 0.12f
+            this.text = "OmniDrop"
+            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
+            this.typeface = displayFont
+            this.setTextColor(Color.parseColor("#F8FAFC"))
+            this.letterSpacing = 0.01f
             this.setSingleLine(true)
             this.maxLines = 1
             this.ellipsize = TextUtils.TruncateAt.END
             this.includeFontPadding = false
-            val tlp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            val tlp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                this.rightMargin = (8 * density).toInt()
+            }
             this.layoutParams = tlp
         }
-        header.addView(emblem)
-        header.addView(titleTv)
 
-        // Compact Mode Chevron Toggle Key ("▾" / "▴")
-        val compactBtn = createMechanicalButton(
-            text = if (isCompactMode) "▾" else "▴",
-            density = density,
-            isCompact = true,
-            onClick = {
-                isCompactMode = !isCompactMode
-                prefs?.edit()?.apply {
-                    this.putBoolean(PREF_PANEL_COMPACT, isCompactMode)
-                    this.apply()
-                }
-                applyCompactModeUI()
-            }
-        ) as TextView
-        compactBtn.apply {
-            val clp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                this.rightMargin = (6 * density).toInt()
-            }
-            this.layoutParams = clp
-        }
-        compactToggleBtn = compactBtn
-        header.addView(compactBtn)
-
-        // Close Mechanical Key "✕"
-        val closeBtn = createMechanicalButton(
-            text = "✕",
-            density = density,
-            isCompact = true,
-            onClick = { closePanel() }
-        )
-        header.addView(closeBtn)
-        content.addView(header)
-
-        // --- 2. SERVER CORE (ALWAYS VISIBLE TOP MODULE) ---
-        val serverCoreCard = LinearLayout(this).apply {
-            this.orientation = LinearLayout.VERTICAL
-            this.setPadding((10 * density).toInt(), (9 * density).toInt(), (10 * density).toInt(), (9 * density).toInt())
-            val shape = GradientDrawable().apply {
-                this.shape = GradientDrawable.RECTANGLE
-                this.cornerRadius = 10 * density
-                this.setColor(Color.parseColor("#0C111B"))
-                this.setStroke((1 * density).toInt(), Color.parseColor("#243147"))
-            }
-            this.background = shape
-            val lp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                this.bottomMargin = (8 * density).toInt()
-            }
-            this.layoutParams = lp
-        }
-
-        val activeServerRow = LinearLayout(this).apply {
+        // Active Server Pill right in the top bar
+        val activeServerPill = LinearLayout(this).apply {
             this.orientation = LinearLayout.HORIZONTAL
             this.gravity = Gravity.CENTER_VERTICAL
-            val alp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                this.bottomMargin = (6 * density).toInt()
+            this.setPadding((7 * density).toInt(), (3 * density).toInt(), (8 * density).toInt(), (3 * density).toInt())
+            this.background = GradientDrawable().apply {
+                this.shape = GradientDrawable.RECTANGLE
+                this.cornerRadius = 999f * density
+                this.setColor(Color.parseColor("#242834"))
+                this.setStroke((1 * density).toInt(), Color.parseColor("#26FFFFFF"))
             }
-            this.layoutParams = alp
         }
         val activeLed = View(this).apply {
-            val dlp = LinearLayout.LayoutParams((7 * density).toInt(), (7 * density).toInt()).apply {
-                this.rightMargin = (6 * density).toInt()
+            val dlp = LinearLayout.LayoutParams((6.5f * density).toInt(), (6.5f * density).toInt()).apply {
+                this.rightMargin = (5 * density).toInt()
             }
             this.layoutParams = dlp
-            this.background = createCircleDrawable(Color.parseColor("#00F0FF"))
+            this.background = createCircleDrawable(Color.parseColor("#FF5722"))
         }
         activeServerLedDot = activeLed
         val activeTv = TextView(this).apply {
-            this.text = "ACTIVE SERVER: PRIMARY"
+            this.text = "PRIMARY"
             this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
-            this.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            this.setTextColor(Color.parseColor("#67E8F9"))
+            this.typeface = displayFont
+            this.letterSpacing = 0.05f
+            this.setTextColor(Color.parseColor("#FF8A65"))
             this.setSingleLine(true)
             this.maxLines = 1
             this.ellipsize = TextUtils.TruncateAt.END
             this.includeFontPadding = false
         }
         activeServerStatusText = activeTv
-        activeServerRow.addView(activeLed)
-        activeServerRow.addView(activeTv)
-        serverCoreCard.addView(activeServerRow)
+        activeServerPill.addView(activeLed)
+        activeServerPill.addView(activeTv)
+
+        titleCol.addView(titleTv)
+        titleCol.addView(activeServerPill)
+
+        header.addView(brandBadge)
+        header.addView(titleCol)
+
+        fun makeHeaderIconControl(label: String, onClick: () -> Unit): TextView {
+            return TextView(this).apply {
+                this.text = label
+                this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                this.typeface = displayFont
+                this.setTextColor(Color.parseColor("#CBD5E1"))
+                this.gravity = Gravity.CENTER
+                this.includeFontPadding = false
+                this.background = GradientDrawable().apply {
+                    this.shape = GradientDrawable.RECTANGLE
+                    this.cornerRadius = 10 * density
+                    this.setColor(Color.parseColor("#222632"))
+                    this.setStroke((1 * density).toInt(), Color.parseColor("#24FFFFFF"))
+                }
+                this.setOnTouchListener { v, event ->
+                    when (event.action) {
+                        MotionEvent.ACTION_DOWN -> {
+                            v.scaleX = 0.92f
+                            v.scaleY = 0.92f
+                        }
+                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                            v.scaleX = 1f
+                            v.scaleY = 1f
+                        }
+                    }
+                    false
+                }
+                this.setOnClickListener { onClick() }
+            }
+        }
+
+        // Expand/Collapse Control
+        val compactBtn = makeHeaderIconControl(if (isCompactMode) "▾" else "▴") {
+            isCompactMode = !isCompactMode
+            prefs?.edit()?.apply {
+                this.putBoolean(PREF_PANEL_COMPACT, isCompactMode)
+                this.apply()
+            }
+            applyCompactModeUI()
+        }.apply {
+            this.contentDescription = "Expand or collapse details"
+            this.layoutParams = LinearLayout.LayoutParams((30 * density).toInt(), (30 * density).toInt()).apply {
+                this.rightMargin = (6 * density).toInt()
+            }
+        }
+        compactToggleBtn = compactBtn
+        header.addView(compactBtn)
+
+        // Close Overlay Control
+        val closeBtn = makeHeaderIconControl("✕") { closePanel() }.apply {
+            this.contentDescription = "Close overlay"
+            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            this.layoutParams = LinearLayout.LayoutParams((30 * density).toInt(), (30 * density).toInt())
+        }
+        header.addView(closeBtn)
+        content.addView(header)
+
+        // --- 2. SERVER CORE CARD (ALWAYS VISIBLE) ---
+        val serverCoreCard = LinearLayout(this).apply {
+            this.orientation = LinearLayout.VERTICAL
+            this.setPadding((12 * density).toInt(), (10 * density).toInt(), (12 * density).toInt(), (10 * density).toInt())
+            this.background = GradientDrawable().apply {
+                this.shape = GradientDrawable.RECTANGLE
+                this.cornerRadius = 15 * density
+                this.setColor(Color.parseColor("#CC1B1F29"))
+                this.setStroke((1 * density).toInt(), Color.parseColor("#22FFFFFF"))
+            }
+            this.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                this.bottomMargin = (9 * density).toInt()
+            }
+        }
 
         val serverCoreTop = LinearLayout(this).apply {
             this.orientation = LinearLayout.HORIZONTAL
@@ -1234,47 +1303,42 @@ class FloatingBubbleService : Service() {
         }
 
         val reactor = ServerReactorView(this).apply {
-            val sizePx = (74 * density).toInt()
-            val rlp = LinearLayout.LayoutParams(sizePx, sizePx).apply {
-                this.rightMargin = (10 * density).toInt()
+            val sizePx = (70 * density).toInt()
+            this.layoutParams = LinearLayout.LayoutParams(sizePx, sizePx).apply {
+                this.rightMargin = (12 * density).toInt()
             }
-            this.layoutParams = rlp
         }
         serverReactorView = reactor
         serverCoreTop.addView(reactor)
 
         val coreInfoCol = LinearLayout(this).apply {
             this.orientation = LinearLayout.VERTICAL
-            val ilp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            this.layoutParams = ilp
+            this.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
 
-        // Line 1: LED + KEEP-ALIVE ON / OFF
+        // Keep-Alive status header line
         val kaStateRow = LinearLayout(this).apply {
             this.orientation = LinearLayout.HORIZONTAL
             this.gravity = Gravity.CENTER_VERTICAL
-            val klp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, (17 * density).toInt())
-            this.layoutParams = klp
+            this.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, (18 * density).toInt())
         }
         val kaLed = View(this).apply {
-            val dlp = LinearLayout.LayoutParams((6 * density).toInt(), (6 * density).toInt()).apply {
+            this.layoutParams = LinearLayout.LayoutParams((7 * density).toInt(), (7 * density).toInt()).apply {
                 this.rightMargin = (6 * density).toInt()
             }
-            this.layoutParams = dlp
             this.background = createCircleDrawable(Color.parseColor("#10B981"))
         }
         keepAliveLedDot = kaLed
         val kaStateTv = TextView(this).apply {
-            this.text = "KEEP-ALIVE ON"
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-            this.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            this.setTextColor(Color.parseColor("#E0F2FE"))
+            this.text = "Keep-Alive ON"
+            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            this.typeface = displayFont
+            this.setTextColor(Color.parseColor("#F8FAFC"))
             this.setSingleLine(true)
             this.maxLines = 1
             this.ellipsize = TextUtils.TruncateAt.END
             this.includeFontPadding = false
-            val tlp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-            this.layoutParams = tlp
+            this.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
         }
         keepAliveStateLabel = kaStateTv
         kaStateRow.addView(kaLed)
@@ -1284,48 +1348,47 @@ class FloatingBubbleService : Service() {
         fun makeCoreMetricLine(defaultText: String, colorHex: String): TextView {
             return TextView(this).apply {
                 this.text = defaultText
-                this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-                this.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+                this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                this.typeface = mediumFont
                 this.setTextColor(Color.parseColor(colorHex))
                 this.setSingleLine(true)
                 this.maxLines = 1
                 this.ellipsize = TextUtils.TruncateAt.END
                 this.includeFontPadding = false
-                val ml = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, (16 * density).toInt()).apply {
+                applyTabularDigits(this)
+                this.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, (16 * density).toInt()).apply {
                     this.topMargin = (2 * density).toInt()
                 }
-                this.layoutParams = ml
             }
         }
 
-        val lastPingTv = makeCoreMetricLine("LAST PING --:-- · --", "#94A3B8")
+        val lastPingTv = makeCoreMetricLine("Last ping --:-- · --", "#9CA3AF")
         keepAliveLastPingLine = lastPingTv
         coreInfoCol.addView(lastPingTv)
 
-        val nextPingTv = makeCoreMetricLine("NEXT PING --:--", "#38BDF8")
+        val nextPingTv = makeCoreMetricLine("Next ping --:--", "#FF8A65")
         keepAliveNextPingLine = nextPingTv
         coreInfoCol.addView(nextPingTv)
 
-        val awakeForTv = makeCoreMetricLine("AWAKE FOR --", "#34D399")
+        val awakeForTv = makeCoreMetricLine("Awake for --", "#34D399")
         keepAliveAwakeForLine = awakeForTv
         coreInfoCol.addView(awakeForTv)
 
         serverCoreTop.addView(coreInfoCol)
         serverCoreCard.addView(serverCoreTop)
 
-        // WAKE NOW Mechanical Key
+        // Sleek Orange Pill Wake Action Button
         val wakeBtn = createMechanicalButton(
-            text = "WAKE NOW",
+            text = "Wake Now",
             density = density,
             isAccent = true,
             isCompact = true,
             onClick = { triggerWakeNowPing() }
         ) as TextView
         wakeBtn.apply {
-            val wlp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                this.topMargin = (8 * density).toInt()
+            this.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, (32 * density).toInt()).apply {
+                this.topMargin = (9 * density).toInt()
             }
-            this.layoutParams = wlp
             this.setSingleLine(true)
             this.maxLines = 1
         }
@@ -1334,35 +1397,38 @@ class FloatingBubbleService : Service() {
 
         content.addView(serverCoreCard)
 
-        // --- 3. CLIPBOARD HINT CHIP (above input) ---
+        // --- 3. CLIPBOARD HINT BANNER ---
         val clipChip = TextView(this).apply {
-            this.text = "LINK DETECTED - tap to download"
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-            this.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            this.setTextColor(Color.parseColor("#67E8F9"))
+            this.text = "Link detected — Tap to download"
+            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            this.typeface = displayFont
+            this.setTextColor(Color.parseColor("#FFAB91"))
             this.gravity = Gravity.CENTER
             this.setSingleLine(true)
             this.maxLines = 1
             this.ellipsize = TextUtils.TruncateAt.END
-            this.setPadding((10 * density).toInt(), (6 * density).toInt(), (10 * density).toInt(), (6 * density).toInt())
+            this.includeFontPadding = false
+            this.setPadding((12 * density).toInt(), (7 * density).toInt(), (12 * density).toInt(), (7 * density).toInt())
             this.visibility = View.GONE
-
-            val shape = GradientDrawable().apply {
+            this.background = GradientDrawable().apply {
                 this.shape = GradientDrawable.RECTANGLE
-                this.cornerRadius = 8 * density
-                this.setColor(Color.parseColor("#082F49"))
-                this.setStroke((1 * density).toInt(), Color.parseColor("#00F0FF"))
+                this.cornerRadius = 11 * density
+                this.setColor(Color.parseColor("#2BFF5722"))
+                this.setStroke((1 * density).toInt(), Color.parseColor("#80FF5722"))
             }
-            this.background = shape
-            val clp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                this.bottomMargin = (6 * density).toInt()
+            this.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                this.bottomMargin = (7 * density).toInt()
             }
-            this.layoutParams = clp
-
             this.setOnTouchListener { v, event ->
                 when (event.action) {
-                    MotionEvent.ACTION_DOWN -> v.translationY = 1.5f * density
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> v.translationY = 0f
+                    MotionEvent.ACTION_DOWN -> {
+                        v.scaleX = 0.98f
+                        v.scaleY = 0.98f
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        v.scaleX = 1f
+                        v.scaleY = 1f
+                    }
                 }
                 false
             }
@@ -1381,77 +1447,85 @@ class FloatingBubbleService : Service() {
         clipboardHintChip = clipChip
         content.addView(clipChip)
 
-        // --- 4. INPUT & ONE SMART KEY + RETRY KEY ---
+        // --- 4. REDESIGNED PASTE-LINK INPUT & ACTION PILL ---
         val inputContainer = LinearLayout(this).apply {
             this.orientation = LinearLayout.HORIZONTAL
             this.gravity = Gravity.CENTER_VERTICAL
-            this.setPadding((10 * density).toInt(), (4 * density).toInt(), (4 * density).toInt(), (4 * density).toInt())
-
-            val shape = GradientDrawable().apply {
+            this.setPadding((12 * density).toInt(), (5 * density).toInt(), (5 * density).toInt(), (5 * density).toInt())
+            this.background = GradientDrawable().apply {
                 this.shape = GradientDrawable.RECTANGLE
-                this.cornerRadius = 10 * density
-                this.setColor(Color.parseColor("#070A10"))
-                this.setStroke((1.5f * density).toInt(), Color.parseColor("#1F2A3E"))
+                this.cornerRadius = 14 * density
+                this.setColor(Color.parseColor("#E6191D26"))
+                this.setStroke((1.2f * density).toInt(), Color.parseColor("#2BFFFFFF"))
             }
-            this.background = shape
         }
 
         val edit = EditText(this).apply {
-            val elp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            this.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                 this.rightMargin = (6 * density).toInt()
             }
-            this.layoutParams = elp
             this.hint = "Paste TikTok, YT, IG, FB link..."
-            this.setHintTextColor(Color.parseColor("#64748B"))
-            this.setTextColor(Color.WHITE)
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            this.setHintTextColor(Color.parseColor("#747D8F"))
+            this.setTextColor(Color.parseColor("#F8FAFC"))
+            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            this.typeface = bodyFont
             this.background = null
+            this.setPadding(0, (4 * density).toInt(), 0, (4 * density).toInt())
             this.setSingleLine(true)
             this.ellipsize = TextUtils.TruncateAt.END
         }
         linkEditText = edit
         inputContainer.addView(edit)
 
-        // RETRY Key (shows beside CLEAR key on failed download)
         val retry = createMechanicalButton(
-            text = "RETRY",
+            text = "Retry",
             density = density,
-            isAccent = true,
             isCompact = true,
             onClick = { handleRetryButtonClick() }
         ).apply {
-            val rlp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                this.rightMargin = (6 * density).toInt()
+            this.background = GradientDrawable().apply {
+                this.shape = GradientDrawable.RECTANGLE
+                this.cornerRadius = 10 * density
+                this.setColor(Color.parseColor("#332210"))
+                this.setStroke((1 * density).toInt(), Color.parseColor("#F59E0B"))
             }
-            this.layoutParams = rlp
+            this.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, (32 * density).toInt()).apply {
+                this.rightMargin = (5 * density).toInt()
+            }
             this.visibility = View.GONE
         }
         retryBtn = retry
         inputContainer.addView(retry)
 
-        // ONE SMART KEY: Dynamic 3 states: PASTE (cyan), CLEAR (amber), CANCEL (red)
         val smartBtn = TextView(this).apply {
-            this.text = "PASTE"
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            this.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            this.text = "Paste"
+            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            this.typeface = displayFont
             this.setTextColor(Color.WHITE)
             this.gravity = Gravity.CENTER
+            this.includeFontPadding = false
             this.setSingleLine(true)
             this.maxLines = 1
-            this.setPadding((12 * density).toInt(), (7 * density).toInt(), (12 * density).toInt(), (7 * density).toInt())
-
-            val shape = GradientDrawable().apply {
+            this.setPadding((14 * density).toInt(), 0, (14 * density).toInt(), 0)
+            this.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, (32 * density).toInt())
+            this.background = GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                intArrayOf(Color.parseColor("#FF5722"), Color.parseColor("#E64A19"))
+            ).apply {
                 this.shape = GradientDrawable.RECTANGLE
-                this.cornerRadius = 6 * density
-                this.setColor(Color.parseColor("#083344"))
-                this.setStroke((1.5f * density).toInt(), Color.parseColor("#00F0FF"))
+                this.cornerRadius = 10 * density
+                this.setStroke((1 * density).toInt(), Color.parseColor("#44FFFFFF"))
             }
-            this.background = shape
-
             this.setOnTouchListener { v, event ->
                 when (event.action) {
-                    MotionEvent.ACTION_DOWN -> v.translationY = 2 * density
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> v.translationY = 0f
+                    MotionEvent.ACTION_DOWN -> {
+                        v.scaleX = 0.95f
+                        v.scaleY = 0.95f
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        v.scaleX = 1f
+                        v.scaleY = 1f
+                    }
                 }
                 false
             }
@@ -1460,11 +1534,10 @@ class FloatingBubbleService : Service() {
         smartKeyBtn = smartBtn
         inputContainer.addView(smartBtn)
 
-        // Optional manual Download button if auto-download is disabled
         val dlBtn = createMechanicalButton(
-            text = "DL",
+            text = "Get",
             density = density,
-            isGreen = true,
+            isAccent = true,
             isCompact = true,
             onClick = {
                 val url = linkEditText?.text?.toString()?.trim()
@@ -1473,10 +1546,9 @@ class FloatingBubbleService : Service() {
                 }
             }
         ).apply {
-            val dlp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                this.leftMargin = (6 * density).toInt()
+            this.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, (32 * density).toInt()).apply {
+                this.leftMargin = (5 * density).toInt()
             }
-            this.layoutParams = dlp
             this.visibility = if (autoDownloadEnabled) View.GONE else View.VISIBLE
         }
         manualDownloadBtn = dlBtn
@@ -1504,23 +1576,20 @@ class FloatingBubbleService : Service() {
             }
         })
 
-        // --- 5. PROGRESS & STATUS AREA (Segmented LED Bar) ---
+        // --- 5. ANIMATED DOWNLOAD PROGRESS CARD ---
         val progLayout = LinearLayout(this).apply {
             this.orientation = LinearLayout.VERTICAL
             this.visibility = View.GONE
-            val plp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                this.topMargin = (8 * density).toInt()
+            this.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                this.topMargin = (9 * density).toInt()
             }
-            this.layoutParams = plp
-            this.setPadding((10 * density).toInt(), (8 * density).toInt(), (10 * density).toInt(), (8 * density).toInt())
-
-            val shape = GradientDrawable().apply {
+            this.setPadding((12 * density).toInt(), (10 * density).toInt(), (12 * density).toInt(), (10 * density).toInt())
+            this.background = GradientDrawable().apply {
                 this.shape = GradientDrawable.RECTANGLE
-                this.cornerRadius = 8 * density
-                this.setColor(Color.parseColor("#090D14"))
-                this.setStroke((1 * density).toInt(), Color.parseColor("#1E293B"))
+                this.cornerRadius = 14 * density
+                this.setColor(Color.parseColor("#CC1B1F29"))
+                this.setStroke((1 * density).toInt(), Color.parseColor("#26FFFFFF"))
             }
-            this.background = shape
         }
         progressContainer = progLayout
 
@@ -1529,26 +1598,28 @@ class FloatingBubbleService : Service() {
             this.gravity = Gravity.CENTER_VERTICAL
         }
         val statusTv = TextView(this).apply {
-            this.text = "Initializing..."
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            this.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.NORMAL)
-            this.setTextColor(Color.parseColor("#E0F2FE"))
+            this.text = "Connecting..."
+            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            this.typeface = mediumFont
+            this.setTextColor(Color.parseColor("#F1F5F9"))
             this.setSingleLine(true)
             this.maxLines = 1
             this.ellipsize = TextUtils.TruncateAt.END
-            val slp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                this.rightMargin = (6 * density).toInt()
+            this.includeFontPadding = false
+            this.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                this.rightMargin = (8 * density).toInt()
             }
-            this.layoutParams = slp
         }
         progressStatusText = statusTv
         val speedProgTv = TextView(this).apply {
             this.text = ""
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            this.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            this.setTextColor(Color.parseColor("#00F0FF"))
+            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            this.typeface = displayFont
+            this.setTextColor(Color.parseColor("#FF8A65"))
             this.setSingleLine(true)
             this.maxLines = 1
+            this.includeFontPadding = false
+            applyTabularDigits(this)
         }
         progressSpeedText = speedProgTv
         progHeader.addView(statusTv)
@@ -1556,11 +1627,10 @@ class FloatingBubbleService : Service() {
         progLayout.addView(progHeader)
 
         val segBar = SegmentedProgressBar(this).apply {
-            val sblp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, (10 * density).toInt()).apply {
-                this.topMargin = (6 * density).toInt()
-                this.bottomMargin = (6 * density).toInt()
+            this.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, (8 * density).toInt()).apply {
+                this.topMargin = (8 * density).toInt()
+                this.bottomMargin = (4 * density).toInt()
             }
-            this.layoutParams = sblp
         }
         segmentedProgressBar = segBar
         progLayout.addView(segBar)
@@ -1569,23 +1639,32 @@ class FloatingBubbleService : Service() {
             this.orientation = LinearLayout.HORIZONTAL
             this.gravity = Gravity.END
             this.visibility = View.GONE
+            this.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                this.topMargin = (6 * density).toInt()
+            }
         }
         finishedActionsLayout = finishedRow
 
         val openBtn = createMechanicalButton(
-            text = "OPEN VIDEO",
+            text = "Open Video",
             density = density,
-            isGreen = true,
+            isAccent = true,
+            isCompact = true,
             onClick = { openFinishedVideo() }
         )
         val dismissBtn = createMechanicalButton(
-            text = "CLOSE",
+            text = "Dismiss",
             density = density,
+            isCompact = true,
             onClick = {
                 progressContainer?.visibility = View.GONE
                 finishedActionsLayout?.visibility = View.GONE
             }
-        )
+        ).apply {
+            this.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                this.leftMargin = (6 * density).toInt()
+            }
+        }
         finishedRow.addView(openBtn)
         finishedRow.addView(dismissBtn)
         progLayout.addView(finishedRow)
@@ -1596,217 +1675,252 @@ class FloatingBubbleService : Service() {
         val bodyContainer = LinearLayout(this).apply {
             this.orientation = LinearLayout.VERTICAL
             this.visibility = if (isCompactMode) View.GONE else View.VISIBLE
-            val blp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                this.topMargin = (8 * density).toInt()
+            this.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                this.topMargin = (9 * density).toInt()
             }
-            this.layoutParams = blp
         }
         collapsibleBodyContainer = bodyContainer
 
-        // Telemetry + Speed Arc Gauge Card
+        // Speed Gauge + Server/Network/Traffic Mini-Cards Row
         val statusBoard = LinearLayout(this).apply {
             this.orientation = LinearLayout.HORIZONTAL
             this.gravity = Gravity.CENTER_VERTICAL
-            this.setPadding((10 * density).toInt(), (8 * density).toInt(), (10 * density).toInt(), (8 * density).toInt())
-
-            val shape = GradientDrawable().apply {
-                this.shape = GradientDrawable.RECTANGLE
-                this.cornerRadius = 8 * density
-                this.setColor(Color.parseColor("#0F141F"))
-                this.setStroke((1 * density).toInt(), Color.parseColor("#263248"))
-            }
-            this.background = shape
-            val lp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            this.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                 this.bottomMargin = (8 * density).toInt()
             }
-            this.layoutParams = lp
         }
 
-        // Left: Live Download Speed Arc Gauge
-        val arcGauge = SpeedArcGaugeView(this).apply {
-            val glp = LinearLayout.LayoutParams((76 * density).toInt(), (56 * density).toInt()).apply {
-                this.rightMargin = (10 * density).toInt()
+        // Left: Download Speed Card
+        val gaugeCard = FrameLayout(this).apply {
+            this.setPadding((6 * density).toInt(), (8 * density).toInt(), (6 * density).toInt(), (6 * density).toInt())
+            this.background = GradientDrawable().apply {
+                this.shape = GradientDrawable.RECTANGLE
+                this.cornerRadius = 14 * density
+                this.setColor(Color.parseColor("#CC1B1F29"))
+                this.setStroke((1 * density).toInt(), Color.parseColor("#20FFFFFF"))
             }
-            this.layoutParams = glp
+            this.layoutParams = LinearLayout.LayoutParams((88 * density).toInt(), (78 * density).toInt()).apply {
+                this.rightMargin = (8 * density).toInt()
+            }
+        }
+        val arcGauge = SpeedArcGaugeView(this).apply {
+            this.layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
         }
         speedArcGaugeView = arcGauge
-        statusBoard.addView(arcGauge)
+        gaugeCard.addView(arcGauge)
+        statusBoard.addView(gaugeCard)
 
-        // Right: Telemetry Rows (fixed-width single-line slots)
+        // Right: Two Stacked Telemetry Mini-Cards
         val telemetryCol = LinearLayout(this).apply {
             this.orientation = LinearLayout.VERTICAL
-            val tlp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            this.layoutParams = tlp
+            this.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
 
-        val row1 = LinearLayout(this).apply {
+        // Mini-card 1: Server & Network Status
+        val statusPairRow = LinearLayout(this).apply {
+            this.orientation = LinearLayout.HORIZONTAL
+            this.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                this.bottomMargin = (6 * density).toInt()
+            }
+        }
+
+        fun makeMetricTile(marginRightDp: Int): LinearLayout {
+            return LinearLayout(this).apply {
+                this.orientation = LinearLayout.VERTICAL
+                this.setPadding((9 * density).toInt(), (6 * density).toInt(), (9 * density).toInt(), (6 * density).toInt())
+                this.background = GradientDrawable().apply {
+                    this.shape = GradientDrawable.RECTANGLE
+                    this.cornerRadius = 12 * density
+                    this.setColor(Color.parseColor("#CC1B1F29"))
+                    this.setStroke((1 * density).toInt(), Color.parseColor("#1EFFFFFF"))
+                }
+                this.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (marginRightDp > 0) this.rightMargin = (marginRightDp * density).toInt()
+                }
+            }
+        }
+
+        // Server tile
+        val srvTile = makeMetricTile(6)
+        val srvLabelRow = LinearLayout(this).apply {
             this.orientation = LinearLayout.HORIZONTAL
             this.gravity = Gravity.CENTER_VERTICAL
-            val rlp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, (18 * density).toInt())
-            this.layoutParams = rlp
         }
-
         val sLed = View(this).apply {
-            val dlp = LinearLayout.LayoutParams((6 * density).toInt(), (6 * density).toInt()).apply {
-                this.rightMargin = (4 * density).toInt()
+            this.layoutParams = LinearLayout.LayoutParams((6 * density).toInt(), (6 * density).toInt()).apply {
+                this.rightMargin = (5 * density).toInt()
             }
-            this.layoutParams = dlp
             this.background = createCircleDrawable(Color.parseColor("#EF4444"))
         }
         serverLedDot = sLed
         val sLabel = TextView(this).apply {
-            this.text = "SRV "
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
-            this.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            this.setTextColor(Color.parseColor("#64748B"))
+            this.text = "SERVER"
+            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.5f)
+            this.typeface = displayFont
+            this.letterSpacing = 0.06f
+            this.setTextColor(Color.parseColor("#9CA3AF"))
             this.setSingleLine(true)
+            this.includeFontPadding = false
         }
+        srvLabelRow.addView(sLed)
+        srvLabelRow.addView(sLabel)
         val sVal = TextView(this).apply {
             this.text = "OFF"
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-            this.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            this.setTextColor(Color.parseColor("#00F0FF"))
+            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            this.typeface = displayFont
+            this.setTextColor(Color.parseColor("#F8FAFC"))
             this.setSingleLine(true)
             this.maxLines = 1
-            val vlp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            this.layoutParams = vlp
+            this.ellipsize = TextUtils.TruncateAt.END
+            this.includeFontPadding = false
+            applyTabularDigits(this)
+            this.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                this.topMargin = (2 * density).toInt()
+            }
         }
         serverStatusText = sVal
-        row1.addView(sLed)
-        row1.addView(sLabel)
-        row1.addView(sVal)
+        srvTile.addView(srvLabelRow)
+        srvTile.addView(sVal)
+        statusPairRow.addView(srvTile)
 
+        // Network tile
+        val netTile = makeMetricTile(0)
+        val netLabelRow = LinearLayout(this).apply {
+            this.orientation = LinearLayout.HORIZONTAL
+            this.gravity = Gravity.CENTER_VERTICAL
+        }
         val nLed = View(this).apply {
-            val dlp = LinearLayout.LayoutParams((6 * density).toInt(), (6 * density).toInt()).apply {
-                this.rightMargin = (4 * density).toInt()
+            this.layoutParams = LinearLayout.LayoutParams((6 * density).toInt(), (6 * density).toInt()).apply {
+                this.rightMargin = (5 * density).toInt()
             }
-            this.layoutParams = dlp
             this.background = createCircleDrawable(Color.parseColor("#10B981"))
         }
         netLedDot = nLed
         val nLabel = TextView(this).apply {
-            this.text = "NET "
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
-            this.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            this.setTextColor(Color.parseColor("#64748B"))
+            this.text = "NETWORK"
+            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.5f)
+            this.typeface = displayFont
+            this.letterSpacing = 0.06f
+            this.setTextColor(Color.parseColor("#9CA3AF"))
             this.setSingleLine(true)
+            this.includeFontPadding = false
         }
+        netLabelRow.addView(nLed)
+        netLabelRow.addView(nLabel)
         val nVal = TextView(this).apply {
             this.text = "—"
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-            this.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            this.setTextColor(Color.parseColor("#00F0FF"))
-            this.setSingleLine(true)
-            this.maxLines = 1
-            val vlp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            this.layoutParams = vlp
-        }
-        netStatusText = nVal
-        row1.addView(nLed)
-        row1.addView(nLabel)
-        row1.addView(nVal)
-        telemetryCol.addView(row1)
-
-        val row2 = LinearLayout(this).apply {
-            this.orientation = LinearLayout.HORIZONTAL
-            this.gravity = Gravity.CENTER_VERTICAL
-            val rlp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, (18 * density).toInt()).apply {
-                this.topMargin = (2 * density).toInt()
-            }
-            this.layoutParams = rlp
-        }
-
-        val dnLabel = TextView(this).apply {
-            this.text = "DN "
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
-            this.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            this.setTextColor(Color.parseColor("#64748B"))
-            this.setSingleLine(true)
-        }
-        val dnVal = TextView(this).apply {
-            this.text = "0 B/s"
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
-            this.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            this.setTextColor(Color.parseColor("#38BDF8"))
-            this.setSingleLine(true)
-            this.maxLines = 1
-            val dnlp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            this.layoutParams = dnlp
-        }
-        trafficDnText = dnVal
-        row2.addView(dnLabel)
-        row2.addView(dnVal)
-
-        val upLabel = TextView(this).apply {
-            this.text = "UP "
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
-            this.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            this.setTextColor(Color.parseColor("#64748B"))
-            this.setSingleLine(true)
-        }
-        val upVal = TextView(this).apply {
-            this.text = "0 B/s"
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
-            this.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            this.setTextColor(Color.parseColor("#38BDF8"))
-            this.setSingleLine(true)
-            this.maxLines = 1
-            val uplp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            this.layoutParams = uplp
-        }
-        trafficUpText = upVal
-        row2.addView(upLabel)
-        row2.addView(upVal)
-        telemetryCol.addView(row2)
-
-        val queueTv = TextView(this).apply {
-            this.text = "QUEUE: 0"
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
-            this.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            this.setTextColor(Color.parseColor("#64748B"))
+            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            this.typeface = displayFont
+            this.setTextColor(Color.parseColor("#F8FAFC"))
             this.setSingleLine(true)
             this.maxLines = 1
             this.ellipsize = TextUtils.TruncateAt.END
-            val qlp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, (16 * density).toInt()).apply {
+            this.includeFontPadding = false
+            applyTabularDigits(this)
+            this.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                 this.topMargin = (2 * density).toInt()
             }
-            this.layoutParams = qlp
         }
+        netStatusText = nVal
+        netTile.addView(netLabelRow)
+        netTile.addView(nVal)
+        statusPairRow.addView(netTile)
+        telemetryCol.addView(statusPairRow)
+
+        // Mini-card 2: Down / Up / Queue
+        val trafficTile = LinearLayout(this).apply {
+            this.orientation = LinearLayout.HORIZONTAL
+            this.gravity = Gravity.CENTER_VERTICAL
+            this.setPadding((9 * density).toInt(), (6 * density).toInt(), (9 * density).toInt(), (6 * density).toInt())
+            this.background = GradientDrawable().apply {
+                this.shape = GradientDrawable.RECTANGLE
+                this.cornerRadius = 12 * density
+                this.setColor(Color.parseColor("#CC1B1F29"))
+                this.setStroke((1 * density).toInt(), Color.parseColor("#1EFFFFFF"))
+            }
+        }
+
+        fun makeTrafficStat(label: String, defaultVal: String, colorHex: String, weight: Float): Pair<LinearLayout, TextView> {
+            val col = LinearLayout(this).apply {
+                this.orientation = LinearLayout.VERTICAL
+                this.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, weight)
+            }
+            val lbl = TextView(this).apply {
+                this.text = label
+                this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 8f)
+                this.typeface = displayFont
+                this.letterSpacing = 0.05f
+                this.setTextColor(Color.parseColor("#7C8596"))
+                this.setSingleLine(true)
+                this.includeFontPadding = false
+            }
+            val v = TextView(this).apply {
+                this.text = defaultVal
+                this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+                this.typeface = displayFont
+                this.setTextColor(Color.parseColor(colorHex))
+                this.setSingleLine(true)
+                this.maxLines = 1
+                this.ellipsize = TextUtils.TruncateAt.END
+                this.includeFontPadding = false
+                applyTabularDigits(this)
+            }
+            col.addView(lbl)
+            col.addView(v)
+            return Pair(col, v)
+        }
+
+        val (dnCol, dnVal) = makeTrafficStat("DN", "0 B/s", "#FF8A65", 1.15f)
+        trafficDnText = dnVal
+        val (upCol, upVal) = makeTrafficStat("UP", "0 B/s", "#E2E8F0", 1.15f)
+        trafficUpText = upVal
+        val (qCol, queueTv) = makeTrafficStat("QUEUE", "0", "#9CA3AF", 0.7f)
         queueStatusText = queueTv
-        telemetryCol.addView(queueTv)
+
+        trafficTile.addView(dnCol)
+        trafficTile.addView(upCol)
+        trafficTile.addView(qCol)
+        telemetryCol.addView(trafficTile)
 
         statusBoard.addView(telemetryCol)
         bodyContainer.addView(statusBoard)
 
-        // Ping Monitor Graph with 400ms & 1.5s thresholds
+        // Latency Graph Card
         val graph = PingGraphView(this).apply {
-            val glp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, (48 * density).toInt()).apply {
+            this.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, (50 * density).toInt()).apply {
                 this.bottomMargin = (8 * density).toInt()
             }
-            this.layoutParams = glp
         }
         pingGraphView = graph
         bodyContainer.addView(graph)
 
-        // Today Stats single line (hidden when no recorded stats)
+        // Today Stats Card (real stats only; hidden when none)
         val statsTv = TextView(this).apply {
             this.text = ""
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-            this.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            this.setTextColor(Color.parseColor("#94A3B8"))
+            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            this.typeface = mediumFont
+            this.setTextColor(Color.parseColor("#CBD5E1"))
             this.setSingleLine(true)
             this.maxLines = 1
             this.ellipsize = TextUtils.TruncateAt.END
+            this.includeFontPadding = false
+            applyTabularDigits(this)
+            this.setPadding((11 * density).toInt(), (7 * density).toInt(), (11 * density).toInt(), (7 * density).toInt())
+            this.background = GradientDrawable().apply {
+                this.shape = GradientDrawable.RECTANGLE
+                this.cornerRadius = 11 * density
+                this.setColor(Color.parseColor("#CC1B1F29"))
+                this.setStroke((1 * density).toInt(), Color.parseColor("#1EFFFFFF"))
+            }
             this.visibility = View.GONE
-            val stlp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            this.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                 this.bottomMargin = (8 * density).toInt()
             }
-            this.layoutParams = stlp
         }
         todayStatsText = statsTv
         bodyContainer.addView(statsTv)
 
-        // Slim AUTO DL Toggle Row
+        // Clean Auto Download Toggle Row
         bodyContainer.addView(createAutoDownloadSlimRow(density))
 
         content.addView(bodyContainer)
@@ -1863,7 +1977,7 @@ class FloatingBubbleService : Service() {
                 else -> "0 MB"
             }
             val unit = if (count == 1L) "download" else "downloads"
-            tv.text = "TODAY: $count $unit · $sizeStr"
+            tv.text = "Today: $count $unit · $sizeStr"
             tv.visibility = View.VISIBLE
         } catch (_: Throwable) {
             tv.visibility = View.GONE
@@ -1909,35 +2023,34 @@ class FloatingBubbleService : Service() {
         val text = linkEditText?.text?.toString()?.trim() ?: ""
 
         if (isDownloading) {
-            btn.text = "CANCEL"
+            btn.text = "Cancel"
             btn.setTextColor(Color.WHITE)
-            val shape = GradientDrawable().apply {
+            btn.background = GradientDrawable().apply {
                 this.shape = GradientDrawable.RECTANGLE
-                this.cornerRadius = 6 * density
-                this.setColor(Color.parseColor("#7F1D1D")) // Deep Red
-                this.setStroke((1.5f * density).toInt(), Color.parseColor("#EF4444")) // Bright Red
+                this.cornerRadius = 10 * density
+                this.setColor(Color.parseColor("#7F1D1D"))
+                this.setStroke((1 * density).toInt(), Color.parseColor("#EF4444"))
             }
-            btn.background = shape
         } else if (text.isNotEmpty()) {
-            btn.text = "CLEAR"
-            btn.setTextColor(Color.WHITE)
-            val shape = GradientDrawable().apply {
+            btn.text = "Clear"
+            btn.setTextColor(Color.parseColor("#FDE68A"))
+            btn.background = GradientDrawable().apply {
                 this.shape = GradientDrawable.RECTANGLE
-                this.cornerRadius = 6 * density
-                this.setColor(Color.parseColor("#78350F")) // Deep Amber
-                this.setStroke((1.5f * density).toInt(), Color.parseColor("#F59E0B")) // Bright Amber
+                this.cornerRadius = 10 * density
+                this.setColor(Color.parseColor("#2E2312"))
+                this.setStroke((1 * density).toInt(), Color.parseColor("#F59E0B"))
             }
-            btn.background = shape
         } else {
-            btn.text = "PASTE"
+            btn.text = "Paste"
             btn.setTextColor(Color.WHITE)
-            val shape = GradientDrawable().apply {
+            btn.background = GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                intArrayOf(Color.parseColor("#FF5722"), Color.parseColor("#E64A19"))
+            ).apply {
                 this.shape = GradientDrawable.RECTANGLE
-                this.cornerRadius = 6 * density
-                this.setColor(Color.parseColor("#083344")) // Deep Cyan
-                this.setStroke((1.5f * density).toInt(), Color.parseColor("#00F0FF")) // Bright Cyan
+                this.cornerRadius = 10 * density
+                this.setStroke((1 * density).toInt(), Color.parseColor("#44FFFFFF"))
             }
-            btn.background = shape
         }
     }
 
@@ -1958,7 +2071,7 @@ class FloatingBubbleService : Service() {
             retryBtn?.visibility = View.GONE
             lastFailedUrl = null
             tabInnerFrame?.resetToIdle()
-            panelMachineCard?.setGlowColor(Color.parseColor("#344259"))
+            panelMachineCard?.setGlowColor(Color.parseColor("#2BFFFFFF"))
             updateSmartKeyUI()
             refreshClipboardHintChip()
         } else {
@@ -2018,7 +2131,7 @@ class FloatingBubbleService : Service() {
             segmentedProgressBar?.setProgress(0)
             speedArcGaugeView?.setSpeedMb(0f)
             tabInnerFrame?.resetToIdle()
-            panelMachineCard?.setGlowColor(Color.parseColor("#344259"))
+            panelMachineCard?.setGlowColor(Color.parseColor("#2BFFFFFF"))
             updateSmartKeyUI()
             refreshClipboardHintChip()
             resetIdleFade()
@@ -2028,58 +2141,101 @@ class FloatingBubbleService : Service() {
 
     private fun createAutoDownloadSlimRow(density: Float): View {
         return LinearLayout(this).apply {
-            val tlp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-            this.layoutParams = tlp
+            this.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
             this.orientation = LinearLayout.HORIZONTAL
             this.gravity = Gravity.CENTER_VERTICAL
-            this.setPadding((10 * density).toInt(), (7 * density).toInt(), (10 * density).toInt(), (7 * density).toInt())
+            this.setPadding((12 * density).toInt(), (9 * density).toInt(), (12 * density).toInt(), (9 * density).toInt())
 
-            val shape = GradientDrawable().apply {
+            this.background = GradientDrawable().apply {
                 this.shape = GradientDrawable.RECTANGLE
-                this.cornerRadius = 8 * density
-                this.setColor(Color.parseColor("#101622"))
-                this.setStroke((1.5f * density).toInt(), Color.parseColor("#253147"))
+                this.cornerRadius = 14 * density
+                this.setColor(Color.parseColor("#CC1B1F29"))
+                this.setStroke((1 * density).toInt(), Color.parseColor("#22FFFFFF"))
             }
-            this.background = shape
+
+            val labelCol = LinearLayout(this@FloatingBubbleService).apply {
+                this.orientation = LinearLayout.VERTICAL
+                this.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    this.rightMargin = (8 * density).toInt()
+                }
+            }
 
             val t1 = TextView(this@FloatingBubbleService).apply {
-                this.text = "AUTO DL"
-                this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-                this.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-                this.setTextColor(Color.WHITE)
+                this.text = "Auto Download"
+                this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                this.typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                this.setTextColor(Color.parseColor("#F8FAFC"))
                 this.setSingleLine(true)
                 this.maxLines = 1
-                val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                this.layoutParams = lp
+                this.includeFontPadding = false
             }
-
-            val led = View(this@FloatingBubbleService).apply {
-                val dlp = LinearLayout.LayoutParams((6 * density).toInt(), (6 * density).toInt()).apply {
-                    this.rightMargin = (5 * density).toInt()
-                }
-                this.layoutParams = dlp
-                this.background = createCircleDrawable(if (autoDownloadEnabled) Color.parseColor("#10B981") else Color.parseColor("#EF4444"))
+            val sub = TextView(this@FloatingBubbleService).apply {
+                this.text = "Capture supported links on paste or open"
+                this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+                this.typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+                this.setTextColor(Color.parseColor("#7C8596"))
+                this.setSingleLine(true)
+                this.maxLines = 1
+                this.ellipsize = TextUtils.TruncateAt.END
+                this.includeFontPadding = false
             }
-            autoDownloadToggleLed = led
+            labelCol.addView(t1)
+            labelCol.addView(sub)
 
-            val t2 = TextView(this@FloatingBubbleService).apply {
+            val statusLabel = TextView(this@FloatingBubbleService).apply {
                 this.text = if (autoDownloadEnabled) "ON" else "OFF"
                 this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-                this.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-                this.setTextColor(if (autoDownloadEnabled) Color.parseColor("#10B981") else Color.parseColor("#EF4444"))
+                this.typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                this.setTextColor(if (autoDownloadEnabled) Color.parseColor("#FF8A65") else Color.parseColor("#9CA3AF"))
                 this.setSingleLine(true)
                 this.maxLines = 1
+                this.includeFontPadding = false
+                this.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    this.rightMargin = (8 * density).toInt()
+                }
             }
-            autoDownloadToggleText = t2
+            autoDownloadToggleText = statusLabel
 
-            this.addView(t1)
-            this.addView(led)
-            this.addView(t2)
+            val switchTrack = FrameLayout(this@FloatingBubbleService).apply {
+                this.layoutParams = LinearLayout.LayoutParams((42 * density).toInt(), (22 * density).toInt())
+                this.background = GradientDrawable().apply {
+                    this.shape = GradientDrawable.RECTANGLE
+                    this.cornerRadius = 999f * density
+                    this.setColor(if (autoDownloadEnabled) Color.parseColor("#FF5722") else Color.parseColor("#2B3140"))
+                    this.setStroke(
+                        (1 * density).toInt(),
+                        if (autoDownloadEnabled) Color.parseColor("#55FFFFFF") else Color.parseColor("#2EFFFFFF")
+                    )
+                }
+            }
+            autoDownloadSwitchTrack = switchTrack
+
+            val thumb = View(this@FloatingBubbleService).apply {
+                val thumbSize = (16 * density).toInt()
+                val marginPx = (3 * density).toInt()
+                this.layoutParams = FrameLayout.LayoutParams(thumbSize, thumbSize).apply {
+                    this.gravity = Gravity.CENTER_VERTICAL or (if (autoDownloadEnabled) Gravity.END else Gravity.START)
+                    this.setMargins(marginPx, 0, marginPx, 0)
+                }
+                this.background = createCircleDrawable(Color.WHITE)
+            }
+            autoDownloadToggleLed = thumb
+            switchTrack.addView(thumb)
+
+            this.addView(labelCol)
+            this.addView(statusLabel)
+            this.addView(switchTrack)
 
             this.setOnTouchListener { v, event ->
                 when (event.action) {
-                    MotionEvent.ACTION_DOWN -> v.translationY = 2 * density
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> v.translationY = 0f
+                    MotionEvent.ACTION_DOWN -> {
+                        v.scaleX = 0.985f
+                        v.scaleY = 0.985f
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        v.scaleX = 1f
+                        v.scaleY = 1f
+                    }
                 }
                 false
             }
@@ -2096,12 +2252,24 @@ class FloatingBubbleService : Service() {
     }
 
     private fun updateAutoDownloadUI() {
-        autoDownloadToggleLed?.background = createCircleDrawable(
-            if (autoDownloadEnabled) Color.parseColor("#10B981") else Color.parseColor("#EF4444")
-        )
+        val density = resources.displayMetrics.density
+        autoDownloadSwitchTrack?.background = GradientDrawable().apply {
+            this.shape = GradientDrawable.RECTANGLE
+            this.cornerRadius = 999f * density
+            this.setColor(if (autoDownloadEnabled) Color.parseColor("#FF5722") else Color.parseColor("#2B3140"))
+            this.setStroke(
+                (1 * density).toInt(),
+                if (autoDownloadEnabled) Color.parseColor("#55FFFFFF") else Color.parseColor("#2EFFFFFF")
+            )
+        }
+        (autoDownloadToggleLed?.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+            lp.gravity = Gravity.CENTER_VERTICAL or (if (autoDownloadEnabled) Gravity.END else Gravity.START)
+            autoDownloadToggleLed?.layoutParams = lp
+        }
+        autoDownloadToggleLed?.background = createCircleDrawable(if (autoDownloadEnabled) Color.WHITE else Color.parseColor("#CBD5E1"))
         autoDownloadToggleText?.text = if (autoDownloadEnabled) "ON" else "OFF"
         autoDownloadToggleText?.setTextColor(
-            if (autoDownloadEnabled) Color.parseColor("#10B981") else Color.parseColor("#EF4444")
+            if (autoDownloadEnabled) Color.parseColor("#FF8A65") else Color.parseColor("#9CA3AF")
         )
         manualDownloadBtn?.visibility = if (autoDownloadEnabled) View.GONE else View.VISIBLE
     }
@@ -2116,38 +2284,52 @@ class FloatingBubbleService : Service() {
     ): View {
         return TextView(this).apply {
             this.text = text
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isCompact) 10f else 11f)
-            this.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isCompact) 10.5f else 11.5f)
+            this.typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             this.setTextColor(Color.WHITE)
             this.gravity = Gravity.CENTER
+            this.includeFontPadding = false
 
-            val padH = (if (isCompact) 8 * density else 12 * density).toInt()
-            val padV = (if (isCompact) 5 * density else 7 * density).toInt()
+            val padH = (if (isCompact) 10 * density else 13 * density).toInt()
+            val padV = (if (isCompact) 6 * density else 7.5f * density).toInt()
             this.setPadding(padH, padV, padH, padV)
 
-            val baseColor = when {
-                isGreen -> Color.parseColor("#059669")
-                isAccent -> Color.parseColor("#4F46E5")
-                else -> Color.parseColor("#1E293B")
-            }
-            val strokeColor = when {
-                isGreen -> Color.parseColor("#10B981")
-                isAccent -> Color.parseColor("#818CF8")
-                else -> Color.parseColor("#334155")
-            }
-
-            val shape = GradientDrawable().apply {
-                this.shape = GradientDrawable.RECTANGLE
-                this.cornerRadius = 6 * density
-                this.setColor(baseColor)
-                this.setStroke((1.5f * density).toInt(), strokeColor)
+            val shape = when {
+                isGreen -> GradientDrawable(
+                    GradientDrawable.Orientation.LEFT_RIGHT,
+                    intArrayOf(Color.parseColor("#10B981"), Color.parseColor("#059669"))
+                ).apply {
+                    this.shape = GradientDrawable.RECTANGLE
+                    this.cornerRadius = 10 * density
+                    this.setStroke((1 * density).toInt(), Color.parseColor("#44FFFFFF"))
+                }
+                isAccent -> GradientDrawable(
+                    GradientDrawable.Orientation.LEFT_RIGHT,
+                    intArrayOf(Color.parseColor("#FF5722"), Color.parseColor("#E64A19"))
+                ).apply {
+                    this.shape = GradientDrawable.RECTANGLE
+                    this.cornerRadius = 10 * density
+                    this.setStroke((1 * density).toInt(), Color.parseColor("#44FFFFFF"))
+                }
+                else -> GradientDrawable().apply {
+                    this.shape = GradientDrawable.RECTANGLE
+                    this.cornerRadius = 10 * density
+                    this.setColor(Color.parseColor("#242936"))
+                    this.setStroke((1 * density).toInt(), Color.parseColor("#26FFFFFF"))
+                }
             }
             this.background = shape
 
             this.setOnTouchListener { v, event ->
                 when (event.action) {
-                    MotionEvent.ACTION_DOWN -> v.translationY = 2 * density
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> v.translationY = 0f
+                    MotionEvent.ACTION_DOWN -> {
+                        v.scaleX = 0.96f
+                        v.scaleY = 0.96f
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        v.scaleX = 1f
+                        v.scaleY = 1f
+                    }
                 }
                 false
             }
@@ -2166,7 +2348,7 @@ class FloatingBubbleService : Service() {
         if (tabInnerFrame?.isFinishedOrFailed() == true) {
             tabInnerFrame?.resetToIdle()
         }
-        panelMachineCard?.setGlowColor(Color.parseColor("#344259"))
+        panelMachineCard?.setGlowColor(Color.parseColor("#2BFFFFFF"))
 
         val overlay = panelRootOverlay ?: return
         val card = panelMachineCard ?: return
@@ -2330,9 +2512,9 @@ class FloatingBubbleService : Service() {
 
     private fun updateQueueUI() {
         tabInnerFrame?.setQueueCount(downloadQueue.size)
-        queueStatusText?.text = "QUEUE: ${downloadQueue.size}"
+        queueStatusText?.text = "${downloadQueue.size}"
         queueStatusText?.setTextColor(
-            if (downloadQueue.isNotEmpty()) Color.parseColor("#00F0FF") else Color.parseColor("#64748B")
+            if (downloadQueue.isNotEmpty()) Color.parseColor("#FF8A65") else Color.parseColor("#9CA3AF")
         )
     }
 
@@ -2353,6 +2535,7 @@ class FloatingBubbleService : Service() {
         progressContainer?.visibility = View.VISIBLE
         progressStatusText?.text = if (isPhoto) "Already downloaded: $title (${dup.optInt("imageCount", 0)} photos)" else "Already downloaded: $title"
         progressSpeedText?.text = "SAVED"
+        progressSpeedText?.setTextColor(Color.parseColor("#34D399"))
         segmentedProgressBar?.setProgress(100)
         segmentedProgressBar?.setProgressColor(Color.parseColor("#10B981"))
 
@@ -2361,9 +2544,10 @@ class FloatingBubbleService : Service() {
         row.visibility = View.VISIBLE
 
         val actionBtn = createMechanicalButton(
-            text = if (isPhoto) "OPEN" else "PLAY",
+            text = if (isPhoto) "Open" else "Play",
             density = density,
-            isGreen = true,
+            isAccent = true,
+            isCompact = true,
             onClick = {
                 if (isPhoto) {
                     openPicturesFolder(fileUri)
@@ -2386,21 +2570,31 @@ class FloatingBubbleService : Service() {
         )
 
         val dlAgainBtn = createMechanicalButton(
-            text = "DOWNLOAD AGAIN",
+            text = "Again",
             density = density,
+            isCompact = true,
             onClick = {
                 startBackgroundDownload(normUrl, force = true)
             }
-        )
+        ).apply {
+            this.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                this.leftMargin = (6 * density).toInt()
+            }
+        }
 
         val closeBtn = createMechanicalButton(
-            text = "CLOSE",
+            text = "Dismiss",
             density = density,
+            isCompact = true,
             onClick = {
                 progressContainer?.visibility = View.GONE
                 row.visibility = View.GONE
             }
-        )
+        ).apply {
+            this.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                this.leftMargin = (6 * density).toInt()
+            }
+        }
 
         row.addView(actionBtn)
         row.addView(dlAgainBtn)
@@ -2485,13 +2679,14 @@ class FloatingBubbleService : Service() {
             updateSmartKeyUI()
             retryBtn?.visibility = View.GONE
             tabInnerFrame?.setDownloading(0)
-            panelMachineCard?.setGlowColor(Color.parseColor("#00F0FF"))
-            segmentedProgressBar?.setProgressColor(Color.parseColor("#00F0FF"))
+            panelMachineCard?.setGlowColor(Color.parseColor("#FF5722"))
+            segmentedProgressBar?.setProgressColor(Color.parseColor("#FF5722"))
             progressContainer?.visibility = View.VISIBLE
             finishedActionsLayout?.visibility = View.GONE
             segmentedProgressBar?.setProgress(0)
-            progressStatusText?.text = "CONNECTING... 1s"
+            progressStatusText?.text = "Connecting... 1s"
             progressSpeedText?.text = ""
+            progressSpeedText?.setTextColor(Color.parseColor("#FF8A65"))
             mainHandler.removeCallbacks(downloadWaitTimerRunnable)
             mainHandler.postDelayed(downloadWaitTimerRunnable, 1000L)
         }
@@ -2535,7 +2730,7 @@ class FloatingBubbleService : Service() {
                     val currentApiKey = server.apiKey
 
                     if (serverIdx > 0) {
-                        val switchLabel = "${roleTag}CONNECTING..."
+                        val switchLabel = "${roleTag}Connecting..."
                         wakeRetryStatusText = switchLabel
                         mainHandler.post {
                             progressStatusText?.text = switchLabel
@@ -2621,7 +2816,7 @@ class FloatingBubbleService : Service() {
                         }
 
                         if (attempt > 1) {
-                            val wakeMsg = "${roleTag}SERVER IS WAKING UP... attempt $attempt/$maxAttempts"
+                            val wakeMsg = "${roleTag}Waking server... attempt $attempt/$maxAttempts"
                             wakeRetryStatusText = wakeMsg
                             mainHandler.post {
                                 progressStatusText?.text = wakeMsg
@@ -2637,9 +2832,9 @@ class FloatingBubbleService : Service() {
                                 statusOverride = wakeMsg
                             )
                         } else if (serverIdx > 0) {
-                            wakeRetryStatusText = "${roleTag}CONNECTING..."
+                            wakeRetryStatusText = "${roleTag}Connecting..."
                             mainHandler.post {
-                                progressStatusText?.text = "${roleTag}CONNECTING..."
+                                progressStatusText?.text = "${roleTag}Connecting..."
                             }
                             NotificationHelper.showDownloadProgressNotification(
                                 context = this@FloatingBubbleService,
@@ -2741,7 +2936,7 @@ class FloatingBubbleService : Service() {
                             }
                             mainHandler.post {
                                 progressStatusText?.text = offlineReason
-                                progressSpeedText?.text = "ERR"
+                                progressSpeedText?.text = "Error"
                                 isDownloading = false
                                 speedArcGaugeView?.setSpeedMb(0f)
                                 tabInnerFrame?.setFailed()
@@ -2806,7 +3001,7 @@ class FloatingBubbleService : Service() {
                             }
                             mainHandler.post {
                                 progressStatusText?.text = immediateReason
-                                progressSpeedText?.text = "ERR"
+                                progressSpeedText?.text = "Error"
                                 isDownloading = false
                                 speedArcGaugeView?.setSpeedMb(0f)
                                 tabInnerFrame?.setFailed()
@@ -2830,7 +3025,7 @@ class FloatingBubbleService : Service() {
                                 }
                                 throw java.io.IOException("Timed out after 5m limit (${resp.friendlyError})")
                             }
-                            val nextWakeMsg = "${roleTag}SERVER IS WAKING UP... attempt ${attempt + 1}/$maxAttempts"
+                            val nextWakeMsg = "${roleTag}Waking server... attempt ${attempt + 1}/$maxAttempts"
                             wakeRetryStatusText = nextWakeMsg
                             mainHandler.post {
                                 progressStatusText?.text = nextWakeMsg
@@ -2882,7 +3077,7 @@ class FloatingBubbleService : Service() {
                             }
                             mainHandler.post {
                                 progressStatusText?.text = finalReason
-                                progressSpeedText?.text = "ERR"
+                                progressSpeedText?.text = "Error"
                                 isDownloading = false
                                 speedArcGaugeView?.setSpeedMb(0f)
                                 tabInnerFrame?.setFailed()
@@ -2916,7 +3111,7 @@ class FloatingBubbleService : Service() {
                     isWaitingForBytes = false
                     mainHandler.removeCallbacks(downloadWaitTimerRunnable)
                     mainHandler.post {
-                        progressStatusText?.text = "DOWNLOADING..."
+                        progressStatusText?.text = "Downloading..."
                         segmentedProgressBar?.setProgress(30)
                         tabInnerFrame?.setDownloading(30)
                     }
@@ -3066,27 +3261,35 @@ class FloatingBubbleService : Service() {
                         segmentedProgressBar?.setProgress(100)
                         progressStatusText?.text = "Saved $totalPhotos photos"
                         progressSpeedText?.text = "READY"
+                        progressSpeedText?.setTextColor(Color.parseColor("#34D399"))
                         updateSmartKeyUI()
                         performHapticFeedback(isSuccess = true)
 
                         val row = finishedActionsLayout
                         if (row != null) {
+                            val d = resources.displayMetrics.density
                             row.removeAllViews()
                             row.visibility = View.VISIBLE
                             val openBtn = createMechanicalButton(
-                                text = "OPEN",
-                                density = resources.displayMetrics.density,
-                                isGreen = true,
+                                text = "Open",
+                                density = d,
+                                isAccent = true,
+                                isCompact = true,
                                 onClick = { openPicturesFolder(firstUri) }
                             )
                             val dismissBtn = createMechanicalButton(
-                                text = "CLOSE",
-                                density = resources.displayMetrics.density,
+                                text = "Dismiss",
+                                density = d,
+                                isCompact = true,
                                 onClick = {
                                     progressContainer?.visibility = View.GONE
                                     row.visibility = View.GONE
                                 }
-                            )
+                            ).apply {
+                                this.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                                    this.leftMargin = (6 * d).toInt()
+                                }
+                            }
                             row.addView(openBtn)
                             row.addView(dismissBtn)
                         }
@@ -3134,7 +3337,7 @@ class FloatingBubbleService : Service() {
                     if (targetUri == null) {
                         mainHandler.post {
                             progressStatusText?.text = "Failed to allocate music storage."
-                            progressSpeedText?.text = "ERR"
+                            progressSpeedText?.text = "Error"
                             isDownloading = false
                             tabInnerFrame?.setFailed()
                             panelMachineCard?.setGlowColor(Color.parseColor("#EF4444"))
@@ -3179,7 +3382,7 @@ class FloatingBubbleService : Service() {
                         isWaitingForBytes = false
                         mainHandler.removeCallbacks(downloadWaitTimerRunnable)
                         mainHandler.post {
-                            progressStatusText?.text = "DOWNLOADING..."
+                            progressStatusText?.text = "Downloading..."
                         }
                     }
                     output?.write(buffer, 0, bytesRead)
@@ -3201,8 +3404,9 @@ class FloatingBubbleService : Service() {
                             segmentedProgressBar?.setProgress(pct)
                             tabInnerFrame?.setDownloading(pct)
                             speedArcGaugeView?.setSpeedMb(speedMbPerSec.toFloat())
-                            progressStatusText?.text = "DOWNLOADING... $totalMb MB ($pct%)"
-                            progressSpeedText?.text = String.format(Locale.US, "DN %.1f MB/s", speedMbPerSec)
+                            progressStatusText?.text = "Downloading · $totalMb MB"
+                            progressSpeedText?.text = String.format(Locale.US, "%d%% · %.1f MB/s", pct, speedMbPerSec)
+                            progressSpeedText?.setTextColor(Color.parseColor("#FF8A65"))
                         }
                         if (now - lastNotifUpdateTime >= 500L) {
                             lastNotifUpdateTime = now
@@ -3314,27 +3518,35 @@ class FloatingBubbleService : Service() {
                     segmentedProgressBar?.setProgress(100)
                     progressStatusText?.text = "Saved to $savedFolder"
                     progressSpeedText?.text = "READY"
+                    progressSpeedText?.setTextColor(Color.parseColor("#34D399"))
                     updateSmartKeyUI()
                     performHapticFeedback(isSuccess = true)
 
                     val row = finishedActionsLayout
                     if (row != null) {
+                        val d = resources.displayMetrics.density
                         row.removeAllViews()
                         row.visibility = View.VISIBLE
                         val openBtn = createMechanicalButton(
-                            text = "OPEN VIDEO",
-                            density = resources.displayMetrics.density,
-                            isGreen = true,
+                            text = "Open Video",
+                            density = d,
+                            isAccent = true,
+                            isCompact = true,
                             onClick = { openFinishedVideo() }
                         )
                         val dismissBtn = createMechanicalButton(
-                            text = "CLOSE",
-                            density = resources.displayMetrics.density,
+                            text = "Dismiss",
+                            density = d,
+                            isCompact = true,
                             onClick = {
                                 progressContainer?.visibility = View.GONE
                                 row.visibility = View.GONE
                             }
-                        )
+                        ).apply {
+                            this.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                                this.leftMargin = (6 * d).toInt()
+                            }
+                        }
                         row.addView(openBtn)
                         row.addView(dismissBtn)
                     }
@@ -3364,7 +3576,7 @@ class FloatingBubbleService : Service() {
                         segmentedProgressBar?.setProgress(0)
                         speedArcGaugeView?.setSpeedMb(0f)
                         tabInnerFrame?.resetToIdle()
-                        panelMachineCard?.setGlowColor(Color.parseColor("#344259"))
+                        panelMachineCard?.setGlowColor(Color.parseColor("#2BFFFFFF"))
                         isDownloading = false
                         updateSmartKeyUI()
                         refreshClipboardHintChip()
@@ -3388,7 +3600,7 @@ class FloatingBubbleService : Service() {
                     }
                     mainHandler.post {
                         progressStatusText?.text = shortReason
-                        progressSpeedText?.text = "ERR"
+                        progressSpeedText?.text = "Error"
                         isDownloading = false
                         speedArcGaugeView?.setSpeedMb(0f)
                         tabInnerFrame?.setFailed()
@@ -3648,7 +3860,7 @@ class FloatingBubbleService : Service() {
             val netColor = if (netPingMs < 300) Color.parseColor("#10B981") else Color.parseColor("#F59E0B")
             netLedDot?.background = createCircleDrawable(netColor)
             netStatusText?.text = formatPingDisplay(netPingMs, "ONLINE")
-            netStatusText?.setTextColor(Color.parseColor("#00F0FF"))
+            netStatusText?.setTextColor(Color.parseColor("#F8FAFC"))
         } else {
             netLedDot?.background = createCircleDrawable(Color.parseColor("#EF4444"))
             netStatusText?.text = "OFF"
@@ -3908,17 +4120,17 @@ class FloatingBubbleService : Service() {
             try {
                 val role = VideoDownloaderPlugin.getStickyActiveRole(this@FloatingBubbleService)
                 if (role == "backup" && backupBackendUrl.trim().isNotBlank() && autoSwitchToBackup) {
-                    activeServerStatusText?.text = "ACTIVE SERVER: BACKUP"
+                    activeServerStatusText?.text = "BACKUP"
                     activeServerStatusText?.setTextColor(Color.parseColor("#FBBF24"))
                     activeServerLedDot?.background = createCircleDrawable(Color.parseColor("#F59E0B"))
                 } else {
-                    activeServerStatusText?.text = "ACTIVE SERVER: PRIMARY"
-                    activeServerStatusText?.setTextColor(Color.parseColor("#67E8F9"))
+                    activeServerStatusText?.text = "PRIMARY"
+                    activeServerStatusText?.setTextColor(Color.parseColor("#FF8A65"))
                     val dotColor = when {
                         backendUrl.trim().isBlank() -> Color.parseColor("#64748B")
                         keepAliveLastStatus == "NO_RESPONSE" || keepAliveLastStatus == "OFFLINE" -> Color.parseColor("#EF4444")
                         keepAliveLastStatus == "OK" -> Color.parseColor("#10B981")
-                        else -> Color.parseColor("#00F0FF")
+                        else -> Color.parseColor("#FF5722")
                     }
                     activeServerLedDot?.background = createCircleDrawable(dotColor)
                 }
@@ -3934,22 +4146,22 @@ class FloatingBubbleService : Service() {
         // Refresh active server badge (PRIMARY vs BACKUP)
         val stickyRole = VideoDownloaderPlugin.getStickyActiveRole(this@FloatingBubbleService)
         if (stickyRole == "backup" && backupBackendUrl.trim().isNotBlank() && autoSwitchToBackup) {
-            activeServerStatusText?.text = "ACTIVE SERVER: BACKUP"
+            activeServerStatusText?.text = "BACKUP"
             activeServerStatusText?.setTextColor(Color.parseColor("#FBBF24"))
             activeServerLedDot?.background = createCircleDrawable(Color.parseColor("#F59E0B"))
         } else {
-            activeServerStatusText?.text = "ACTIVE SERVER: PRIMARY"
-            activeServerStatusText?.setTextColor(Color.parseColor("#67E8F9"))
+            activeServerStatusText?.text = "PRIMARY"
+            activeServerStatusText?.setTextColor(Color.parseColor("#FF8A65"))
             val dotColor = when {
                 !hasUrl -> Color.parseColor("#64748B")
                 keepAliveLastStatus == "NO_RESPONSE" || keepAliveLastStatus == "OFFLINE" -> Color.parseColor("#EF4444")
                 keepAliveLastStatus == "OK" -> Color.parseColor("#10B981")
-                else -> Color.parseColor("#00F0FF")
+                else -> Color.parseColor("#FF5722")
             }
             activeServerLedDot?.background = createCircleDrawable(dotColor)
         }
 
-        // 1. LED + KEEP-ALIVE ON/OFF label
+        // 1. LED + Keep-Alive label
         if (isTabEnabled && hasUrl && !isServiceDestroyed) {
             val ledColor = when {
                 isKeepAlivePinging -> Color.parseColor("#F59E0B")
@@ -3960,31 +4172,31 @@ class FloatingBubbleService : Service() {
                 else -> Color.parseColor("#10B981")
             }
             keepAliveLedDot?.background = createCircleDrawable(ledColor)
-            keepAliveStateLabel?.text = "KEEP-ALIVE ON"
-            keepAliveStateLabel?.setTextColor(Color.parseColor("#E0F2FE"))
+            keepAliveStateLabel?.text = "Keep-Alive ON"
+            keepAliveStateLabel?.setTextColor(Color.parseColor("#F8FAFC"))
         } else {
             keepAliveLedDot?.background = createCircleDrawable(Color.parseColor("#EF4444"))
-            keepAliveStateLabel?.text = if (hasUrl) "KEEP-ALIVE OFF" else "KEEP-ALIVE NO URL"
-            keepAliveStateLabel?.setTextColor(Color.parseColor("#94A3B8"))
+            keepAliveStateLabel?.text = if (hasUrl) "Keep-Alive OFF" else "Keep-Alive No URL"
+            keepAliveStateLabel?.setTextColor(Color.parseColor("#9CA3AF"))
         }
 
-        // 2. LAST PING line
+        // 2. Last Ping line
         if (!hasUrl) {
-            keepAliveLastPingLine?.text = "LAST PING no server URL"
-            keepAliveLastPingLine?.setTextColor(Color.parseColor("#64748B"))
+            keepAliveLastPingLine?.text = "Last ping · no server URL"
+            keepAliveLastPingLine?.setTextColor(Color.parseColor("#6B7280"))
         } else if (keepAliveLastPingTime > 0L) {
             val clockStr = timeFormat.format(Date(keepAliveLastPingTime))
             val detailStr = when (keepAliveLastStatus) {
-                "OK" -> if (keepAliveLastPingMs >= 0) "${keepAliveLastPingMs}ms · AWAKE" else "AWAKE"
+                "OK" -> if (keepAliveLastPingMs >= 0) "${keepAliveLastPingMs}ms · Awake" else "Awake"
                 "SLOW" -> {
                     val s = if (keepAliveLastPingMs >= 0) String.format(Locale.US, "%.1fs", keepAliveLastPingMs / 1000.0) else "slow"
-                    "AWAKE · SLOW $s"
+                    "Awake · Slow $s"
                 }
-                "SLEEP" -> "ZZ SLEEPING"
-                "NO_RESPONSE", "OFFLINE" -> "NO RESPONSE"
+                "SLEEP" -> "Sleeping"
+                "NO_RESPONSE", "OFFLINE" -> "No response"
                 else -> if (keepAliveLastPingMs >= 0) "${keepAliveLastPingMs}ms" else "--"
             }
-            keepAliveLastPingLine?.text = "LAST PING $clockStr · $detailStr"
+            keepAliveLastPingLine?.text = "Last ping $clockStr · $detailStr"
             keepAliveLastPingLine?.setTextColor(
                 when (keepAliveLastStatus) {
                     "SLOW" -> Color.parseColor("#FBBF24")
@@ -3994,27 +4206,27 @@ class FloatingBubbleService : Service() {
                 }
             )
         } else {
-            keepAliveLastPingLine?.text = if (isKeepAlivePinging) "LAST PING probing..." else "LAST PING pending..."
-            keepAliveLastPingLine?.setTextColor(Color.parseColor("#94A3B8"))
+            keepAliveLastPingLine?.text = if (isKeepAlivePinging) "Last ping · checking..." else "Last ping · pending"
+            keepAliveLastPingLine?.setTextColor(Color.parseColor("#9CA3AF"))
         }
 
-        // 3. NEXT PING MM:SS countdown
+        // 3. Next Ping MM:SS countdown
         if (hasUrl && keepAliveNextPingTime > 0L && !isKeepAlivePinging) {
             val remSec = ((keepAliveNextPingTime - now) / 1000L).coerceAtLeast(0L)
             val mm = remSec / 60L
             val ss = remSec % 60L
-            keepAliveNextPingLine?.text = String.format(Locale.US, "NEXT PING %02d:%02d", mm, ss)
-            keepAliveNextPingLine?.setTextColor(Color.parseColor("#38BDF8"))
+            keepAliveNextPingLine?.text = String.format(Locale.US, "Next ping %02d:%02d", mm, ss)
+            keepAliveNextPingLine?.setTextColor(Color.parseColor("#FF8A65"))
         } else if (isKeepAlivePinging) {
             val elapsedSec = ((now - keepAlivePingStartedAt) / 1000L).coerceAtLeast(0L)
-            keepAliveNextPingLine?.text = if (elapsedSec >= 3L) "NEXT PING waking ${elapsedSec}s" else "NEXT PING checking..."
-            keepAliveNextPingLine?.setTextColor(Color.parseColor("#F59E0B"))
+            keepAliveNextPingLine?.text = if (elapsedSec >= 3L) "Waking server (${elapsedSec}s)..." else "Checking server..."
+            keepAliveNextPingLine?.setTextColor(Color.parseColor("#FBBF24"))
         } else {
-            keepAliveNextPingLine?.text = "NEXT PING --:--"
-            keepAliveNextPingLine?.setTextColor(Color.parseColor("#64748B"))
+            keepAliveNextPingLine?.text = "Next ping --:--"
+            keepAliveNextPingLine?.setTextColor(Color.parseColor("#6B7280"))
         }
 
-        // 4. AWAKE FOR Xh Ym
+        // 4. Awake For Xh Ym
         val isAwakeStatus = keepAliveLastStatus == "OK" || keepAliveLastStatus == "SLOW"
         val isAwakeRecent = isAwakeStatus && keepAliveLastPingTime > 0L && (now - keepAliveLastPingTime) <= KEEP_ALIVE_FRESH_WINDOW_MS
         if (isAwakeRecent && keepAliveSessionFirstAwakeTime > 0L) {
@@ -4022,27 +4234,27 @@ class FloatingBubbleService : Service() {
             val hrs = totalMin / 60L
             val mins = totalMin % 60L
             val durStr = if (hrs > 0L) "${hrs}h ${mins}m" else "${mins}m"
-            keepAliveAwakeForLine?.text = "AWAKE FOR $durStr"
+            keepAliveAwakeForLine?.text = "Awake for $durStr"
             keepAliveAwakeForLine?.setTextColor(if (keepAliveLastStatus == "SLOW") Color.parseColor("#FBBF24") else Color.parseColor("#34D399"))
         } else if (keepAliveLastStatus == "SLEEP") {
-            keepAliveAwakeForLine?.text = "AWAKE FOR zz sleeping"
-            keepAliveAwakeForLine?.setTextColor(Color.parseColor("#94A3B8"))
+            keepAliveAwakeForLine?.text = "Status · sleeping"
+            keepAliveAwakeForLine?.setTextColor(Color.parseColor("#9CA3AF"))
         } else if (keepAliveLastStatus == "NO_RESPONSE" || keepAliveLastStatus == "OFFLINE" || !hasUrl) {
-            keepAliveAwakeForLine?.text = "AWAKE FOR no response"
+            keepAliveAwakeForLine?.text = "Status · no response"
             keepAliveAwakeForLine?.setTextColor(Color.parseColor("#F87171"))
         } else {
-            keepAliveAwakeForLine?.text = "AWAKE FOR 0m"
-            keepAliveAwakeForLine?.setTextColor(Color.parseColor("#64748B"))
+            keepAliveAwakeForLine?.text = "Awake for 0m"
+            keepAliveAwakeForLine?.setTextColor(Color.parseColor("#6B7280"))
         }
 
-        // 5. WAKE NOW button state
+        // 5. Wake Now button state
         wakeNowBtn?.let { btn ->
             if (isKeepAlivePinging) {
-                btn.text = "WAKING SERVER..."
+                btn.text = "Waking Server..."
                 btn.isEnabled = false
-                btn.alpha = 0.75f
+                btn.alpha = 0.72f
             } else {
-                btn.text = "WAKE NOW"
+                btn.text = "Wake Now"
                 btn.isEnabled = true
                 btn.alpha = 1.0f
             }
@@ -4194,15 +4406,15 @@ class FloatingBubbleService : Service() {
     }
 
     // -------------------------------------------------------------------------
-    // 6. HARDWARE MACHINE CUSTOM VIEWS
+    // 6. GAMING OVERLAY CUSTOM VIEWS
     // -------------------------------------------------------------------------
 
     /**
-     * Machined Metal Latch Handle for the Edge Tab:
-     * - Dark gunmetal with bevel highlights
+     * Sleek Gaming-Style Edge Handle:
+     * - Dark translucent charcoal pill with subtle border & orange grip bar
      * - Status LED dot
-     * - Real-time state colors: IDLE (ping/ZZ/OFF), DOWNLOADING (cyan bottom-up fill + %), FINISHED (green + ✓), FAILED (red + !)
-     * - Small queue count badge
+     * - Real-time states: IDLE (ping/ZZ/OFF), DOWNLOADING (OmniDrop orange fill + %), FINISHED (emerald + ✓), FAILED (red + !)
+     * - Orange queue count badge
      */
     class EdgeLatchTabView(context: Context, private var isLeft: Boolean) : FrameLayout(context) {
         enum class TabVisualState {
@@ -4222,52 +4434,47 @@ class FloatingBubbleService : Service() {
 
         private val bodyPaint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val dlFillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val bevelLightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            this.color = Color.parseColor("#44526B")
+        private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = Color.parseColor("#38FFFFFF")
             this.style = Paint.Style.STROKE
-            this.strokeWidth = 2f * context.resources.displayMetrics.density
+            this.strokeWidth = 1.25f * context.resources.displayMetrics.density
         }
-        private val bevelDarkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            this.color = Color.parseColor("#05080E")
-            this.style = Paint.Style.STROKE
-            this.strokeWidth = 2.5f * context.resources.displayMetrics.density
-        }
-        private val highlightLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            this.color = Color.parseColor("#15FFFFFF")
-            this.style = Paint.Style.STROKE
-            this.strokeWidth = 1f * context.resources.displayMetrics.density
+        private val gripBarPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = Color.parseColor("#FF5722")
+            this.style = Paint.Style.FILL
         }
         private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            this.color = Color.parseColor("#00F0FF")
+            this.color = Color.parseColor("#F8FAFC")
             this.textSize = 10f * context.resources.displayMetrics.scaledDensity
-            this.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            this.typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             this.textAlign = Paint.Align.CENTER
         }
         private val subTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            this.color = Color.parseColor("#94A3B8")
+            this.color = Color.parseColor("#9CA3AF")
             this.textSize = 8f * context.resources.displayMetrics.scaledDensity
-            this.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.NORMAL)
+            this.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             this.textAlign = Paint.Align.CENTER
         }
         private val symbolPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             this.color = Color.WHITE
-            this.textSize = 18f * context.resources.displayMetrics.scaledDensity
-            this.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            this.textSize = 17f * context.resources.displayMetrics.scaledDensity
+            this.typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             this.textAlign = Paint.Align.CENTER
         }
         private val ledPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val ledHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val badgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            this.color = Color.parseColor("#00F0FF")
+            this.color = Color.parseColor("#FF5722")
         }
         private val badgeBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            this.color = Color.parseColor("#083344")
+            this.color = Color.parseColor("#14161D")
             this.style = Paint.Style.STROKE
             this.strokeWidth = 1.5f * context.resources.displayMetrics.density
         }
         private val badgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            this.color = Color.parseColor("#05080E")
+            this.color = Color.WHITE
             this.textSize = 8.5f * context.resources.displayMetrics.scaledDensity
-            this.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            this.typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             this.textAlign = Paint.Align.CENTER
         }
 
@@ -4330,8 +4537,8 @@ class FloatingBubbleService : Service() {
 
         private fun startPulseAnimation() {
             pulseAnimator?.cancel()
-            val anim = ValueAnimator.ofFloat(1.0f, 1.14f, 1.0f).apply {
-                this.duration = 450L
+            val anim = ValueAnimator.ofFloat(1.0f, 1.12f, 1.0f).apply {
+                this.duration = 420L
                 this.repeatCount = 2
                 this.addUpdateListener { va ->
                     val v = va.animatedValue as Float
@@ -4344,6 +4551,12 @@ class FloatingBubbleService : Service() {
             anim.start()
         }
 
+        override fun onDetachedFromWindow() {
+            pulseAnimator?.cancel()
+            pulseAnimator = null
+            super.onDetachedFromWindow()
+        }
+
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             val w = width.toFloat()
@@ -4351,7 +4564,7 @@ class FloatingBubbleService : Service() {
             if (w <= 0 || h <= 0) return
 
             val density = context.resources.displayMetrics.density
-            val r = 16f * density
+            val r = 15f * density
 
             val path = Path()
             val radii = if (isLeft) {
@@ -4362,109 +4575,117 @@ class FloatingBubbleService : Service() {
             val tabRect = RectF(0f, 0f, w, h)
             path.addRoundRect(tabRect, radii, Path.Direction.CW)
 
-            // 1. Base Body Gradient
+            // 1. Dark Translucent Charcoal Body
             when (visualState) {
                 TabVisualState.FINISHED -> {
-                    bodyPaint.shader = LinearGradient(0f, 0f, w, h, Color.parseColor("#059669"), Color.parseColor("#047857"), Shader.TileMode.CLAMP)
+                    bodyPaint.shader = LinearGradient(0f, 0f, w, h, Color.parseColor("#10B981"), Color.parseColor("#047857"), Shader.TileMode.CLAMP)
                     canvas.drawPath(path, bodyPaint)
                 }
                 TabVisualState.FAILED -> {
-                    bodyPaint.shader = LinearGradient(0f, 0f, w, h, Color.parseColor("#DC2626"), Color.parseColor("#991B1B"), Shader.TileMode.CLAMP)
+                    bodyPaint.shader = LinearGradient(0f, 0f, w, h, Color.parseColor("#EF4444"), Color.parseColor("#991B1B"), Shader.TileMode.CLAMP)
                     canvas.drawPath(path, bodyPaint)
                 }
                 else -> {
-                    bodyPaint.shader = LinearGradient(0f, 0f, w, h, Color.parseColor("#101522"), Color.parseColor("#192231"), Shader.TileMode.CLAMP)
+                    bodyPaint.shader = LinearGradient(0f, 0f, w, h, Color.parseColor("#E614161D"), Color.parseColor("#F01D202A"), Shader.TileMode.CLAMP)
                     canvas.drawPath(path, bodyPaint)
 
-                    // If DOWNLOADING: Fill from bottom up with cyan glow proportional to percent
                     if (visualState == TabVisualState.DOWNLOADING) {
                         val fillTop = h * (1f - (downloadPercent / 100f))
                         canvas.save()
                         canvas.clipPath(path)
-                        dlFillPaint.shader = LinearGradient(0f, fillTop, 0f, h, Color.parseColor("#00F0FF"), Color.parseColor("#0284C7"), Shader.TileMode.CLAMP)
-                        dlFillPaint.alpha = 180
+                        dlFillPaint.shader = LinearGradient(0f, fillTop, 0f, h, Color.parseColor("#FF6D38"), Color.parseColor("#E64A19"), Shader.TileMode.CLAMP)
+                        dlFillPaint.alpha = 205
                         canvas.drawRect(0f, fillTop, w, h, dlFillPaint)
                         canvas.restore()
                     }
                 }
             }
 
-            // 2. Bevel & Specular Highlight
-            val bevelColor = when (visualState) {
-                TabVisualState.FINISHED -> Color.parseColor("#34D399")
-                TabVisualState.FAILED -> Color.parseColor("#F87171")
-                TabVisualState.DOWNLOADING -> Color.parseColor("#00F0FF")
-                else -> if (isLeft) Color.parseColor("#44526B") else Color.parseColor("#05080E")
+            // 2. Subtle Border & Inner Accent Grip
+            borderPaint.color = when (visualState) {
+                TabVisualState.FINISHED -> Color.parseColor("#6EE7B7")
+                TabVisualState.FAILED -> Color.parseColor("#FCA5A5")
+                TabVisualState.DOWNLOADING -> Color.parseColor("#FF8A65")
+                else -> Color.parseColor("#38FFFFFF")
             }
-            bevelLightPaint.color = bevelColor
-            canvas.drawPath(path, bevelLightPaint)
-            canvas.drawLine(w * 0.5f, h * 0.15f, w * 0.5f, h * 0.85f, highlightLinePaint)
+            canvas.drawPath(path, borderPaint)
+
+            if (visualState == TabVisualState.IDLE) {
+                val gripW = 2.5f * density
+                val gripX = if (isLeft) w - (4.5f * density) - gripW else (4.5f * density)
+                val gripRect = RectF(gripX, h * 0.34f, gripX + gripW, h * 0.66f)
+                gripBarPaint.color = Color.parseColor("#99FF5722")
+                canvas.drawRoundRect(gripRect, gripW, gripW, gripBarPaint)
+            }
 
             val scale = (h / (74f * density)).coerceIn(0.75f, 1.35f)
             textPaint.textSize = (10f * scale) * context.resources.displayMetrics.scaledDensity
             subTextPaint.textSize = (8f * scale) * context.resources.displayMetrics.scaledDensity
 
-            // 3. Status LED Dot
+            // 3. Status LED Dot with soft halo
             val ledColor = when (visualState) {
-                TabVisualState.FINISHED -> Color.parseColor("#34D399")
-                TabVisualState.FAILED -> Color.parseColor("#F87171")
-                TabVisualState.DOWNLOADING -> Color.parseColor("#00F0FF")
+                TabVisualState.FINISHED -> Color.parseColor("#A7F3D0")
+                TabVisualState.FAILED -> Color.parseColor("#FECACA")
+                TabVisualState.DOWNLOADING -> Color.parseColor("#FFAB91")
                 else -> when (state) {
                     "ONLINE" -> Color.parseColor("#10B981")
                     "SLOW", "WAKING", "SLEEP" -> Color.parseColor("#F59E0B")
                     else -> Color.parseColor("#EF4444")
                 }
             }
+            ledHaloPaint.color = ledColor
+            ledHaloPaint.alpha = 70
+            canvas.drawCircle(w * 0.5f, h * 0.21f, 5.5f * density * scale, ledHaloPaint)
             ledPaint.color = ledColor
-            canvas.drawCircle(w * 0.5f, h * 0.20f, 3.5f * density * scale, ledPaint)
+            canvas.drawCircle(w * 0.5f, h * 0.21f, 3.2f * density * scale, ledPaint)
 
             // 4. Center Display Text / Symbol
-            val textY = h * 0.60f
+            val textY = h * 0.61f
             when (visualState) {
                 TabVisualState.FINISHED -> {
-                    symbolPaint.textSize = (17f * scale) * context.resources.displayMetrics.scaledDensity
+                    symbolPaint.textSize = (16f * scale) * context.resources.displayMetrics.scaledDensity
                     canvas.drawText("✓", w * 0.5f, textY + (2f * density * scale), symbolPaint)
                 }
                 TabVisualState.FAILED -> {
-                    symbolPaint.textSize = (19f * scale) * context.resources.displayMetrics.scaledDensity
+                    symbolPaint.textSize = (18f * scale) * context.resources.displayMetrics.scaledDensity
                     canvas.drawText("!", w * 0.5f, textY + (2f * density * scale), symbolPaint)
                 }
                 TabVisualState.DOWNLOADING -> {
-                    textPaint.color = Color.parseColor("#00F0FF")
+                    textPaint.color = Color.WHITE
                     canvas.drawText("${downloadPercent}%", w * 0.5f, textY, textPaint)
                 }
                 TabVisualState.IDLE -> {
                     when (state) {
                         "ONLINE" -> {
-                            textPaint.color = Color.parseColor("#00F0FF")
+                            textPaint.color = Color.parseColor("#F8FAFC")
                             val display = if (pingMs in 0..999) "$pingMs" else if (pingMs > 999) String.format(Locale.US, "%.1fs", pingMs / 1000.0) else "—"
                             canvas.drawText(display, w * 0.5f, textY, textPaint)
                             if (pingMs in 0..999) {
-                                canvas.drawText("ms", w * 0.5f, textY + (12f * density * scale), subTextPaint)
+                                canvas.drawText("ms", w * 0.5f, textY + (11f * density * scale), subTextPaint)
                             }
                         }
                         "SLOW" -> {
-                            textPaint.color = Color.parseColor("#F59E0B")
+                            textPaint.color = Color.parseColor("#FBBF24")
                             val display = if (pingMs >= 0) String.format(Locale.US, "%.1fs", pingMs / 1000.0) else "SLOW"
                             canvas.drawText(display, w * 0.5f, textY, textPaint)
                         }
                         "SLEEP" -> {
-                            textPaint.color = Color.parseColor("#94A3B8")
+                            textPaint.color = Color.parseColor("#9CA3AF")
                             canvas.drawText("ZZ", w * 0.5f, textY, textPaint)
                         }
                         "WAKING" -> {
-                            textPaint.color = Color.parseColor("#F59E0B")
+                            textPaint.color = Color.parseColor("#FBBF24")
                             canvas.drawText("...", w * 0.5f, textY, textPaint)
                         }
                         else -> {
-                            textPaint.color = Color.parseColor("#EF4444")
+                            textPaint.color = Color.parseColor("#F87171")
                             canvas.drawText("ERR", w * 0.5f, textY, textPaint)
                         }
                     }
                 }
             }
 
-            // 5. Queue Badge (if queueCount > 0)
+            // 5. Orange Queue Badge
             if (queueCount > 0) {
                 val badgeX = if (isLeft) w - (8f * density) else (8f * density)
                 val badgeY = 9f * density
@@ -4477,26 +4698,19 @@ class FloatingBubbleService : Service() {
     }
 
     /**
-     * Machine Card Body with brushed-metal bevel, corner screws, and solid gunmetal
+     * Gaming Overlay Translucent Charcoal Card with Rounded Corners and Subtle Rim Border
      */
     class MachineCardView(context: Context) : FrameLayout(context) {
         private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            this.color = Color.parseColor("#07FFFFFF")
-            this.strokeWidth = 1f
-        }
-        private val bevelLightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            this.color = Color.parseColor("#344259")
+        private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = Color.parseColor("#2BFFFFFF")
             this.style = Paint.Style.STROKE
-            this.strokeWidth = 2f * context.resources.displayMetrics.density
+            this.strokeWidth = 1.25f * context.resources.displayMetrics.density
         }
-        private val screwOuterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            this.color = Color.parseColor("#263245")
-        }
-        private val screwSlotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            this.color = Color.parseColor("#0A0D13")
-            this.strokeWidth = 1.5f * context.resources.displayMetrics.density
+        private val topSheenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = Color.parseColor("#18FFFFFF")
             this.style = Paint.Style.STROKE
+            this.strokeWidth = 1f * context.resources.displayMetrics.density
         }
 
         init {
@@ -4504,7 +4718,7 @@ class FloatingBubbleService : Service() {
         }
 
         fun setGlowColor(color: Int) {
-            bevelLightPaint.color = color
+            borderPaint.color = color
             postInvalidate()
         }
 
@@ -4514,75 +4728,131 @@ class FloatingBubbleService : Service() {
             if (w <= 0 || h <= 0) return
 
             val density = context.resources.displayMetrics.density
-            val r = 18f * density
+            val r = 22f * density
+            val inset = 0.75f * density
+            val rect = RectF(inset, inset, w - inset, h - inset)
 
-            // 1. Opaque Dark Gunmetal Body Gradient
-            bgPaint.shader = LinearGradient(0f, 0f, 0f, h, Color.parseColor("#0B0E14"), Color.parseColor("#151A24"), Shader.TileMode.CLAMP)
-            val rect = RectF(0f, 0f, w, h)
+            // 1. Dark Translucent Charcoal Gradient
+            bgPaint.shader = LinearGradient(
+                0f, 0f, 0f, h,
+                Color.parseColor("#EC12141A"),
+                Color.parseColor("#F2191C25"),
+                Shader.TileMode.CLAMP
+            )
             canvas.drawRoundRect(rect, r, r, bgPaint)
 
-            // 2. Faint Scanlines
-            var y = 8f * density
-            while (y < h) {
-                canvas.drawLine(0f, y, w, y, gridPaint)
-                y += 6f * density
-            }
+            // 2. Subtle Top Inner Highlight
+            val sheenInset = 2f * density
+            canvas.drawLine(r, sheenInset, w - r, sheenInset, topSheenPaint)
 
-            // 3. Beveled Metallic Bezel
-            canvas.drawRoundRect(rect, r, r, bevelLightPaint)
-
-            // 4. Four Corner Screws
-            val inset = 12f * density
-            val screwR = 4f * density
-            val corners = arrayOf(
-                Pair(inset, inset),
-                Pair(w - inset, inset),
-                Pair(inset, h - inset),
-                Pair(w - inset, h - inset)
-            )
-            for (p in corners) {
-                canvas.drawCircle(p.first, p.second, screwR, screwOuterPaint)
-                canvas.drawLine(p.first - 2.5f * density, p.second, p.first + 2.5f * density, p.second, screwSlotPaint)
-                canvas.drawLine(p.first, p.second - 2.5f * density, p.first, p.second + 2.5f * density, screwSlotPaint)
-            }
+            // 3. Crisp Border
+            canvas.drawRoundRect(rect, r, r, borderPaint)
 
             super.onDraw(canvas)
         }
     }
 
     /**
-     * Segmented LED Progress Bar with glowing active blocks
+     * Smooth Animated Gaming Download Progress Bar with Percentage Transitions & Shimmer
      */
     class SegmentedProgressBar(context: Context) : View(context) {
-        private var progressPercent: Int = 0
-        private val totalSegments = 16
-        private var barColor: Int = Color.parseColor("#00F0FF")
-        private val activePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            this.color = Color.parseColor("#00F0FF")
-        }
-        private val inactivePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            this.color = Color.parseColor("#131B29")
+        private var targetPercent: Int = 0
+        private var displayedPercent: Float = 0f
+        private var shimmerPhase: Float = 0f
+        private var barColor: Int = Color.parseColor("#FF5722")
+        private var progressAnimator: ValueAnimator? = null
+        private var shimmerAnimator: ValueAnimator? = null
+
+        private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = Color.parseColor("#242938")
             this.style = Paint.Style.FILL
         }
-        private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            this.color = Color.parseColor("#1E2B3E")
-            this.style = Paint.Style.STROKE
-            this.strokeWidth = 1f
+        private val activePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.style = Paint.Style.FILL
         }
+        private val shimmerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.style = Paint.Style.FILL
+        }
+        private val clipPath = Path()
 
         init {
             setWillNotDraw(false)
         }
 
         fun setProgress(pct: Int) {
-            progressPercent = pct.coerceIn(0, 100)
-            postInvalidate()
+            val clamped = pct.coerceIn(0, 100)
+            targetPercent = clamped
+
+            if (clamped == 0) {
+                progressAnimator?.cancel()
+                displayedPercent = 0f
+                stopShimmer()
+                postInvalidate()
+                return
+            }
+
+            if (clamped in 1..99) {
+                startShimmerIfNeeded()
+            } else {
+                stopShimmer()
+            }
+
+            val startVal = displayedPercent
+            if (Math.abs(clamped.toFloat() - startVal) < 0.25f) {
+                displayedPercent = clamped.toFloat()
+                postInvalidate()
+                return
+            }
+
+            post {
+                progressAnimator?.cancel()
+                progressAnimator = ValueAnimator.ofFloat(displayedPercent, clamped.toFloat()).apply {
+                    this.duration = 220L
+                    this.interpolator = DecelerateInterpolator()
+                    this.addUpdateListener { va ->
+                        displayedPercent = va.animatedValue as Float
+                        invalidate()
+                    }
+                    this.start()
+                }
+            }
         }
 
         fun setProgressColor(color: Int) {
             barColor = color
-            activePaint.color = color
             postInvalidate()
+        }
+
+        private fun startShimmerIfNeeded() {
+            if (shimmerAnimator?.isRunning == true) return
+            post {
+                if (shimmerAnimator?.isRunning == true || targetPercent <= 0 || targetPercent >= 100) return@post
+                shimmerAnimator = ValueAnimator.ofFloat(-0.35f, 1.35f).apply {
+                    this.duration = 1250L
+                    this.repeatCount = ValueAnimator.INFINITE
+                    this.interpolator = LinearInterpolator()
+                    this.addUpdateListener { va ->
+                        shimmerPhase = va.animatedValue as Float
+                        invalidate()
+                    }
+                    this.start()
+                }
+            }
+        }
+
+        private fun stopShimmer() {
+            post {
+                shimmerAnimator?.cancel()
+                shimmerAnimator = null
+            }
+        }
+
+        override fun onDetachedFromWindow() {
+            progressAnimator?.cancel()
+            progressAnimator = null
+            shimmerAnimator?.cancel()
+            shimmerAnimator = null
+            super.onDetachedFromWindow()
         }
 
         override fun onDraw(canvas: Canvas) {
@@ -4591,30 +4861,46 @@ class FloatingBubbleService : Service() {
             val h = height.toFloat()
             if (w <= 0 || h <= 0) return
 
-            val density = context.resources.displayMetrics.density
-            val gap = 3f * density
-            val segmentW = (w - (gap * (totalSegments - 1))) / totalSegments.toFloat()
-            val activeCount = ((progressPercent / 100f) * totalSegments).toInt()
+            val radius = h * 0.5f
+            val trackRect = RectF(0f, 0f, w, h)
+            canvas.drawRoundRect(trackRect, radius, radius, trackPaint)
 
+            val fraction = (displayedPercent / 100f).coerceIn(0f, 1f)
+            if (fraction <= 0.002f) return
+
+            val fillW = (w * fraction).coerceAtLeast(h)
+            val fillRect = RectF(0f, 0f, fillW.coerceAtMost(w), h)
+
+            val isDefaultOrange = (barColor == Color.parseColor("#FF5722"))
+            activePaint.shader = if (isDefaultOrange) {
+                LinearGradient(0f, 0f, fillRect.right, 0f, Color.parseColor("#FF5722"), Color.parseColor("#FF8A65"), Shader.TileMode.CLAMP)
+            } else {
+                null
+            }
             activePaint.color = barColor
+            canvas.drawRoundRect(fillRect, radius, radius, activePaint)
 
-            for (i in 0 until totalSegments) {
-                val left = i * (segmentW + gap)
-                val right = left + segmentW
-                val r = RectF(left, 0f, right, h)
-
-                if (i < activeCount) {
-                    canvas.drawRoundRect(r, 2f * density, 2f * density, activePaint)
-                } else {
-                    canvas.drawRoundRect(r, 2f * density, 2f * density, inactivePaint)
-                    canvas.drawRoundRect(r, 2f * density, 2f * density, borderPaint)
-                }
+            if (targetPercent in 1..99 && shimmerAnimator?.isRunning == true) {
+                clipPath.reset()
+                clipPath.addRoundRect(fillRect, radius, radius, Path.Direction.CW)
+                canvas.save()
+                canvas.clipPath(clipPath)
+                val bandW = w * 0.25f
+                val cx = shimmerPhase * fillRect.right
+                shimmerPaint.shader = LinearGradient(
+                    cx - bandW, 0f, cx + bandW, 0f,
+                    intArrayOf(Color.TRANSPARENT, Color.parseColor("#4DFFFFFF"), Color.TRANSPARENT),
+                    null,
+                    Shader.TileMode.CLAMP
+                )
+                canvas.drawRect(fillRect, shimmerPaint)
+                canvas.restore()
             }
         }
     }
 
     /**
-     * Hardware Ping Graph with 400ms & 1.5s threshold markers and glowing trace line
+     * Modern Network Latency Sparkline Card with 400ms & 1.5s Thresholds
      */
     class PingGraphView(context: Context) : View(context) {
         private val samples = ArrayList<Int>(30)
@@ -4624,35 +4910,44 @@ class FloatingBubbleService : Service() {
 
         private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             this.style = Paint.Style.STROKE
-            this.strokeWidth = 2.5f * density
+            this.strokeWidth = 2.2f * density
             this.strokeCap = Paint.Cap.ROUND
             this.strokeJoin = Paint.Join.ROUND
         }
         private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             this.style = Paint.Style.FILL
         }
+        private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = Color.parseColor("#FF8A65")
+            this.style = Paint.Style.FILL
+        }
         private val thresholdPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             this.style = Paint.Style.STROKE
-            this.color = Color.parseColor("#2A3B54")
+            this.color = Color.parseColor("#1DFFFFFF")
             this.strokeWidth = 1f * density
         }
         private val thresholdTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            this.color = Color.parseColor("#546885")
+            this.color = Color.parseColor("#6B7280")
             this.textSize = 7.5f * scaledDensity
-            this.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            this.typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             this.textAlign = Paint.Align.RIGHT
+        }
+        private val titleTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = Color.parseColor("#7C8596")
+            this.textSize = 8f * scaledDensity
+            this.typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            this.textAlign = Paint.Align.LEFT
         }
         private val linePath = Path()
         private val fillPath = Path()
 
         init {
-            val shape = GradientDrawable().apply {
+            this.background = GradientDrawable().apply {
                 this.shape = GradientDrawable.RECTANGLE
-                this.cornerRadius = 6f * density
-                this.setColor(Color.parseColor("#0A0E16"))
-                this.setStroke((1 * density).toInt(), Color.parseColor("#1C2638"))
+                this.cornerRadius = 12f * density
+                this.setColor(Color.parseColor("#CC161922"))
+                this.setStroke((1 * density).toInt(), Color.parseColor("#1EFFFFFF"))
             }
-            this.background = shape
         }
 
         fun addSample(pingMs: Int) {
@@ -4668,7 +4963,7 @@ class FloatingBubbleService : Service() {
             val minPing = 0f
             val clamped = pingMs.coerceIn(minPing, maxPing)
             val norm = 1f - ((clamped - minPing) / (maxPing - minPing))
-            return (norm * (h * 0.78f)) + (h * 0.11f)
+            return (norm * (h * 0.72f)) + (h * 0.16f)
         }
 
         override fun onDraw(canvas: Canvas) {
@@ -4677,14 +4972,15 @@ class FloatingBubbleService : Service() {
             val h = height.toFloat()
             if (w <= 0 || h <= 0) return
 
-            // Faint horizontal threshold lines at 400ms and 1.5s
+            canvas.drawText("LATENCY", 9f * density, 12f * density, titleTextPaint)
+
             val y400 = pingToY(400f, h)
             val y1500 = pingToY(1500f, h)
             canvas.drawLine(0f, y400, w, y400, thresholdPaint)
-            canvas.drawText("400ms", w - (4f * density), y400 - (2f * density), thresholdTextPaint)
+            canvas.drawText("400ms", w - (6f * density), y400 - (2f * density), thresholdTextPaint)
 
             canvas.drawLine(0f, y1500, w, y1500, thresholdPaint)
-            canvas.drawText("1.5s", w - (4f * density), y1500 + (8f * density), thresholdTextPaint)
+            canvas.drawText("1.5s", w - (6f * density), y1500 + (8f * density), thresholdTextPaint)
 
             if (samples.size < 2) return
 
@@ -4693,10 +4989,12 @@ class FloatingBubbleService : Service() {
 
             val stepX = w / (maxSamples - 1).toFloat()
             val startIndex = maxSamples - samples.size
+            var lastY = h * 0.5f
 
             for (i in samples.indices) {
                 val x = (startIndex + i) * stepX
                 val y = pingToY(samples[i].toFloat(), h)
+                lastY = y
 
                 if (i == 0) {
                     linePath.moveTo(x, y)
@@ -4712,21 +5010,23 @@ class FloatingBubbleService : Service() {
             fillPath.lineTo(lastX, h)
             fillPath.close()
 
-            fillPaint.shader = LinearGradient(0f, 0f, 0f, h, Color.parseColor("#4400F0FF"), Color.parseColor("#0000F0FF"), Shader.TileMode.CLAMP)
+            fillPaint.shader = LinearGradient(0f, 0f, 0f, h, Color.parseColor("#3DFF5722"), Color.parseColor("#00FF5722"), Shader.TileMode.CLAMP)
             canvas.drawPath(fillPath, fillPaint)
 
-            linePaint.shader = LinearGradient(0f, 0f, w, 0f, Color.parseColor("#00F0FF"), Color.parseColor("#38BDF8"), Shader.TileMode.CLAMP)
+            linePaint.shader = LinearGradient(0f, 0f, w, 0f, Color.parseColor("#FF5722"), Color.parseColor("#FF8A65"), Shader.TileMode.CLAMP)
             canvas.drawPath(linePath, linePaint)
+
+            canvas.drawCircle(lastX - (2f * density), lastY, 3f * density, dotPaint)
         }
     }
 
     /**
-     * Circular Server Reactor Core Ring
-     * - AWAKE: green ring with slow breathing pulse
-     * - WAKING: amber spinning ring with elapsed seconds ("WAKING 12s")
-     * - SLEEP: grey ring ("ZZ SLEEPING")
-     * - OFFLINE: red ring ("OFFLINE")
-     * - Flashes once whenever a ping succeeds
+     * Circular Server Status Ring
+     * - AWAKE: emerald ring with breathing halo
+     * - WAKING: amber rotating comet arcs with elapsed seconds
+     * - SLEEP: slate ring
+     * - NO_RESPONSE / OFFLINE: red ring
+     * - Flashes smoothly when ping succeeds
      */
     class ServerReactorView(context: Context) : View(context) {
         private val density = context.resources.displayMetrics.density
@@ -4742,18 +5042,18 @@ class FloatingBubbleService : Service() {
         private var flashAnimator: ValueAnimator? = null
 
         private val coreBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            this.color = Color.parseColor("#080C14")
+            this.color = Color.parseColor("#13161E")
             this.style = Paint.Style.FILL
         }
         private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            this.color = Color.parseColor("#1A2436")
+            this.color = Color.parseColor("#252B3B")
             this.style = Paint.Style.STROKE
-            this.strokeWidth = 4.5f * density
+            this.strokeWidth = 4.2f * density
         }
         private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             this.style = Paint.Style.STROKE
             this.strokeCap = Paint.Cap.ROUND
-            this.strokeWidth = 4.5f * density
+            this.strokeWidth = 4.2f * density
         }
         private val pulseHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             this.style = Paint.Style.STROKE
@@ -4762,17 +5062,17 @@ class FloatingBubbleService : Service() {
         private val flashPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             this.style = Paint.Style.STROKE
             this.color = Color.parseColor("#6EE7B7")
-            this.strokeWidth = 6f * density
+            this.strokeWidth = 5.5f * density
         }
         private val primaryTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            this.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            this.typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             this.textAlign = Paint.Align.CENTER
             this.textSize = 9.5f * scaledDensity
         }
         private val subTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            this.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            this.typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             this.textAlign = Paint.Align.CENTER
-            this.textSize = 8.5f * scaledDensity
+            this.textSize = 8f * scaledDensity
         }
 
         fun updateState(newMode: String, wakingSec: Int, latencyMs: Int = -1) {
@@ -4833,7 +5133,7 @@ class FloatingBubbleService : Service() {
 
             val cx = w * 0.5f
             val cy = h * 0.5f
-            val radius = (Math.min(w, h) * 0.5f) - (7f * density)
+            val radius = (Math.min(w, h) * 0.5f) - (6f * density)
 
             canvas.drawCircle(cx, cy, radius, coreBgPaint)
             canvas.drawCircle(cx, cy, radius, trackPaint)
@@ -4843,20 +5143,20 @@ class FloatingBubbleService : Service() {
 
             when (mode) {
                 "AWAKE" -> {
-                    val alpha = (145 + (110 * pulseNorm)).toInt().coerceIn(0, 255)
+                    val alpha = (155 + (100 * pulseNorm)).toInt().coerceIn(0, 255)
                     ringPaint.color = Color.parseColor("#10B981")
                     ringPaint.alpha = alpha
                     canvas.drawCircle(cx, cy, radius, ringPaint)
 
                     pulseHaloPaint.color = Color.parseColor("#34D399")
-                    pulseHaloPaint.alpha = (40 + (90 * pulseNorm)).toInt().coerceIn(0, 255)
-                    canvas.drawCircle(cx, cy, radius + (2.5f * density * pulseNorm), pulseHaloPaint)
+                    pulseHaloPaint.alpha = (35 + (80 * pulseNorm)).toInt().coerceIn(0, 255)
+                    canvas.drawCircle(cx, cy, radius + (2.2f * density * pulseNorm), pulseHaloPaint)
 
                     primaryTextPaint.color = Color.parseColor("#34D399")
                     canvas.drawText("AWAKE", cx, cy + (3.5f * density), primaryTextPaint)
                 }
                 "SLOW" -> {
-                    val alpha = (155 + (100 * pulseNorm)).toInt().coerceIn(0, 255)
+                    val alpha = (160 + (95 * pulseNorm)).toInt().coerceIn(0, 255)
                     ringPaint.color = Color.parseColor("#F59E0B")
                     ringPaint.alpha = alpha
                     canvas.drawCircle(cx, cy, radius, ringPaint)
@@ -4868,15 +5168,15 @@ class FloatingBubbleService : Service() {
                     canvas.drawText(slowSecStr, cx, cy + (9.5f * density), subTextPaint)
                 }
                 "WAKING" -> {
-                    ringPaint.color = Color.parseColor("#F59E0B")
+                    ringPaint.color = Color.parseColor("#FF5722")
                     ringPaint.alpha = 255
                     canvas.drawArc(oval, animPhase, 140f, false, ringPaint)
                     canvas.drawArc(oval, animPhase + 180f, 90f, false, ringPaint)
 
-                    primaryTextPaint.color = Color.parseColor("#FBBF24")
+                    primaryTextPaint.color = Color.parseColor("#FF8A65")
                     if (wakingSeconds > 3) {
                         canvas.drawText("WAKING", cx, cy - (1.5f * density), primaryTextPaint)
-                        subTextPaint.color = Color.parseColor("#FDE68A")
+                        subTextPaint.color = Color.parseColor("#FFAB91")
                         canvas.drawText("${wakingSeconds}s", cx, cy + (10f * density), subTextPaint)
                     } else {
                         canvas.drawText("WAKING", cx, cy + (3.5f * density), primaryTextPaint)
@@ -4888,19 +5188,15 @@ class FloatingBubbleService : Service() {
                     canvas.drawCircle(cx, cy, radius, ringPaint)
 
                     primaryTextPaint.color = Color.parseColor("#F87171")
-                    canvas.drawText("NO", cx, cy - (1.5f * density), primaryTextPaint)
-                    subTextPaint.color = Color.parseColor("#FCA5A5")
-                    canvas.drawText("RESPONSE", cx, cy + (9.5f * density), subTextPaint)
+                    canvas.drawText("OFFLINE", cx, cy + (3.5f * density), primaryTextPaint)
                 }
                 else -> {
-                    ringPaint.color = Color.parseColor("#64748B")
+                    ringPaint.color = Color.parseColor("#6B7280")
                     ringPaint.alpha = 180
                     canvas.drawCircle(cx, cy, radius, ringPaint)
 
-                    primaryTextPaint.color = Color.parseColor("#94A3B8")
-                    canvas.drawText("ZZ", cx, cy - (1.5f * density), primaryTextPaint)
-                    subTextPaint.color = Color.parseColor("#64748B")
-                    canvas.drawText("SLEEPING", cx, cy + (9.5f * density), subTextPaint)
+                    primaryTextPaint.color = Color.parseColor("#9CA3AF")
+                    canvas.drawText("SLEEP", cx, cy + (3.5f * density), primaryTextPaint)
                 }
             }
 
@@ -4912,43 +5208,69 @@ class FloatingBubbleService : Service() {
     }
 
     /**
-     * Speedometer-style Arc Gauge showing live download speed in MB/s
+     * Smoothly Animated Speedometer Arc Gauge showing live download speed in MB/s
      */
     class SpeedArcGaugeView(context: Context) : View(context) {
         private val density = context.resources.displayMetrics.density
         private val scaledDensity = context.resources.displayMetrics.scaledDensity
-        private var speedMb: Float = 0f
+        private var targetSpeedMb: Float = 0f
+        private var displayedSpeedMb: Float = 0f
+        private var speedAnimator: ValueAnimator? = null
 
         private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            this.color = Color.parseColor("#182234")
+            this.color = Color.parseColor("#252B3B")
             this.style = Paint.Style.STROKE
             this.strokeCap = Paint.Cap.ROUND
-            this.strokeWidth = 5f * density
+            this.strokeWidth = 4.8f * density
         }
         private val activePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             this.style = Paint.Style.STROKE
             this.strokeCap = Paint.Cap.ROUND
-            this.strokeWidth = 5f * density
+            this.strokeWidth = 4.8f * density
         }
         private val valuePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            this.color = Color.parseColor("#E0F2FE")
-            this.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            this.color = Color.parseColor("#F8FAFC")
+            this.typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             this.textAlign = Paint.Align.CENTER
-            this.textSize = 11.5f * scaledDensity
+            this.textSize = 12.5f * scaledDensity
         }
         private val unitPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            this.color = Color.parseColor("#64748B")
-            this.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            this.color = Color.parseColor("#9CA3AF")
+            this.typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             this.textAlign = Paint.Align.CENTER
             this.textSize = 7.5f * scaledDensity
         }
 
         fun setSpeedMb(mbPerSec: Float) {
             val next = mbPerSec.coerceAtLeast(0f)
-            if (Math.abs(next - speedMb) > 0.01f || (next == 0f && speedMb != 0f)) {
-                speedMb = next
-                postInvalidate()
+            if (Math.abs(next - targetSpeedMb) <= 0.01f && !(next == 0f && targetSpeedMb != 0f)) {
+                return
             }
+            targetSpeedMb = next
+            if (next == 0f) {
+                speedAnimator?.cancel()
+                displayedSpeedMb = 0f
+                postInvalidate()
+                return
+            }
+            post {
+                speedAnimator?.cancel()
+                speedAnimator = ValueAnimator.ofFloat(displayedSpeedMb, next).apply {
+                    this.duration = 240L
+                    this.interpolator = DecelerateInterpolator()
+                    this.addUpdateListener { va ->
+                        displayedSpeedMb = va.animatedValue as Float
+                        invalidate()
+                    }
+                    this.start()
+                }
+            }
+        }
+
+        override fun onDetachedFromWindow() {
+            speedAnimator?.cancel()
+            speedAnimator = null
+            super.onDetachedFromWindow()
         }
 
         override fun onDraw(canvas: Canvas) {
@@ -4966,20 +5288,25 @@ class FloatingBubbleService : Service() {
             canvas.drawArc(oval, 150f, 240f, false, trackPaint)
 
             val maxScale = 25f
-            val fraction = (speedMb / maxScale).coerceIn(0f, 1f)
+            val fraction = (displayedSpeedMb / maxScale).coerceIn(0f, 1f)
             if (fraction > 0.005f) {
-                activePaint.shader = LinearGradient(left, top, left + diameter, top, Color.parseColor("#00F0FF"), Color.parseColor("#10B981"), Shader.TileMode.CLAMP)
+                activePaint.shader = LinearGradient(
+                    left, top, left + diameter, top,
+                    Color.parseColor("#FF5722"),
+                    Color.parseColor("#FFB300"),
+                    Shader.TileMode.CLAMP
+                )
                 canvas.drawArc(oval, 150f, 240f * fraction, false, activePaint)
             }
 
             val cx = w * 0.5f
-            val cy = top + diameter * 0.52f
+            val cy = top + diameter * 0.54f
             val speedStr = when {
-                speedMb <= 0.01f -> "0.0"
-                speedMb >= 100f -> String.format(Locale.US, "%.0f", speedMb)
-                else -> String.format(Locale.US, "%.1f", speedMb)
+                displayedSpeedMb <= 0.01f -> "0.0"
+                displayedSpeedMb >= 100f -> String.format(Locale.US, "%.0f", displayedSpeedMb)
+                else -> String.format(Locale.US, "%.1f", displayedSpeedMb)
             }
-            valuePaint.color = if (speedMb > 0.05f) Color.parseColor("#00F0FF") else Color.parseColor("#94A3B8")
+            valuePaint.color = if (displayedSpeedMb > 0.05f) Color.parseColor("#FF8A65") else Color.parseColor("#CBD5E1")
             canvas.drawText(speedStr, cx, cy, valuePaint)
             canvas.drawText("MB/s", cx, cy + (10f * density), unitPaint)
         }
