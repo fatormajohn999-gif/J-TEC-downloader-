@@ -180,6 +180,12 @@ export interface VideoDownloaderPlugin {
   saveDevSessionToken(options: { token: string }): Promise<{ saved: boolean }>;
   getDevSessionToken(): Promise<{ token: string | null }>;
   clearDevSessionToken(): Promise<{ cleared: boolean }>;
+  getNativeServerConfig(): Promise<{
+    backendUrl: string;
+    backupBackendUrl: string;
+    autoSwitchToBackup: boolean;
+    activeServer: 'primary' | 'backup';
+  }>;
   addListener(
     eventName: 'onUrlReceived',
     listenerFunc: (data: { url: string }) => void
@@ -650,6 +656,27 @@ const VideoDownloaderWeb: VideoDownloaderPlugin = {
   },
   async clearDevSessionToken() {
     return { cleared: true };
+  },
+  async getNativeServerConfig() {
+    try {
+      const raw = localStorage.getItem('omnidrop_settings_v1');
+      const parsed = raw ? JSON.parse(raw) : {};
+      const activeRaw = localStorage.getItem('omnidrop_active_server_v1');
+      const activeParsed = activeRaw ? JSON.parse(activeRaw) : {};
+      return {
+        backendUrl: typeof parsed?.backendUrl === 'string' ? parsed.backendUrl : '',
+        backupBackendUrl: typeof parsed?.backupBackendUrl === 'string' ? parsed.backupBackendUrl : '',
+        autoSwitchToBackup: parsed?.autoSwitchToBackup ?? true,
+        activeServer: activeParsed?.activeServer === 'backup' ? 'backup' : 'primary',
+      };
+    } catch {
+      return {
+        backendUrl: '',
+        backupBackendUrl: '',
+        autoSwitchToBackup: true,
+        activeServer: 'primary',
+      };
+    }
   },
   async addListener() {
     return {

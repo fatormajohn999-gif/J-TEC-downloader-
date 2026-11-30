@@ -209,7 +209,33 @@ export default function App() {
   };
 
   useEffect(() => {
-    VideoDownloader.saveNativeSettings(syncNativePrefsPayload(settings)).catch(() => {});
+    (async () => {
+      let effective = settings;
+      try {
+        const nativeCfg = await VideoDownloader.getNativeServerConfig().catch(() => null);
+        if (nativeCfg) {
+          const nextPrimary = settings.backendUrl?.trim() || nativeCfg.backendUrl?.trim() || '';
+          const nextBackup = settings.backupBackendUrl?.trim() || nativeCfg.backupBackendUrl?.trim() || '';
+          if (
+            nextPrimary !== (settings.backendUrl || '').trim() ||
+            nextBackup !== (settings.backupBackendUrl || '').trim()
+          ) {
+            effective = {
+              ...settings,
+              backendUrl: nextPrimary,
+              backupBackendUrl: nextBackup,
+              autoSwitchToBackup: settings.autoSwitchToBackup ?? nativeCfg.autoSwitchToBackup ?? true,
+            };
+            setSettings(effective);
+            const { apiKey: _k, backupApiKey: _bk, ...safeToPersist } = effective;
+            try {
+              localStorage.setItem(STORAGE_KEY_SETTINGS, JSON.stringify(safeToPersist));
+            } catch {}
+          }
+        }
+      } catch {}
+      VideoDownloader.saveNativeSettings(syncNativePrefsPayload(effective)).catch(() => {});
+    })();
 
     // Check updates & latest release notes on app open (throttled to at most once per hour)
     checkForAppUpdate(false)

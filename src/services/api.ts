@@ -92,13 +92,13 @@ export function cleanBackendUrl(rawUrl: string): string {
   return url.replace(/\/+$/, '');
 }
 
-interface ServerTarget {
+export interface ServerTarget {
   role: 'primary' | 'backup';
   baseUrl: string;
   apiKey: string;
 }
 
-function buildCandidateServers(settings: AppSettings): ServerTarget[] {
+export function buildCandidateServers(settings: AppSettings): ServerTarget[] {
   const primaryBase = cleanBackendUrl(settings.backendUrl || '');
   const backupBase = cleanBackendUrl(settings.backupBackendUrl || '');
   const autoSwitch = settings.autoSwitchToBackup ?? true;
@@ -120,6 +120,218 @@ function buildCandidateServers(settings: AppSettings): ServerTarget[] {
   if (primaryTarget) return [primaryTarget];
   if (backupTarget) return [backupTarget];
   return [];
+}
+
+export interface AuthServerCandidate {
+  role: 'primary' | 'backup';
+  baseUrl: string;
+}
+
+export function getAuthServerCandidates(
+  settings: AppSettings,
+  options?: { isNative?: boolean; stickyActive?: 'primary' | 'backup' }
+): AuthServerCandidate[] {
+  const isNative = options?.isNative ?? Capacitor.isNativePlatform();
+  const primaryBase = cleanBackendUrl(settings.backendUrl || '');
+  const backupBase = cleanBackendUrl(settings.backupBackendUrl || '');
+  const autoSwitch = settings.autoSwitchToBackup ?? true;
+  const active = options?.stickyActive ?? getStickyActiveServer(settings);
+
+  const list: AuthServerCandidate[] = [];
+  const pushUnique = (role: 'primary' | 'backup', baseUrl: string) => {
+    if (!list.some((item) => item.baseUrl === baseUrl)) {
+      list.push({ role, baseUrl });
+    }
+  };
+
+  if (isNative) {
+    const hasPrimary = Boolean(primaryBase);
+    const hasBackup = Boolean(backupBase) && (autoSwitch || !hasPrimary);
+
+    if (active === 'backup' && hasBackup) {
+      pushUnique('backup', backupBase);
+      if (hasPrimary) pushUnique('primary', primaryBase);
+    } else {
+      if (hasPrimary) pushUnique('primary', primaryBase);
+      if (hasBackup) pushUnique('backup', backupBase);
+    }
+    return list;
+  }
+
+  // Web / PWA: honor configured primary/backup first (respecting sticky backup), then same-origin ''
+  const hasPrimary = Boolean(primaryBase);
+  const hasBackup = Boolean(backupBase) && (autoSwitch || !hasPrimary);
+
+  if (active === 'backup' && hasBackup) {
+    pushUnique('backup', backupBase);
+    if (hasPrimary) pushUnique('primary', primaryBase);
+  } else {
+    if (hasPrimary) pushUnique('primary', primaryBase);
+    if (hasBackup) pushUnique('backup', backupBase);
+  }
+  pushUnique('primary', '');
+  return list;
+}
+
+export function getAuthBaseUrl(
+  settings: AppSettings,
+  options?: { isNative?: boolean; stickyActive?: 'primary' | 'backup' }
+): string | null {
+  const candidates = getAuthServerCandidates(settings, options);
+  if (candidates.length === 0) return null;
+  return candidates[0].baseUrl;
+}
+
+export type DevAuthProbeErrorKind =
+  | 'missing_config'
+  | 'network_error'
+  | 'http_error'
+  | 'invalid_response';
+
+export interface DevAuthStatusData {
+  ready: boolean;
+  enrolled?: boolean;
+  authenticated?: boolean;
+  persistenceMode?: string;
+}
+
+export type DevAuthProbeResult =
+  | {
+      ok: true;
+      baseUrl: string;
+      role: 'primary' | 'backup';
+      status: DevAuthStatusData;
+    }
+  | {
+      ok: false;
+      kind: DevAuthProbeErrorKind;
+      httpStatus?: number;
+      message: string;
+    };
+
+export async function probeDevAuthStatus(
+  settings: AppSettings,
+  options?: {
+    isNative?: boolean;
+    stickyActive?: 'primary' | 'backup';
+    fetchImpl?: typeof fetch;
+    timeoutMs?: number;
+    online?: boolean;
+  }
+): Promise<DevAuthProbeResult> {
+  const isNative = options?.isNative ?? Capacitor.isNativePlatform();
+  const fetchFn = options?.fetchImpl ?? fetch;
+  const timeoutMs = options?.timeoutMs ?? 15000;
+  const candidates = getAuthServerCandidates(settings, {
+    isNative,
+    stickyActive: options?.stickyActive,
+  });
+
+  if (candidates.length === 0) {
+    return {
+      ok: false,
+      kind: 'missing_config',
+      message: 'No backend server is configured on this device.',
+    };
+  }
+
+  let lastFailure: {
+    kind: Exclude<DevAuthProbeErrorKind, 'missing_config'>;
+    httpStatus?: number;
+    message: string;
+  } | null = null;
+
+  for (const candidate of candidates) {
+    const endpointUrl = candidate.baseUrl ? `${candidate.baseUrl}/api/dev/status` : '/api/dev/status';
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+
+    try {
+      const res = await fetchFn(endpointUrl, {
+        method: 'GET',
+        credentials: isNative ? 'omit' : 'include',
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      clearTimeout(timeoutId);
+
+      if (!res.ok) {
+        lastFailure = {
+          kind: 'http_error',
+          httpStatus: res.status,
+          message:
+            res.status === 404
+              ? 'Developer authentication endpoint was not found on the server (HTTP 404).'
+              : res.status >= 500
+              ? `Authentication server is temporarily unavailable (HTTP ${res.status}).`
+              : `Authentication server rejected the status check (HTTP ${res.status}).`,
+        };
+        continue;
+      }
+
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      let parsed: unknown;
+      try {
+        parsed = await res.json();
+      } catch {
+        lastFailure = {
+          kind: 'invalid_response',
+          message: 'Server returned an unreadable non-JSON response.',
+        };
+        continue;
+      }
+
+      if (
+        !parsed ||
+        typeof parsed !== 'object' ||
+        typeof (parsed as DevAuthStatusData).ready !== 'boolean' ||
+        (contentType && !contentType.includes('application/json') && contentType.includes('text/html'))
+      ) {
+        lastFailure = {
+          kind: 'invalid_response',
+          message: 'Server returned an unexpected authentication status format.',
+        };
+        continue;
+      }
+
+      return {
+        ok: true,
+        baseUrl: candidate.baseUrl,
+        role: candidate.role,
+        status: parsed as DevAuthStatusData,
+      };
+    } catch (err: any) {
+      clearTimeout(timeoutId);
+      const offline =
+        options?.online === false ||
+        (typeof navigator !== 'undefined' && navigator.onLine === false);
+      if (offline) {
+        lastFailure = {
+          kind: 'network_error',
+          message: 'Device appears to be offline. Check your internet connection.',
+        };
+        break;
+      }
+      if (err?.name === 'AbortError') {
+        lastFailure = {
+          kind: 'network_error',
+          message: 'Connection to the authentication server timed out.',
+        };
+      } else {
+        lastFailure = {
+          kind: 'network_error',
+          message: 'Could not reach the authentication server over the network.',
+        };
+      }
+    }
+  }
+
+  return {
+    ok: false,
+    kind: lastFailure?.kind ?? 'network_error',
+    httpStatus: lastFailure?.httpStatus,
+    message: lastFailure?.message ?? 'Could not reach the authentication server.',
+  };
 }
 
 export function getStickyActiveServer(settings: AppSettings): 'primary' | 'backup' {

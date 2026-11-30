@@ -720,14 +720,15 @@ export function createDevAuthController(options: DevAuthOptions = {}) {
 
   function isTrustedOrigin(originHeader: string, req: Request): boolean {
     if (!originHeader) return true;
+    if (
+      originHeader === 'capacitor://localhost' ||
+      originHeader === 'ionic://localhost' ||
+      /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(originHeader)
+    ) {
+      return true;
+    }
     const host = (req.headers['x-forwarded-host'] || req.headers.host || '').toString().split(',')[0].trim();
-    const candidates = new Set<string>([
-      'http://localhost',
-      'https://localhost',
-      'capacitor://localhost',
-      'http://localhost:3000',
-      'http://127.0.0.1:3000',
-    ]);
+    const candidates = new Set<string>();
     if (host) {
       candidates.add(`https://${host}`);
       candidates.add(`http://${host}`);
@@ -740,11 +741,22 @@ export function createDevAuthController(options: DevAuthOptions = {}) {
     if (env.ALLOWED_ORIGIN) {
       for (const item of env.ALLOWED_ORIGIN.split(',')) {
         const trimmed = item.trim();
-        if (trimmed) candidates.add(trimmed);
+        if (!trimmed) continue;
+        try {
+          candidates.add(new URL(trimmed).origin);
+        } catch {
+          candidates.add(trimmed.replace(/\/+$/, ''));
+        }
       }
     }
     if (options.extraAllowedOrigins) {
-      for (const o of options.extraAllowedOrigins) candidates.add(o);
+      for (const o of options.extraAllowedOrigins) {
+        try {
+          candidates.add(new URL(o).origin);
+        } catch {
+          candidates.add(o.replace(/\/+$/, ''));
+        }
+      }
     }
     return candidates.has(originHeader);
   }
@@ -763,6 +775,7 @@ export function createDevAuthController(options: DevAuthOptions = {}) {
         'Access-Control-Allow-Headers',
         'Content-Type, Authorization, X-Requested-With'
       );
+      res.setHeader('Access-Control-Max-Age', '600');
     }
     if (req.method === 'OPTIONS') {
       return res.status(204).end();

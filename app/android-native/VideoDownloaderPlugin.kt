@@ -4910,6 +4910,27 @@ class VideoDownloaderPlugin : Plugin() {
     }
 
     @PluginMethod
+    fun getNativeServerConfig(call: PluginCall) {
+        try {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val ret = JSObject().apply {
+                this.put("backendUrl", prefs.getString("backend_url", "") ?: "")
+                this.put("backupBackendUrl", prefs.getString(PREF_BACKUP_URL, "") ?: "")
+                this.put("autoSwitchToBackup", prefs.getBoolean(PREF_AUTO_SWITCH_BACKUP, true))
+                this.put("activeServer", getStickyActiveRole(context))
+            }
+            call.resolve(ret)
+        } catch (_: Throwable) {
+            call.resolve(JSObject().apply {
+                this.put("backendUrl", "")
+                this.put("backupBackendUrl", "")
+                this.put("autoSwitchToBackup", true)
+                this.put("activeServer", "primary")
+            })
+        }
+    }
+
+    @PluginMethod
     fun clearDevSessionToken(call: PluginCall) {
         try {
             context.getSharedPreferences(DEV_SECURE_PREFS_NAME, Context.MODE_PRIVATE)

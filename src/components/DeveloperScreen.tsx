@@ -25,10 +25,13 @@ import { Capacitor } from '@capacitor/core';
 import { AppSettings, ServerHealthProbe, SpeedTestResult } from '../types';
 import {
   checkServerHealth,
+  DevAuthProbeErrorKind,
+  getAuthServerCandidates,
   getSpeedTestHistory,
   getStickyActiveServer,
   getStickyActiveServerRemainingMs,
   performServerSpeedTest,
+  probeDevAuthStatus,
   setStickyActiveServer,
   testBothServers,
 } from '../services/api';
@@ -128,38 +131,117 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
 }) => {
   const isNative = Capacitor.isNativePlatform();
   const nativeBearerRef = useRef<string | null>(null);
+  const resolvedAuthBaseRef = useRef<string | null>(null);
+  const effectiveSettingsRef = useRef<AppSettings>(settings);
 
-  // Resolve auth API base URL (same-origin on web; primary backend URL on Android Capacitor if configured)
-  const getAuthBaseUrl = useCallback(() => {
-    if (!isNative) return '';
-    const raw = (settings.backendUrl || '').trim().replace(/\/+$/, '');
-    if (!raw) return '';
-    return raw.startsWith('http://') || raw.startsWith('https://') ? raw : `https://${raw}`;
-  }, [isNative, settings.backendUrl]);
+  const resolveEffectiveSettings = useCallback(async (): Promise<{
+    merged: AppSettings;
+    stickyActive: 'primary' | 'backup';
+  }> => {
+    let merged: AppSettings = { ...settings };
+    let stickyActive = getStickyActiveServer(merged);
+
+    if (isNative) {
+      const needsPrimary = !merged.backendUrl || !merged.backendUrl.trim();
+      const needsBackup = !merged.backupBackendUrl || !merged.backupBackendUrl.trim();
+      if (needsPrimary || needsBackup) {
+        try {
+          const nativeCfg = await VideoDownloader.getNativeServerConfig().catch(() => null);
+          if (nativeCfg) {
+            merged = {
+              ...merged,
+              backendUrl: needsPrimary ? (nativeCfg.backendUrl || '') : merged.backendUrl,
+              backupBackendUrl: needsBackup ? (nativeCfg.backupBackendUrl || '') : merged.backupBackendUrl,
+              autoSwitchToBackup: merged.autoSwitchToBackup ?? nativeCfg.autoSwitchToBackup ?? true,
+            };
+            if (nativeCfg.activeServer === 'backup') {
+              stickyActive = 'backup';
+            }
+          }
+        } catch {}
+      }
+    }
+
+    effectiveSettingsRef.current = merged;
+    return { merged, stickyActive };
+  }, [isNative, settings]);
 
   const devFetch = useCallback(
     async (endpoint: string, init: RequestInit = {}) => {
-      const headers = new Headers(init.headers || {});
-      headers.set('X-Requested-With', 'OmniDrop');
-      if (init.body && !headers.has('Content-Type')) {
-        headers.set('Content-Type', 'application/json');
+      const method = (init.method || 'GET').toUpperCase();
+      const buildHeaders = () => {
+        const headers = new Headers(init.headers || {});
+        if (method !== 'GET' && method !== 'HEAD') {
+          headers.set('X-Requested-With', 'OmniDrop');
+        }
+        if (init.body && !headers.has('Content-Type')) {
+          headers.set('Content-Type', 'application/json');
+        }
+        if (isNative && nativeBearerRef.current) {
+          headers.set('Authorization', `Bearer ${nativeBearerRef.current}`);
+        }
+        return headers;
+      };
+
+      const candidates = getAuthServerCandidates(effectiveSettingsRef.current, { isNative });
+      const orderedBases: string[] = [];
+      if (resolvedAuthBaseRef.current !== null) {
+        orderedBases.push(resolvedAuthBaseRef.current);
       }
-      if (isNative && nativeBearerRef.current) {
-        headers.set('Authorization', `Bearer ${nativeBearerRef.current}`);
+      for (const c of candidates) {
+        if (!orderedBases.includes(c.baseUrl)) {
+          orderedBases.push(c.baseUrl);
+        }
       }
-      return fetch(`${getAuthBaseUrl()}${endpoint}`, {
-        ...init,
-        headers,
-        credentials: 'include',
-      });
+      if (orderedBases.length === 0 && !isNative) {
+        orderedBases.push('');
+      }
+      if (orderedBases.length === 0) {
+        throw new Error('MISSING_CONFIG');
+      }
+
+      let lastErr: unknown = null;
+      let lastRes: globalThis.Response | null = null;
+
+      for (let i = 0; i < orderedBases.length; i++) {
+        const base = orderedBases[i];
+        try {
+          const res = await fetch(`${base}${endpoint}`, {
+            ...init,
+            headers: buildHeaders(),
+            credentials: isNative ? 'omit' : 'include',
+          });
+          // If primary returned 404/502/503/504 and a backup candidate exists, try next candidate
+          if (
+            (res.status === 404 || res.status === 502 || res.status === 503 || res.status === 504) &&
+            i < orderedBases.length - 1
+          ) {
+            lastRes = res;
+            continue;
+          }
+          resolvedAuthBaseRef.current = base;
+          return res;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+
+      if (lastRes) return lastRes;
+      throw lastErr || new Error('Network request failed');
     },
-    [getAuthBaseUrl, isNative]
+    [isNative]
   );
 
   // Auth flow state
   const [authStep, setAuthStep] = useState<AuthStep>('loading');
   const [authSubmitting, setAuthSubmitting] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [authFailureInfo, setAuthFailureInfo] = useState<{
+    kind: DevAuthProbeErrorKind;
+    message: string;
+    httpStatus?: number;
+  } | null>(null);
+  const [probeRetryNonce, setProbeRetryNonce] = useState(0);
 
   // Step 1 credentials (never persisted)
   const [emailInput, setEmailInput] = useState('');
@@ -293,7 +375,7 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
     }
   }, [devFetch, isNative]);
 
-  // Initial check on screen open: restore native Keystore token (Android) or HttpOnly cookie (Web)
+  // Initial check on screen open: resolve backend URL (primary/backup/native), probe /api/dev/status, then restore session
   useEffect(() => {
     if (!isOpen) return;
     let cancelled = false;
@@ -301,6 +383,7 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
     (async () => {
       setAuthStep('loading');
       setAuthError(null);
+      setAuthFailureInfo(null);
       setOneTimeRecoveryCodes([]);
       setEncryptedTotpBackup('');
       setNewlyGeneratedCodes([]);
@@ -308,6 +391,7 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
       setTotpCodeInput('');
       setRecoveryCodeInput('');
       setUseRecoveryMode(false);
+      resolvedAuthBaseRef.current = null;
 
       try {
         if (isNative) {
@@ -317,11 +401,27 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
           nativeBearerRef.current = null;
         }
 
-        const stRes = await devFetch('/api/dev/status');
-        if (!stRes.ok) throw new Error('Auth service unavailable');
-        const stData = await stRes.json();
+        const { merged, stickyActive } = await resolveEffectiveSettings();
+        const probe = await probeDevAuthStatus(merged, { isNative, stickyActive });
 
-        if (!stData?.ready) {
+        if (!probe.ok) {
+          if (!cancelled) {
+            setAuthFailureInfo({
+              kind: probe.kind,
+              httpStatus: probe.httpStatus,
+              message: probe.message,
+            });
+            setAuthStep('unavailable');
+          }
+          return;
+        }
+
+        resolvedAuthBaseRef.current = probe.baseUrl;
+        if (probe.role === 'backup' && (merged.autoSwitchToBackup ?? true)) {
+          setStickyActiveServer('backup');
+        }
+
+        if (!probe.status.ready) {
           if (!cancelled) setAuthStep('unconfigured');
           return;
         }
@@ -329,13 +429,52 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
         // Check existing valid session (cookie on web or Keystore Bearer on Android)
         const sRes = await devFetch('/api/dev/session');
         if (sRes.ok) {
-          const sData = await sRes.json();
-          if (!cancelled && sData?.authenticated) {
+          let sData: any = null;
+          try {
+            sData = await sRes.json();
+          } catch {
+            if (!cancelled) {
+              setAuthFailureInfo({
+                kind: 'invalid_response',
+                message: 'Server returned an invalid session verification response.',
+              });
+              setAuthStep('unavailable');
+            }
+            return;
+          }
+          if (
+            !sData ||
+            typeof sData !== 'object' ||
+            typeof sData.authenticated !== 'boolean'
+          ) {
+            if (!cancelled) {
+              setAuthFailureInfo({
+                kind: 'invalid_response',
+                message: 'Server returned an unexpected session verification format.',
+              });
+              setAuthStep('unavailable');
+            }
+            return;
+          }
+          if (!cancelled && sData.authenticated) {
             setSessionInfo(sData.session || null);
             setSecurityInfo(sData.security || null);
             setAuthStep('authenticated');
             return;
           }
+        } else if (sRes.status === 503) {
+          if (!cancelled) setAuthStep('unconfigured');
+          return;
+        } else if (sRes.status !== 401) {
+          if (!cancelled) {
+            setAuthFailureInfo({
+              kind: 'http_error',
+              httpStatus: sRes.status,
+              message: `Session verification returned HTTP ${sRes.status}.`,
+            });
+            setAuthStep('unavailable');
+          }
+          return;
         } else if (isNative && nativeBearerRef.current) {
           nativeBearerRef.current = null;
           await VideoDownloader.clearDevSessionToken().catch(() => {});
@@ -346,6 +485,10 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
         }
       } catch {
         if (!cancelled) {
+          setAuthFailureInfo({
+            kind: 'network_error',
+            message: 'Could not reach the authentication server over the network.',
+          });
           setAuthStep('unavailable');
         }
       }
@@ -354,7 +497,7 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [isOpen, devFetch, isNative]);
+  }, [isOpen, probeRetryNonce, devFetch, resolveEffectiveSettings, isNative]);
 
   const loadDeveloperDiagnostics = useCallback(async () => {
     setIsRunningChecks(true);
@@ -435,9 +578,25 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
           password: passwordInput,
         }),
       });
-      const data = await res.json().catch(() => ({}));
+      const rawText = await res.text();
+      let data: any = null;
+      try {
+        data = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        data = null;
+      }
+
       if (!res.ok) {
-        setAuthError(data?.error || 'Authentication failed.');
+        if (res.status === 503) {
+          setAuthStep('unconfigured');
+          return;
+        }
+        setAuthError(data?.error || `Authentication server returned HTTP ${res.status}.`);
+        return;
+      }
+
+      if (!data || typeof data !== 'object') {
+        setAuthError('Server returned an invalid authentication response.');
         return;
       }
 
@@ -457,8 +616,12 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
       } else {
         setAuthError('Unexpected server authentication challenge.');
       }
-    } catch {
-      setAuthError('Could not connect to authentication server.');
+    } catch (err: any) {
+      if (err?.message === 'MISSING_CONFIG') {
+        setAuthError('No backend server is configured on this device.');
+      } else {
+        setAuthError('Could not connect to authentication server.');
+      }
     } finally {
       setAuthSubmitting(false);
     }
@@ -489,9 +652,19 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
           clientPlatform: isNative ? 'android' : 'web',
         }),
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data?.authenticated) {
-        setAuthError(data?.error || 'Could not verify authenticator code.');
+      const rawText = await res.text();
+      let data: any = null;
+      try {
+        data = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        data = null;
+      }
+      if (!res.ok) {
+        setAuthError(data?.error || `Enrollment request returned HTTP ${res.status}.`);
+        return;
+      }
+      if (!data || !data.authenticated) {
+        setAuthError(data?.error || 'Server returned an invalid enrollment response.');
         return;
       }
 
@@ -505,8 +678,12 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
       setManualKey('');
       setQrDataUrl('');
       setAuthStep('enroll_backup');
-    } catch {
-      setAuthError('Could not connect to authentication server.');
+    } catch (err: any) {
+      if (err?.message === 'MISSING_CONFIG') {
+        setAuthError('No backend server is configured on this device.');
+      } else {
+        setAuthError('Could not connect to authentication server.');
+      }
     } finally {
       setAuthSubmitting(false);
     }
@@ -557,9 +734,19 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
         });
       }
 
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data?.authenticated) {
-        setAuthError(data?.error || 'Verification failed.');
+      const rawText = await res.text();
+      let data: any = null;
+      try {
+        data = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        data = null;
+      }
+      if (!res.ok) {
+        setAuthError(data?.error || `Verification request returned HTTP ${res.status}.`);
+        return;
+      }
+      if (!data || !data.authenticated) {
+        setAuthError(data?.error || 'Server returned an invalid verification response.');
         return;
       }
 
@@ -570,8 +757,12 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
       setTotpCodeInput('');
       setRecoveryCodeInput('');
       setAuthStep('authenticated');
-    } catch {
-      setAuthError('Could not connect to authentication server.');
+    } catch (err: any) {
+      if (err?.message === 'MISSING_CONFIG') {
+        setAuthError('No backend server is configured on this device.');
+      } else {
+        setAuthError('Could not connect to authentication server.');
+      }
     } finally {
       setAuthSubmitting(false);
     }
@@ -814,18 +1005,35 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
           )}
 
           {authStep === 'unavailable' && (
-            <div className="vis-surface rounded-2xl p-5 space-y-3">
+            <div className="vis-surface rounded-2xl p-5 space-y-4">
               <div className="flex items-center gap-3">
                 <div className="w-11 h-11 rounded-2xl bg-amber-500/15 text-amber-400 flex items-center justify-center shrink-0">
                   <AlertTriangle className="w-5 h-5" />
                 </div>
                 <div>
-                  <h3 className="text-base font-bold text-white">Authentication Server Unreachable</h3>
+                  <h3 className="text-base font-bold text-white">
+                    {authFailureInfo?.kind === 'missing_config'
+                      ? 'Backend Not Configured'
+                      : authFailureInfo?.kind === 'http_error'
+                      ? `Authentication Endpoint Error${authFailureInfo.httpStatus ? ` (HTTP ${authFailureInfo.httpStatus})` : ''}`
+                      : authFailureInfo?.kind === 'invalid_response'
+                      ? 'Invalid Server Response'
+                      : 'Authentication Server Unreachable'}
+                  </h3>
                   <p className="text-xs text-neutral-400 mt-0.5">
-                    Connect to the OmniDrop Express backend to verify owner credentials.
+                    {authFailureInfo?.message ||
+                      'Could not verify connection to the authentication backend.'}
                   </p>
                 </div>
               </div>
+              <button
+                type="button"
+                onClick={() => setProbeRetryNonce((n) => n + 1)}
+                className="vis-btn-secondary w-full py-2.5 rounded-xl text-xs flex items-center justify-center gap-1.5"
+              >
+                <RefreshCw className="w-3.5 h-3.5 text-accent" />
+                <span>Retry Connection</span>
+              </button>
             </div>
           )}
 
