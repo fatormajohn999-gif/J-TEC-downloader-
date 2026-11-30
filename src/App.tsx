@@ -214,17 +214,29 @@ export default function App() {
       try {
         const nativeCfg = await VideoDownloader.getNativeServerConfig().catch(() => null);
         if (nativeCfg) {
-          const nextPrimary = settings.backendUrl?.trim() || nativeCfg.backendUrl?.trim() || '';
-          const nextBackup = settings.backupBackendUrl?.trim() || nativeCfg.backupBackendUrl?.trim() || '';
+          const nativePrimary = (nativeCfg.backendUrl || '').trim();
+          const nativeBackup = (nativeCfg.backupBackendUrl || '').trim();
+          const hasNativeServer = Boolean(nativePrimary || nativeBackup);
+          const nextPrimary = hasNativeServer
+            ? nativePrimary
+            : (settings.backendUrl || '').trim();
+          const nextBackup = hasNativeServer
+            ? nativeBackup
+            : (settings.backupBackendUrl || '').trim();
+          const nextAutoSwitch =
+            hasNativeServer && typeof nativeCfg.autoSwitchToBackup === 'boolean'
+              ? nativeCfg.autoSwitchToBackup
+              : settings.autoSwitchToBackup ?? true;
           if (
             nextPrimary !== (settings.backendUrl || '').trim() ||
-            nextBackup !== (settings.backupBackendUrl || '').trim()
+            nextBackup !== (settings.backupBackendUrl || '').trim() ||
+            nextAutoSwitch !== (settings.autoSwitchToBackup ?? true)
           ) {
             effective = {
               ...settings,
               backendUrl: nextPrimary,
               backupBackendUrl: nextBackup,
-              autoSwitchToBackup: settings.autoSwitchToBackup ?? nativeCfg.autoSwitchToBackup ?? true,
+              autoSwitchToBackup: nextAutoSwitch,
             };
             setSettings(effective);
             const { apiKey: _k, backupApiKey: _bk, ...safeToPersist } = effective;

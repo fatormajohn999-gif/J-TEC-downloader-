@@ -4913,11 +4913,24 @@ class VideoDownloaderPlugin : Plugin() {
     fun getNativeServerConfig(call: PluginCall) {
         try {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val resolvedPrimary = normalizeBaseServerUrl(prefs.getString("backend_url", "") ?: "")
+            val resolvedBackup = normalizeBaseServerUrl(prefs.getString(PREF_BACKUP_URL, "") ?: "")
+            val autoSwitch = prefs.getBoolean(PREF_AUTO_SWITCH_BACKUP, true)
+            val activeRole = getStickyActiveRole(context)
+            val candidates = buildCandidateServers(context)
+            val candidatesArr = JSArray()
+            for (ep in candidates) {
+                candidatesArr.put(JSObject().apply {
+                    this.put("role", ep.role)
+                    this.put("baseUrl", ep.baseUrl)
+                })
+            }
             val ret = JSObject().apply {
-                this.put("backendUrl", prefs.getString("backend_url", "") ?: "")
-                this.put("backupBackendUrl", prefs.getString(PREF_BACKUP_URL, "") ?: "")
-                this.put("autoSwitchToBackup", prefs.getBoolean(PREF_AUTO_SWITCH_BACKUP, true))
-                this.put("activeServer", getStickyActiveRole(context))
+                this.put("backendUrl", resolvedPrimary)
+                this.put("backupBackendUrl", resolvedBackup)
+                this.put("autoSwitchToBackup", autoSwitch)
+                this.put("activeServer", activeRole)
+                this.put("candidates", candidatesArr)
             }
             call.resolve(ret)
         } catch (_: Throwable) {
@@ -4926,6 +4939,7 @@ class VideoDownloaderPlugin : Plugin() {
                 this.put("backupBackendUrl", "")
                 this.put("autoSwitchToBackup", true)
                 this.put("activeServer", "primary")
+                this.put("candidates", JSArray())
             })
         }
     }

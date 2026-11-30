@@ -9,12 +9,14 @@ import express from 'express';
 import {
   ALLOWED_OWNER_EMAIL,
   createDevAuthController,
+  generateTotpCodeForStep,
   hashPasswordScrypt,
 } from '../server/devAuth';
 import {
   getAuthBaseUrl,
   getAuthServerCandidates,
   probeDevAuthStatus,
+  resolveAuthoritativeServerConfig,
 } from '../src/services/api';
 import type { AppSettings } from '../src/types';
 
@@ -365,3 +367,144 @@ test('CORS, Origin validation, CSRF protection, and Android Capacitor origins wo
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Android ignores stale non-empty settings.backendUrl when native configuration provides actual server; status and subsequent auth hit same backend', async () => {
+  const dir = makeTempStateDir();
+  const actualSrv = await startAuthServer({ env: makeValidEnv(), stateDir: dir });
+
+  let staleHitCount = 0;
+  const staleSrv = await startCustomHttpServer((_req, res) => {
+    staleHitCount += 1;
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'Outdated server' }));
+  });
+
+  try {
+    const staleSavedSettings = makeSettings({
+      backendUrl: staleSrv.baseUrl,
+      backupBackendUrl: 'https://outdated-backup.invalid',
+      autoSwitchToBackup: true,
+    });
+
+    let nativeLookupCount = 0;
+    const resolved = await resolveAuthoritativeServerConfig(staleSavedSettings, {
+      isNative: true,
+      getNativeServerConfigFn: async () => {
+        nativeLookupCount += 1;
+        return {
+          backendUrl: actualSrv.baseUrl,
+          backupBackendUrl: '',
+          autoSwitchToBackup: true,
+          activeServer: 'primary',
+          candidates: [{ role: 'primary', baseUrl: actualSrv.baseUrl }],
+        };
+      },
+    });
+
+    assert.equal(nativeLookupCount, 1, 'Must always query native server config even when settings.backendUrl is non-empty');
+    assert.equal(resolved.source, 'native');
+    assert.equal(resolved.settings.backendUrl, actualSrv.baseUrl);
+    assert.deepEqual(resolved.candidates, [{ role: 'primary', baseUrl: actualSrv.baseUrl }]);
+
+    const statusProbe = await probeDevAuthStatus(resolved.settings, {
+      isNative: true,
+      stickyActive: resolved.stickyActive,
+      candidates: resolved.candidates,
+    });
+    assert.equal(statusProbe.ok, true);
+    assert.equal(staleHitCount, 0, 'Stale URL must never be contacted when native config provides actual server');
+    if (!statusProbe.ok) return;
+
+    assert.equal(statusProbe.baseUrl, actualSrv.baseUrl);
+    assert.equal(statusProbe.status.ready, true);
+
+    // Subsequent authentication requests use the exact same resolved server
+    const loginRes = await fetch(`${statusProbe.baseUrl}/api/dev/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: ALLOWED_OWNER_EMAIL,
+        password: 'OwnerPass!2026',
+      }),
+    });
+    assert.equal(loginRes.status, 200);
+    const loginData = await loginRes.json();
+    assert.equal(loginData.step, 'enroll_totp');
+
+    const step = Math.floor(Date.now() / 1000 / 30);
+    const enrollRes = await fetch(`${statusProbe.baseUrl}/api/dev/totp/enroll`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        pendingToken: loginData.pendingToken,
+        code: generateTotpCodeForStep(loginData.manualKey, step),
+        clientPlatform: 'android',
+      }),
+    });
+    assert.equal(enrollRes.status, 200);
+    const enrollData = await enrollRes.json();
+    assert.ok(enrollData.token);
+
+    const sessionRes = await fetch(`${statusProbe.baseUrl}/api/dev/session`, {
+      headers: { Authorization: `Bearer ${enrollData.token}` },
+    });
+    assert.equal(sessionRes.status, 200);
+    const sessionData = await sessionRes.json();
+    assert.equal(sessionData.authenticated, true);
+    assert.equal(staleHitCount, 0);
+  } finally {
+    await staleSrv.close();
+    await actualSrv.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Android preserves native sticky-backup ordering and automatic failover from buildCandidateServers', async () => {
+  const dirBackup = makeTempStateDir();
+  const backupSrv = await startAuthServer({ env: makeValidEnv(), stateDir: dirBackup });
+  const downPrimarySrv = await startCustomHttpServer((_req, res) => {
+    res.writeHead(502, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'Bad gateway' }));
+  });
+
+  try {
+    const resolvedStickyBackup = await resolveAuthoritativeServerConfig(
+      makeSettings({ backendUrl: 'https://stale.example.com' }),
+      {
+        isNative: true,
+        getNativeServerConfigFn: async () => ({
+          backendUrl: downPrimarySrv.baseUrl,
+          backupBackendUrl: backupSrv.baseUrl,
+          autoSwitchToBackup: true,
+          activeServer: 'backup',
+          candidates: [
+            { role: 'backup', baseUrl: backupSrv.baseUrl },
+            { role: 'primary', baseUrl: downPrimarySrv.baseUrl },
+          ],
+        }),
+      }
+    );
+
+    assert.equal(resolvedStickyBackup.stickyActive, 'backup');
+    assert.deepEqual(resolvedStickyBackup.candidates, [
+      { role: 'backup', baseUrl: backupSrv.baseUrl },
+      { role: 'primary', baseUrl: downPrimarySrv.baseUrl },
+    ]);
+
+    const probe = await probeDevAuthStatus(resolvedStickyBackup.settings, {
+      isNative: true,
+      stickyActive: resolvedStickyBackup.stickyActive,
+      candidates: resolvedStickyBackup.candidates,
+    });
+    assert.equal(probe.ok, true);
+    if (probe.ok) {
+      assert.equal(probe.role, 'backup');
+      assert.equal(probe.baseUrl, backupSrv.baseUrl);
+    }
+  } finally {
+    await downPrimarySrv.close();
+    await backupSrv.close();
+    fs.rmSync(dirBackup, { recursive: true, force: true });
+  }
+});
+

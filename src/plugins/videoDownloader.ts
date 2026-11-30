@@ -185,6 +185,7 @@ export interface VideoDownloaderPlugin {
     backupBackendUrl: string;
     autoSwitchToBackup: boolean;
     activeServer: 'primary' | 'backup';
+    candidates?: Array<{ role: 'primary' | 'backup'; baseUrl: string }>;
   }>;
   addListener(
     eventName: 'onUrlReceived',
@@ -663,11 +664,15 @@ const VideoDownloaderWeb: VideoDownloaderPlugin = {
       const parsed = raw ? JSON.parse(raw) : {};
       const activeRaw = localStorage.getItem('omnidrop_active_server_v1');
       const activeParsed = activeRaw ? JSON.parse(activeRaw) : {};
+      const isValidStickyBackup =
+        activeParsed?.activeServer === 'backup' &&
+        typeof activeParsed?.setAt === 'number' &&
+        Date.now() - activeParsed.setAt < 10 * 60 * 1000;
       return {
         backendUrl: typeof parsed?.backendUrl === 'string' ? parsed.backendUrl : '',
         backupBackendUrl: typeof parsed?.backupBackendUrl === 'string' ? parsed.backupBackendUrl : '',
         autoSwitchToBackup: parsed?.autoSwitchToBackup ?? true,
-        activeServer: activeParsed?.activeServer === 'backup' ? 'backup' : 'primary',
+        activeServer: isValidStickyBackup ? 'backup' : 'primary',
       };
     } catch {
       return {

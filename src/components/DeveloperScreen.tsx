@@ -24,6 +24,7 @@ import {
 import { Capacitor } from '@capacitor/core';
 import { AppSettings, ServerHealthProbe, SpeedTestResult } from '../types';
 import {
+  AuthServerCandidate,
   checkServerHealth,
   DevAuthProbeErrorKind,
   getAuthServerCandidates,
@@ -32,6 +33,8 @@ import {
   getStickyActiveServerRemainingMs,
   performServerSpeedTest,
   probeDevAuthStatus,
+  resolveAuthoritativeServerConfig,
+  ResolvedAuthoritativeServerConfig,
   setStickyActiveServer,
   testBothServers,
 } from '../services/api';
@@ -133,37 +136,15 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
   const nativeBearerRef = useRef<string | null>(null);
   const resolvedAuthBaseRef = useRef<string | null>(null);
   const effectiveSettingsRef = useRef<AppSettings>(settings);
+  const effectiveCandidatesRef = useRef<AuthServerCandidate[] | null>(null);
+  const effectiveStickyRef = useRef<'primary' | 'backup'>('primary');
 
-  const resolveEffectiveSettings = useCallback(async (): Promise<{
-    merged: AppSettings;
-    stickyActive: 'primary' | 'backup';
-  }> => {
-    let merged: AppSettings = { ...settings };
-    let stickyActive = getStickyActiveServer(merged);
-
-    if (isNative) {
-      const needsPrimary = !merged.backendUrl || !merged.backendUrl.trim();
-      const needsBackup = !merged.backupBackendUrl || !merged.backupBackendUrl.trim();
-      if (needsPrimary || needsBackup) {
-        try {
-          const nativeCfg = await VideoDownloader.getNativeServerConfig().catch(() => null);
-          if (nativeCfg) {
-            merged = {
-              ...merged,
-              backendUrl: needsPrimary ? (nativeCfg.backendUrl || '') : merged.backendUrl,
-              backupBackendUrl: needsBackup ? (nativeCfg.backupBackendUrl || '') : merged.backupBackendUrl,
-              autoSwitchToBackup: merged.autoSwitchToBackup ?? nativeCfg.autoSwitchToBackup ?? true,
-            };
-            if (nativeCfg.activeServer === 'backup') {
-              stickyActive = 'backup';
-            }
-          }
-        } catch {}
-      }
-    }
-
-    effectiveSettingsRef.current = merged;
-    return { merged, stickyActive };
+  const resolveEffectiveSettings = useCallback(async (): Promise<ResolvedAuthoritativeServerConfig> => {
+    const resolved = await resolveAuthoritativeServerConfig(settings, { isNative });
+    effectiveSettingsRef.current = resolved.settings;
+    effectiveCandidatesRef.current = resolved.candidates;
+    effectiveStickyRef.current = resolved.stickyActive;
+    return resolved;
   }, [isNative, settings]);
 
   const devFetch = useCallback(
@@ -183,43 +164,63 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
         return headers;
       };
 
-      const candidates = getAuthServerCandidates(effectiveSettingsRef.current, { isNative });
-      const orderedBases: string[] = [];
+      if (effectiveCandidatesRef.current === null) {
+        await resolveEffectiveSettings();
+      }
+
+      const candidates =
+        effectiveCandidatesRef.current && effectiveCandidatesRef.current.length > 0
+          ? effectiveCandidatesRef.current
+          : getAuthServerCandidates(effectiveSettingsRef.current, {
+              isNative,
+              stickyActive: effectiveStickyRef.current,
+            });
+
+      const orderedCandidates: AuthServerCandidate[] = [];
       if (resolvedAuthBaseRef.current !== null) {
-        orderedBases.push(resolvedAuthBaseRef.current);
+        const matched = candidates.find((c) => c.baseUrl === resolvedAuthBaseRef.current);
+        orderedCandidates.push(
+          matched ?? { role: 'primary', baseUrl: resolvedAuthBaseRef.current }
+        );
       }
       for (const c of candidates) {
-        if (!orderedBases.includes(c.baseUrl)) {
-          orderedBases.push(c.baseUrl);
+        if (!orderedCandidates.some((item) => item.baseUrl === c.baseUrl)) {
+          orderedCandidates.push(c);
         }
       }
-      if (orderedBases.length === 0 && !isNative) {
-        orderedBases.push('');
+      if (orderedCandidates.length === 0 && !isNative) {
+        orderedCandidates.push({ role: 'primary', baseUrl: '' });
       }
-      if (orderedBases.length === 0) {
+      if (orderedCandidates.length === 0) {
         throw new Error('MISSING_CONFIG');
       }
 
       let lastErr: unknown = null;
       let lastRes: globalThis.Response | null = null;
 
-      for (let i = 0; i < orderedBases.length; i++) {
-        const base = orderedBases[i];
+      for (let i = 0; i < orderedCandidates.length; i++) {
+        const candidate = orderedCandidates[i];
         try {
-          const res = await fetch(`${base}${endpoint}`, {
+          const res = await fetch(`${candidate.baseUrl}${endpoint}`, {
             ...init,
             headers: buildHeaders(),
             credentials: isNative ? 'omit' : 'include',
           });
-          // If primary returned 404/502/503/504 and a backup candidate exists, try next candidate
+          // If current server returned 404/502/503/504 and a backup candidate exists, try next candidate
           if (
             (res.status === 404 || res.status === 502 || res.status === 503 || res.status === 504) &&
-            i < orderedBases.length - 1
+            i < orderedCandidates.length - 1
           ) {
             lastRes = res;
             continue;
           }
-          resolvedAuthBaseRef.current = base;
+          resolvedAuthBaseRef.current = candidate.baseUrl;
+          if (
+            candidate.role === 'backup' &&
+            (effectiveSettingsRef.current.autoSwitchToBackup ?? true)
+          ) {
+            setStickyActiveServer('backup');
+          }
           return res;
         } catch (err) {
           lastErr = err;
@@ -229,7 +230,7 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
       if (lastRes) return lastRes;
       throw lastErr || new Error('Network request failed');
     },
-    [isNative]
+    [isNative, resolveEffectiveSettings]
   );
 
   // Auth flow state
@@ -392,6 +393,7 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
       setRecoveryCodeInput('');
       setUseRecoveryMode(false);
       resolvedAuthBaseRef.current = null;
+      effectiveCandidatesRef.current = null;
 
       try {
         if (isNative) {
@@ -401,8 +403,19 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
           nativeBearerRef.current = null;
         }
 
-        const { merged, stickyActive } = await resolveEffectiveSettings();
-        const probe = await probeDevAuthStatus(merged, { isNative, stickyActive });
+        const resolved = await resolveEffectiveSettings();
+        if (!cancelled && resolved.source === 'native') {
+          setBackendUrl(resolved.settings.backendUrl || '');
+          setBackupBackendUrl(resolved.settings.backupBackendUrl || '');
+          setAutoSwitchToBackup(resolved.settings.autoSwitchToBackup ?? true);
+          setActiveServerRole(resolved.stickyActive);
+        }
+
+        const probe = await probeDevAuthStatus(resolved.settings, {
+          isNative,
+          stickyActive: resolved.stickyActive,
+          candidates: resolved.candidates,
+        });
 
         if (!probe.ok) {
           if (!cancelled) {
@@ -417,8 +430,9 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
         }
 
         resolvedAuthBaseRef.current = probe.baseUrl;
-        if (probe.role === 'backup' && (merged.autoSwitchToBackup ?? true)) {
+        if (probe.role === 'backup' && (resolved.settings.autoSwitchToBackup ?? true)) {
           setStickyActiveServer('backup');
+          if (!cancelled) setActiveServerRole('backup');
         }
 
         if (!probe.status.ready) {
@@ -840,6 +854,9 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
       keepBackupAwake,
       ...overrides,
     };
+    effectiveSettingsRef.current = updated;
+    effectiveCandidatesRef.current = null;
+    resolvedAuthBaseRef.current = null;
     onUpdateSettings(updated);
   };
 

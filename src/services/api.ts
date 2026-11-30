@@ -127,6 +127,21 @@ export interface AuthServerCandidate {
   baseUrl: string;
 }
 
+export interface NativeServerConfigSnapshot {
+  backendUrl: string;
+  backupBackendUrl: string;
+  autoSwitchToBackup: boolean;
+  activeServer: 'primary' | 'backup';
+  candidates?: AuthServerCandidate[];
+}
+
+export interface ResolvedAuthoritativeServerConfig {
+  settings: AppSettings;
+  stickyActive: 'primary' | 'backup';
+  candidates: AuthServerCandidate[];
+  source: 'native' | 'settings';
+}
+
 export function getAuthServerCandidates(
   settings: AppSettings,
   options?: { isNative?: boolean; stickyActive?: 'primary' | 'backup' }
@@ -182,6 +197,77 @@ export function getAuthBaseUrl(
   return candidates[0].baseUrl;
 }
 
+export async function resolveAuthoritativeServerConfig(
+  settings: AppSettings,
+  options?: {
+    isNative?: boolean;
+    stickyActive?: 'primary' | 'backup';
+    getNativeServerConfigFn?: () => Promise<NativeServerConfigSnapshot | null>;
+  }
+): Promise<ResolvedAuthoritativeServerConfig> {
+  const isNative = options?.isNative ?? Capacitor.isNativePlatform();
+
+  if (isNative) {
+    const fetchNativeCfg =
+      options?.getNativeServerConfigFn ??
+      (() => VideoDownloader.getNativeServerConfig().catch(() => null));
+    const nativeCfg = await fetchNativeCfg().catch(() => null);
+
+    if (nativeCfg) {
+      const nativePrimary = cleanBackendUrl(nativeCfg.backendUrl || '');
+      const nativeBackup = cleanBackendUrl(nativeCfg.backupBackendUrl || '');
+      const nativeAutoSwitch =
+        typeof nativeCfg.autoSwitchToBackup === 'boolean'
+          ? nativeCfg.autoSwitchToBackup
+          : settings.autoSwitchToBackup ?? true;
+      const nativeSticky: 'primary' | 'backup' =
+        options?.stickyActive ??
+        (nativeCfg.activeServer === 'backup' && nativeAutoSwitch && Boolean(nativeBackup)
+          ? 'backup'
+          : 'primary');
+
+      const cleanedNativeCandidates: AuthServerCandidate[] = [];
+      if (Array.isArray(nativeCfg.candidates)) {
+        for (const item of nativeCfg.candidates) {
+          const clean = cleanBackendUrl(item?.baseUrl || '');
+          const role: 'primary' | 'backup' = item?.role === 'backup' ? 'backup' : 'primary';
+          if (clean && !cleanedNativeCandidates.some((c) => c.baseUrl === clean)) {
+            cleanedNativeCandidates.push({ role, baseUrl: clean });
+          }
+        }
+      }
+
+      if (cleanedNativeCandidates.length > 0 || nativePrimary || nativeBackup) {
+        const merged: AppSettings = {
+          ...settings,
+          backendUrl: nativePrimary,
+          backupBackendUrl: nativeBackup,
+          autoSwitchToBackup: nativeAutoSwitch,
+        };
+        const candidates =
+          cleanedNativeCandidates.length > 0
+            ? cleanedNativeCandidates
+            : getAuthServerCandidates(merged, { isNative: true, stickyActive: nativeSticky });
+
+        return {
+          settings: merged,
+          stickyActive: nativeSticky,
+          candidates,
+          source: 'native',
+        };
+      }
+    }
+  }
+
+  const stickyActive = options?.stickyActive ?? getStickyActiveServer(settings);
+  return {
+    settings,
+    stickyActive,
+    candidates: getAuthServerCandidates(settings, { isNative, stickyActive }),
+    source: 'settings',
+  };
+}
+
 export type DevAuthProbeErrorKind =
   | 'missing_config'
   | 'network_error'
@@ -214,6 +300,7 @@ export async function probeDevAuthStatus(
   options?: {
     isNative?: boolean;
     stickyActive?: 'primary' | 'backup';
+    candidates?: AuthServerCandidate[];
     fetchImpl?: typeof fetch;
     timeoutMs?: number;
     online?: boolean;
@@ -222,10 +309,12 @@ export async function probeDevAuthStatus(
   const isNative = options?.isNative ?? Capacitor.isNativePlatform();
   const fetchFn = options?.fetchImpl ?? fetch;
   const timeoutMs = options?.timeoutMs ?? 15000;
-  const candidates = getAuthServerCandidates(settings, {
-    isNative,
-    stickyActive: options?.stickyActive,
-  });
+  const candidates =
+    options?.candidates ??
+    getAuthServerCandidates(settings, {
+      isNative,
+      stickyActive: options?.stickyActive,
+    });
 
   if (candidates.length === 0) {
     return {
