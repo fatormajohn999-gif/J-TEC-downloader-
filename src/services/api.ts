@@ -287,18 +287,30 @@ export interface DevAuthStatusData {
   persistenceMode?: string;
 }
 
+export interface SafeProbeDiagnostics {
+  serverRole: 'primary' | 'backup';
+  healthStatus?: number;
+  devStatusStatus?: number;
+  serviceLabel?: string;
+  buildId?: string;
+  isJson: boolean;
+  devAuthMounted?: boolean;
+}
+
 export type DevAuthProbeResult =
   | {
       ok: true;
       baseUrl: string;
       role: 'primary' | 'backup';
       status: DevAuthStatusData;
+      diagnostics: SafeProbeDiagnostics;
     }
   | {
       ok: false;
       kind: DevAuthProbeErrorKind;
       httpStatus?: number;
       message: string;
+      diagnostics?: SafeProbeDiagnostics;
     };
 
 export async function probeDevAuthStatus(
@@ -340,6 +352,7 @@ export async function probeDevAuthStatus(
     kind: Exclude<DevAuthProbeErrorKind, 'missing_config'>;
     httpStatus?: number;
     message: string;
+    diagnostics?: SafeProbeDiagnostics;
   } | null = null;
 
   for (const target of targets) {
@@ -356,47 +369,47 @@ export async function probeDevAuthStatus(
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
+    let healthStatus: number | undefined;
+    let serviceLabel: string | undefined;
+    let buildId: string | undefined;
+    let devAuthMounted: boolean | undefined;
+
+    // 1. Probe GET /health (purely diagnostic, do NOT reject reachable backend if service is missing or different)
     try {
-      let devAuthMountedReported = true;
+      const healthRes = await fetchFn(healthUrl, {
+        method: 'GET',
+        headers,
+        credentials: isNative ? 'omit' : 'include',
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      healthStatus = healthRes.status;
       try {
-        const healthRes = await fetchFn(healthUrl, {
-          method: 'GET',
-          headers,
-          credentials: isNative ? 'omit' : 'include',
-          cache: 'no-store',
-          signal: controller.signal,
-        });
-        if (healthRes.ok) {
-          const healthJson = await healthRes.json();
-          const serviceName = String(healthJson?.service || '').toLowerCase().trim();
-          const isOmniDropService =
-            !serviceName ||
-            serviceName.startsWith('omnidrop') ||
-            serviceName.includes('downloader');
-          if (!isOmniDropService) {
-            lastFailure = {
-              kind: 'http_error',
-              message: 'Connected service is not recognized as an OmniDrop backend (wrong-service or outdated-deployment problem).',
-            };
-            clearTimeout(timeoutId);
-            continue;
+        const healthJson = await healthRes.json();
+        if (healthJson && typeof healthJson === 'object') {
+          if (typeof healthJson.service === 'string' && healthJson.service.trim()) {
+            serviceLabel = healthJson.service.trim();
           }
-          if (healthJson?.devAuth && typeof healthJson.devAuth.mounted === 'boolean') {
-            devAuthMountedReported = healthJson.devAuth.mounted;
+          if (typeof healthJson.buildId === 'string' && healthJson.buildId.trim()) {
+            buildId = healthJson.buildId.trim();
+          } else if (typeof healthJson.version === 'string' && healthJson.version.trim()) {
+            buildId = healthJson.version.trim();
+          }
+          if (healthJson.devAuth && typeof healthJson.devAuth.mounted === 'boolean') {
+            devAuthMounted = healthJson.devAuth.mounted;
           }
         }
-      } catch {}
-
-      if (!devAuthMountedReported) {
-        lastFailure = {
-          kind: 'http_error',
-          message: 'Connected service reports developer routes are not mounted (outdated deployment).',
-        };
-        clearTimeout(timeoutId);
-        continue;
+      } catch {
+        // Health response not JSON
       }
+    } catch {
+      // /health failed or timed out; continue to developer status probe
+    }
 
-      let res = await fetchFn(apiStatusUrl, {
+    // 2. Probe GET /api/dev/status against the exact same base URL
+    let res: globalThis.Response;
+    try {
+      res = await fetchFn(apiStatusUrl, {
         method: 'GET',
         headers,
         credentials: isNative ? 'omit' : 'include',
@@ -404,87 +417,127 @@ export async function probeDevAuthStatus(
         signal: controller.signal,
       });
 
+      // If /api/dev/status returns 404, probe fallback /dev/status on the same target
       if (res.status === 404) {
-        res = await fetchFn(devStatusUrl, {
+        const fallbackRes = await fetchFn(devStatusUrl, {
           method: 'GET',
           headers,
           credentials: isNative ? 'omit' : 'include',
           cache: 'no-store',
           signal: controller.signal,
         });
+        if (fallbackRes.ok || fallbackRes.status !== 404) {
+          res = fallbackRes;
+        }
       }
-
+    } catch (err) {
       clearTimeout(timeoutId);
+      const isAbort = (err as Error)?.name === 'AbortError';
+      const isOffline =
+        typeof options?.online === 'boolean'
+          ? !options.online
+          : typeof navigator !== 'undefined' && typeof navigator.onLine === 'boolean'
+          ? !navigator.onLine
+          : false;
 
-      if (!res.ok) {
-        lastFailure = {
-          kind: 'http_error',
-          httpStatus: res.status,
-          message:
-            res.status === 404
-              ? 'Developer authentication endpoints (/api/dev/status and /dev/status) returned HTTP 404 (wrong service or outdated backend deployment).'
-              : res.status >= 500
-              ? `Authentication server is temporarily unavailable (HTTP ${res.status}).`
-              : `Authentication server rejected the status check (HTTP ${res.status}).`,
-        };
-        continue;
-      }
-
-      const contentType = (res.headers.get('content-type') || '').toLowerCase();
-      let parsed: unknown;
-      try {
-        parsed = await res.json();
-      } catch {
-        lastFailure = {
-          kind: 'invalid_response',
-          message: 'Server returned an unreadable non-JSON response.',
-        };
-        continue;
-      }
-
-      if (
-        !parsed ||
-        typeof parsed !== 'object' ||
-        typeof (parsed as DevAuthStatusData).ready !== 'boolean' ||
-        (contentType && !contentType.includes('application/json') && contentType.includes('text/html'))
-      ) {
-        lastFailure = {
-          kind: 'invalid_response',
-          message: 'Server returned an unexpected authentication status format.',
-        };
-        continue;
-      }
-
-      return {
-        ok: true,
-        baseUrl: target.baseUrl,
-        role: target.role,
-        status: parsed as DevAuthStatusData,
+      lastFailure = {
+        kind: 'network_error',
+        message: isOffline
+          ? 'Device appears to be offline. Check your internet connection.'
+          : isAbort
+          ? 'Connection to the authentication server timed out.'
+          : 'Could not reach the authentication server over the network.',
+        diagnostics: {
+          serverRole: target.role,
+          healthStatus,
+          isJson: false,
+          serviceLabel,
+          buildId,
+          devAuthMounted,
+        },
       };
-    } catch (err: any) {
-      clearTimeout(timeoutId);
-      const offline =
-        options?.online === false ||
-        (typeof navigator !== 'undefined' && navigator.onLine === false);
-      if (offline) {
-        lastFailure = {
-          kind: 'network_error',
-          message: 'Device appears to be offline. Check your internet connection.',
-        };
+      if (isOffline) {
         break;
       }
-      if (err?.name === 'AbortError') {
-        lastFailure = {
-          kind: 'network_error',
-          message: 'Connection to the authentication server timed out.',
-        };
-      } else {
-        lastFailure = {
-          kind: 'network_error',
-          message: 'Could not reach the authentication server over the network.',
-        };
-      }
+      continue;
     }
+
+    clearTimeout(timeoutId);
+
+    const devStatusStatus = res.status;
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    const isJson = contentType.includes('application/json');
+
+    const diagnostics: SafeProbeDiagnostics = {
+      serverRole: target.role,
+      healthStatus,
+      devStatusStatus,
+      serviceLabel,
+      buildId,
+      isJson,
+      devAuthMounted,
+    };
+
+    // If 404 on status endpoint, report clearly that the deployed backend does not contain the expected route
+    if (res.status === 404) {
+      lastFailure = {
+        kind: 'http_error',
+        httpStatus: 404,
+        message:
+          'Developer authentication endpoint returned HTTP 404: the deployed backend does not contain the expected route (/api/dev/status). The server is running, but developer authentication routes are not registered on this deployment.',
+        diagnostics,
+      };
+      continue;
+    }
+
+    if (!res.ok) {
+      lastFailure = {
+        kind: 'http_error',
+        httpStatus: res.status,
+        message:
+          res.status >= 500
+            ? `Authentication server is temporarily unavailable (HTTP ${res.status}).`
+            : `Authentication server rejected the status check (HTTP ${res.status}).`,
+        diagnostics,
+      };
+      continue;
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = await res.json();
+      diagnostics.isJson = true;
+    } catch {
+      lastFailure = {
+        kind: 'invalid_response',
+        httpStatus: res.status,
+        message: 'Server returned an unreadable non-JSON response.',
+        diagnostics,
+      };
+      continue;
+    }
+
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      typeof (parsed as DevAuthStatusData).ready !== 'boolean'
+    ) {
+      lastFailure = {
+        kind: 'invalid_response',
+        httpStatus: res.status,
+        message: 'Server returned an unexpected authentication status format.',
+        diagnostics,
+      };
+      continue;
+    }
+
+    return {
+      ok: true,
+      baseUrl: target.baseUrl,
+      role: target.role,
+      status: parsed as DevAuthStatusData,
+      diagnostics,
+    };
   }
 
   return {
@@ -492,6 +545,7 @@ export async function probeDevAuthStatus(
     kind: lastFailure?.kind ?? 'network_error',
     httpStatus: lastFailure?.httpStatus,
     message: lastFailure?.message ?? 'Could not reach the authentication server.',
+    diagnostics: lastFailure?.diagnostics,
   };
 }
 

@@ -37,6 +37,7 @@ import {
   probeDevAuthStatus,
   resolveAuthoritativeServerConfig,
   ResolvedAuthoritativeServerConfig,
+  SafeProbeDiagnostics,
   setStickyActiveServer,
   testBothServers,
 } from '../services/api';
@@ -249,7 +250,9 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
     kind: DevAuthProbeErrorKind;
     message: string;
     httpStatus?: number;
+    diagnostics?: SafeProbeDiagnostics;
   } | null>(null);
+  const [safeProbeDiagnostics, setSafeProbeDiagnostics] = useState<SafeProbeDiagnostics | null>(null);
   const [probeRetryNonce, setProbeRetryNonce] = useState(0);
 
   // Step 1 credentials (never persisted)
@@ -425,12 +428,17 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
           candidates: resolved.candidates,
         });
 
+        if (!cancelled && probe.diagnostics) {
+          setSafeProbeDiagnostics(probe.diagnostics);
+        }
+
         if (!probe.ok) {
           if (!cancelled) {
             setAuthFailureInfo({
               kind: probe.kind,
               httpStatus: probe.httpStatus,
               message: probe.message,
+              diagnostics: probe.diagnostics,
             });
             setAuthStep('unavailable');
           }
@@ -1051,6 +1059,59 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
                   </p>
                 </div>
               </div>
+
+              {authFailureInfo?.diagnostics && (
+                <div className="p-3.5 rounded-xl bg-neutral-900/70 border border-neutral-800 text-xs space-y-1.5 font-mono">
+                  <div className="text-[11px] font-sans font-semibold text-neutral-300 uppercase tracking-wider mb-1.5">
+                    Safe Connection Diagnostics
+                  </div>
+                  <div className="flex justify-between text-neutral-400">
+                    <span>Target Server Role:</span>
+                    <span className="text-neutral-200 capitalize">{authFailureInfo.diagnostics.serverRole} Server</span>
+                  </div>
+                  {typeof authFailureInfo.diagnostics.healthStatus === 'number' && (
+                    <div className="flex justify-between text-neutral-400">
+                      <span>GET /health Status:</span>
+                      <span className={authFailureInfo.diagnostics.healthStatus === 200 ? 'text-emerald-400 font-semibold' : 'text-amber-400 font-semibold'}>
+                        HTTP {authFailureInfo.diagnostics.healthStatus}
+                      </span>
+                    </div>
+                  )}
+                  {typeof authFailureInfo.diagnostics.devStatusStatus === 'number' && (
+                    <div className="flex justify-between text-neutral-400">
+                      <span>GET /api/dev/status:</span>
+                      <span className={authFailureInfo.diagnostics.devStatusStatus === 200 ? 'text-emerald-400 font-semibold' : 'text-amber-400 font-semibold'}>
+                        HTTP {authFailureInfo.diagnostics.devStatusStatus}
+                      </span>
+                    </div>
+                  )}
+                  {authFailureInfo.diagnostics.serviceLabel && (
+                    <div className="flex justify-between text-neutral-400">
+                      <span>Service Label:</span>
+                      <span className="text-neutral-200">{authFailureInfo.diagnostics.serviceLabel}</span>
+                    </div>
+                  )}
+                  {authFailureInfo.diagnostics.buildId && (
+                    <div className="flex justify-between text-neutral-400">
+                      <span>Build ID:</span>
+                      <span className="text-neutral-200">{authFailureInfo.diagnostics.buildId}</span>
+                    </div>
+                  )}
+                  <div className="flex justify-between text-neutral-400">
+                    <span>Response Format:</span>
+                    <span className="text-neutral-200">{authFailureInfo.diagnostics.isJson ? 'JSON' : 'Non-JSON'}</span>
+                  </div>
+                  {typeof authFailureInfo.diagnostics.devAuthMounted === 'boolean' && (
+                    <div className="flex justify-between text-neutral-400">
+                      <span>Dev Routes Mounted:</span>
+                      <span className={authFailureInfo.diagnostics.devAuthMounted ? 'text-emerald-400' : 'text-amber-400'}>
+                        {authFailureInfo.diagnostics.devAuthMounted ? 'Yes' : 'No'}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
+
               <button
                 type="button"
                 onClick={() => setProbeRetryNonce((n) => n + 1)}

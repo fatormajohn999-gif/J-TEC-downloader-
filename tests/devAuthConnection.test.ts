@@ -508,3 +508,68 @@ test('Android preserves native sticky-backup ordering and automatic failover fro
   }
 });
 
+test('Health identity validation treats service label as diagnostic info and records safe diagnostics; 404 reports route missing', async () => {
+  // Server with custom service label on /health and valid dev status
+  const customHealthSrv = await startCustomHttpServer((req, res) => {
+    if (req.url === '/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 'ok', service: 'custom-python-backend', version: '2.4.0' }));
+    } else if (req.url === '/api/dev/status') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ready: true, enrolled: true, authenticated: false, persistenceMode: 'persistent_disk' }));
+    } else {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Not found' }));
+    }
+  });
+
+  // Server where /health succeeds but /api/dev/status returns 404
+  const missingRouteSrv = await startCustomHttpServer((req, res) => {
+    if (req.url === '/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 'ok', service: 'downloader-only' }));
+    } else {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Route not mounted' }));
+    }
+  });
+
+  try {
+    const customResult = await probeDevAuthStatus(
+      makeSettings({ backendUrl: customHealthSrv.baseUrl }),
+      { isNative: true }
+    );
+    assert.equal(customResult.ok, true, 'Must not reject reachable backend due to custom service label');
+    if (customResult.ok) {
+      assert.equal(customResult.status.ready, true);
+      assert.equal(customResult.status.enrolled, true);
+      assert.ok(customResult.diagnostics);
+      assert.equal(customResult.diagnostics.serverRole, 'primary');
+      assert.equal(customResult.diagnostics.healthStatus, 200);
+      assert.equal(customResult.diagnostics.devStatusStatus, 200);
+      assert.equal(customResult.diagnostics.serviceLabel, 'custom-python-backend');
+      assert.equal(customResult.diagnostics.buildId, '2.4.0');
+      assert.equal(customResult.diagnostics.isJson, true);
+    }
+
+    const missingResult = await probeDevAuthStatus(
+      makeSettings({ backendUrl: missingRouteSrv.baseUrl }),
+      { isNative: true }
+    );
+    assert.equal(missingResult.ok, false);
+    if (!missingResult.ok) {
+      assert.equal(missingResult.kind, 'http_error');
+      assert.equal(missingResult.httpStatus, 404);
+      assert.match(missingResult.message, /does not contain the expected route/i);
+      assert.equal(missingResult.message.includes(missingRouteSrv.baseUrl), false);
+      assert.ok(missingResult.diagnostics);
+      assert.equal(missingResult.diagnostics.healthStatus, 200);
+      assert.equal(missingResult.diagnostics.devStatusStatus, 404);
+      assert.equal(missingResult.diagnostics.serviceLabel, 'downloader-only');
+    }
+  } finally {
+    await customHealthSrv.close();
+    await missingRouteSrv.close();
+  }
+});
+

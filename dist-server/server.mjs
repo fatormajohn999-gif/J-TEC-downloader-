@@ -1111,6 +1111,7 @@ if (!devAuth.validation.ready) {
   console.log("[OmniDrop DevAuth] Owner authentication ready.");
 }
 app.use("/api/dev", express2.json({ limit: "64kb" }), devAuth.router);
+app.use("/dev", express2.json({ limit: "64kb" }), devAuth.router);
 app.use(cors());
 app.use(express2.json());
 var ALLOWED_DOMAINS = [
@@ -1158,6 +1159,8 @@ var handleHealth = (_req, res) => {
   res.json({
     status: "ok",
     service: "omnidrop-express",
+    version: "1.0.0",
+    buildId: "omnidrop-prod-mjs",
     timestamp: (/* @__PURE__ */ new Date()).toISOString(),
     routes: {
       health: true,
@@ -1168,6 +1171,7 @@ var handleHealth = (_req, res) => {
     },
     devAuth: {
       mounted: true,
+      routes: ["/api/dev", "/dev"],
       configured: devAuth.validation.ready
     }
   });
