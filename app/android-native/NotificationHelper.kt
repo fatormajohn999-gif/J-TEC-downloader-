@@ -16,6 +16,8 @@ import android.util.Size
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import java.io.File
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
@@ -303,7 +305,7 @@ object NotificationHelper {
                 "Saved to $folderPath"
             }
             bytesCopied > 0L -> {
-                val defaultFolder = if (isAudio) "Music/OmniDrop" else "Movies/OmniDrop"
+                val defaultFolder = if (isAudio) "Music/OmniDrop" else "OmniDrop"
                 "Saved to $defaultFolder · ${formatSizeLabel(bytesCopied)}"
             }
             else -> message.ifBlank { "Saved to Gallery" }
@@ -325,6 +327,7 @@ object NotificationHelper {
         )
 
         val shareIntent = buildShareIntent(
+            context = context,
             title = cleanTitle,
             filePath = filePath,
             isImage = isImage,
@@ -580,6 +583,7 @@ object NotificationHelper {
     }
 
     private fun buildShareIntent(
+        context: Context,
         title: String,
         filePath: String?,
         isImage: Boolean,
@@ -612,11 +616,19 @@ object NotificationHelper {
                     this.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
             } else if (!filePath.isNullOrBlank()) {
-                val mediaUri = Uri.parse(filePath)
+                val parsedUri = Uri.parse(filePath)
+                val shareUri = if (parsedUri.scheme == "file") {
+                    val file = parsedUri.path?.let { File(it) } ?: return null
+                    if (!file.exists()) return null
+                    FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                } else {
+                    parsedUri
+                }
                 val sendIntent = Intent(Intent.ACTION_SEND).apply {
                     this.type = if (isAudio) "audio/*" else "video/*"
-                    this.putExtra(Intent.EXTRA_STREAM, mediaUri)
+                    this.putExtra(Intent.EXTRA_STREAM, shareUri)
                     this.putExtra(Intent.EXTRA_SUBJECT, title)
+                    this.clipData = android.content.ClipData.newRawUri("media", shareUri)
                     this.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
                 Intent.createChooser(sendIntent, if (isAudio) "Share audio" else "Share video").apply {
@@ -690,18 +702,34 @@ object NotificationHelper {
                     }
                 } catch (_: Throwable) {}
             } else {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                if (uri.scheme == "file") {
+                    val mmr = MediaMetadataRetriever()
                     try {
-                        return context.contentResolver.loadThumbnail(uri, Size(640, 360), null)
-                    } catch (_: Throwable) {}
-                }
-                val mmr = MediaMetadataRetriever()
-                try {
-                    mmr.setDataSource(context, uri)
-                    return mmr.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                } catch (_: Throwable) {
-                } finally {
-                    try { mmr.release() } catch (_: Throwable) {}
+                        val path = uri.path ?: return null
+                        mmr.setDataSource(path)
+                        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                            mmr.getScaledFrameAtTime(-1L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 640, 360)
+                        } else {
+                            mmr.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        }
+                    } catch (_: Throwable) {
+                    } finally {
+                        try { mmr.release() } catch (_: Throwable) {}
+                    }
+                } else {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        try {
+                            return context.contentResolver.loadThumbnail(uri, Size(640, 360), null)
+                        } catch (_: Throwable) {}
+                    }
+                    val mmr = MediaMetadataRetriever()
+                    try {
+                        mmr.setDataSource(context, uri)
+                        return mmr.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    } catch (_: Throwable) {
+                    } finally {
+                        try { mmr.release() } catch (_: Throwable) {}
+                    }
                 }
             }
         }

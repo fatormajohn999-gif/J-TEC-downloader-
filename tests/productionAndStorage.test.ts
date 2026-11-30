@@ -1,0 +1,200 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import net from 'node:net';
+import crypto from 'node:crypto';
+import { spawn, spawnSync } from 'node:child_process';
+
+const ROOT = process.cwd();
+
+async function getFreePort(): Promise<number> {
+  return await new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      if (addr && typeof addr !== 'string') {
+        const { port } = addr;
+        srv.close(() => resolve(port));
+      } else {
+        srv.close(() => reject(new Error('Failed to allocate port')));
+      }
+    });
+  });
+}
+
+function ensureProductionBundleBuilt(): string {
+  const bundlePath = path.join(ROOT, 'dist-server', 'server.mjs');
+  if (!fs.existsSync(bundlePath)) {
+    const buildRes = spawnSync('npm', ['run', 'build'], {
+      cwd: ROOT,
+      encoding: 'utf8',
+    });
+    assert.equal(
+      buildRes.status,
+      0,
+      `Expected npm run build to succeed: ${buildRes.stderr || buildRes.stdout}`
+    );
+  }
+  assert.ok(fs.existsSync(bundlePath), 'dist-server/server.mjs must exist after build');
+  return bundlePath;
+}
+
+test('Production Express bundle serves /health, /api/health, /api/dev/status (not 404), /speedtest, and JSON 404 for unknown /api routes without leaking secrets', async () => {
+  const bundlePath = ensureProductionBundleBuilt();
+  const port = await getFreePort();
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnidrop-prod-test-'));
+
+  const secretSession = crypto.randomBytes(48).toString('hex');
+  const secretTotpKey = crypto.randomBytes(32).toString('hex');
+  const secretPasswordHash = 'scrypt$salt$supersecretpasswordhashvalue';
+
+  const child = spawn('node', [bundlePath], {
+    cwd: ROOT,
+    env: {
+      ...process.env,
+      NODE_ENV: 'production',
+      PORT: String(port),
+      DEV_OWNER_EMAIL: 'fatormajohn999@gmail.com',
+      DEV_OWNER_PASSWORD_HASH: secretPasswordHash,
+      DEV_TOTP_ENCRYPTION_KEY: secretTotpKey,
+      DEV_SESSION_SECRET: secretSession,
+      DEV_AUTH_STATE_DIR: stateDir,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  let logs = '';
+  child.stdout.on('data', (chunk) => {
+    logs += chunk.toString();
+  });
+  child.stderr.on('data', (chunk) => {
+    logs += chunk.toString();
+  });
+
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // Wait until /health responds
+    const deadline = Date.now() + 10_000;
+    let ready = false;
+    while (Date.now() < deadline) {
+      if (child.exitCode !== null) {
+        throw new Error(`Production server exited early (${child.exitCode}): ${logs}`);
+      }
+      try {
+        const probe = await fetch(`${baseUrl}/health`);
+        if (probe.ok) {
+          ready = true;
+          break;
+        }
+      } catch {
+        // Server still binding
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(ready, true, `Timed out waiting for production server. Logs:\n${logs}`);
+
+    for (const healthPath of ['/health', '/api/health']) {
+      const res = await fetch(`${baseUrl}${healthPath}`);
+      assert.equal(res.status, 200, `${healthPath} should return 200`);
+      const bodyText = await res.text();
+      assert.equal(bodyText.includes(secretSession), false);
+      assert.equal(bodyText.includes(secretTotpKey), false);
+      assert.equal(bodyText.includes(secretPasswordHash), false);
+      assert.equal(bodyText.includes('fatormajohn999@gmail.com'), false);
+
+      const json = JSON.parse(bodyText);
+      assert.equal(json.status, 'ok');
+      assert.equal(json.service, 'omnidrop-express');
+      assert.equal(json.routes?.health, true);
+      assert.equal(json.routes?.devStatus, true);
+      assert.equal(json.devAuth?.mounted, true);
+      assert.equal(typeof json.devAuth?.configured, 'boolean');
+    }
+
+    const devStatusRes = await fetch(`${baseUrl}/api/dev/status`);
+    assert.equal(devStatusRes.status, 200, '/api/dev/status must return 200 in production, never 404');
+    const devStatus = await devStatusRes.json();
+    assert.equal(typeof devStatus.ready, 'boolean');
+    assert.equal(typeof devStatus.enrolled, 'boolean');
+    assert.equal(typeof devStatus.authenticated, 'boolean');
+    assert.equal(typeof devStatus.persistenceMode, 'string');
+
+    const speedRes = await fetch(`${baseUrl}/speedtest?size=1024`);
+    assert.equal(speedRes.status, 200);
+    const buf = await speedRes.arrayBuffer();
+    assert.equal(buf.byteLength, 1024);
+
+    const missingApiRes = await fetch(`${baseUrl}/api/does-not-exist`);
+    assert.equal(missingApiRes.status, 404);
+    assert.match(missingApiRes.headers.get('content-type') || '', /application\/json/);
+    const missingJson = await missingApiRes.json();
+    assert.equal(missingJson.error, 'Not found');
+  } finally {
+    child.kill('SIGTERM');
+    await new Promise<void>((resolve) => {
+      const t = setTimeout(() => {
+        if (child.exitCode === null) child.kill('SIGKILL');
+        resolve();
+      }, 2000);
+      child.once('exit', () => {
+        clearTimeout(t);
+        resolve();
+      });
+    });
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('Deployment config builds and launches root Express server instead of Python-only backend', () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  assert.match(pkg.scripts.build, /vite build/);
+  assert.match(pkg.scripts.build, /esbuild server\.ts .*dist-server\/server\.mjs/);
+  assert.equal(pkg.scripts.start, 'node dist-server/server.mjs');
+
+  const dockerfile = fs.readFileSync(path.join(ROOT, 'Dockerfile'), 'utf8');
+  assert.match(dockerfile, /npm run build/);
+  assert.match(dockerfile, /CMD \["npm", "start"\]/);
+
+  const renderYaml = fs.readFileSync(path.join(ROOT, 'render.yaml'), 'utf8');
+  assert.match(renderYaml, /dockerfilePath:\s*\.\/Dockerfile/);
+  assert.match(renderYaml, /dockerContext:\s*\./);
+  assert.match(renderYaml, /healthCheckPath:\s*\/health/);
+});
+
+test('Videos three-dot menu renders via portal and exposes Save to phone, Convert to audio, Favorites, and bulk delete safety notice', () => {
+  const videosTsx = fs.readFileSync(path.join(ROOT, 'src/components/VideosScreen.tsx'), 'utf8');
+  assert.ok(/createPortal\(/.test(videosTsx), 'VideosScreen should render modals via createPortal');
+  assert.ok(/document\.body/.test(videosTsx), 'VideosScreen portal should mount in document.body');
+  assert.ok(/Save to phone/.test(videosTsx), 'VideosScreen menu should expose Save to phone');
+  assert.ok(/Convert to audio/.test(videosTsx), 'VideosScreen menu should expose Convert to audio');
+  assert.ok(/Add to Favorites/.test(videosTsx), 'VideosScreen menu should expose Add to Favorites');
+  assert.ok(/Remove from Favorites/.test(videosTsx), 'VideosScreen menu should expose Remove from Favorites');
+  assert.ok(
+    /copies separately saved to your phone will remain untouched/i.test(videosTsx),
+    'VideosScreen bulk delete dialog should confirm saved phone copies remain untouched'
+  );
+
+  const pluginTs = fs.readFileSync(path.join(ROOT, 'src/plugins/videoDownloader.ts'), 'utf8');
+  assert.ok(/saveVideoToPhone\(/.test(pluginTs), 'VideoDownloader plugin bridge must declare saveVideoToPhone');
+});
+
+test('Native Android downloads default videos to private app storage and only copy to MediaStore on explicit Save to phone', () => {
+  const pluginKt = fs.readFileSync(path.join(ROOT, 'app/android-native/VideoDownloaderPlugin.kt'), 'utf8');
+  assert.ok(/PRIVATE_VIDEOS_DIR_NAME\s*=\s*"omnidrop_videos"/.test(pluginKt));
+  assert.ok(/fun getPrivateVideosDir\(context: Context\): File/.test(pluginKt));
+  assert.ok(/File\(context\.filesDir,\s*PRIVATE_VIDEOS_DIR_NAME\)/.test(pluginKt));
+  assert.ok(/@PluginMethod\s+fun saveVideoToPhone\(call: PluginCall\)/.test(pluginKt));
+  assert.ok(/getPrivateVideosDir\(appContext\)/.test(pluginKt));
+
+  const serviceKt = fs.readFileSync(path.join(ROOT, 'app/android-native/FloatingBubbleService.kt'), 'utf8');
+  assert.ok(/VideoDownloaderPlugin\.getPrivateVideosDir\(this@FloatingBubbleService\)/.test(serviceKt));
+
+  const workflowYml = fs.readFileSync(path.join(ROOT, '.github/workflows/build-apk.yml'), 'utf8');
+  assert.ok(/omnidrop_private_videos/.test(workflowYml));
+  assert.ok(/path="omnidrop_videos\/"/.test(workflowYml));
+});

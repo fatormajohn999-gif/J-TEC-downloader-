@@ -52,6 +52,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
+import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.ConnectException
@@ -298,6 +299,7 @@ class FloatingBubbleService : Service() {
     private var activeDownloadConnection: HttpURLConnection? = null
     private var activeDownloadOutputStream: OutputStream? = null
     private var activeTargetUri: Uri? = null
+    @Volatile private var activeTargetPartFile: File? = null
     private var activeNormalizedUrl: String? = null
     @Volatile private var isWaitingForBytes: Boolean = false
     @Volatile private var downloadWaitStartedAt: Long = 0L
@@ -546,10 +548,29 @@ class FloatingBubbleService : Service() {
                 backgroundExecutor.execute {
                     try {
                         val deletedList = ArrayList<String>()
+                        val deletedPrivateKeys = HashSet<String>()
                         var needsSystemConfirm = false
                         val resolver = contentResolver
                         for (uStr in uriList) {
                             val uri = try { Uri.parse(uStr) } catch (_: Throwable) { null } ?: continue
+                            if (uri.scheme == "file") {
+                                try {
+                                    val privFile = VideoDownloaderPlugin.resolvePrivateVideoFile(this@FloatingBubbleService, uStr)
+                                    if (privFile != null && privFile.exists()) {
+                                        deletedPrivateKeys.add("${privFile.name}_${privFile.length()}")
+                                        if (privFile.delete() || !privFile.exists()) {
+                                            deletedList.add(uStr)
+                                            VideoDownloaderPlugin.removeMetadataForFile(this@FloatingBubbleService, privFile.name, uStr)
+                                            VideoDownloaderPlugin.removeHistoryByUri(this@FloatingBubbleService, uStr)
+                                        }
+                                    } else {
+                                        deletedList.add(uStr)
+                                        VideoDownloaderPlugin.removeMetadataForFile(this@FloatingBubbleService, File(uri.path ?: "").name, uStr)
+                                        VideoDownloaderPlugin.removeHistoryByUri(this@FloatingBubbleService, uStr)
+                                    }
+                                } catch (_: Throwable) {}
+                                continue
+                            }
                             try {
                                 val rows = resolver.delete(uri, null, null)
                                 if (rows > 0) {
@@ -572,6 +593,10 @@ class FloatingBubbleService : Service() {
                             } catch (_: SecurityException) {
                                 needsSystemConfirm = true
                             } catch (_: Throwable) {}
+                        }
+
+                        if (deletedPrivateKeys.isNotEmpty()) {
+                            VideoDownloaderPlugin.cleanUpDeletedMediaKeys(this@FloatingBubbleService, deletedPrivateKeys)
                         }
 
                         if (deletedList.isNotEmpty()) {
@@ -1969,8 +1994,16 @@ class FloatingBubbleService : Service() {
                 try { connToAbort.disconnect() } catch (_: Throwable) {}
             }.start()
         }
+        activeTargetPartFile?.let { part ->
+            try { if (part.exists()) part.delete() } catch (_: Exception) {}
+        }
+        activeTargetPartFile = null
         activeTargetUri?.let { uri ->
-            try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}
+            if (uri.scheme == "file") {
+                try { uri.path?.let { p -> File(p).delete() } } catch (_: Exception) {}
+            } else {
+                try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}
+            }
         }
         activeNormalizedUrl?.let { url ->
             VideoDownloaderPlugin.activeDownloadControls.remove(url)
@@ -2419,6 +2452,7 @@ class FloatingBubbleService : Service() {
         wakeRetryStatusText = null
         activeNormalizedUrl = normalizedUrl
         activeTargetUri = null
+        activeTargetPartFile = null
         activeDownloadConnection = null
         activeDownloadOutputStream = null
         lastFailedUrl = null
@@ -2464,6 +2498,7 @@ class FloatingBubbleService : Service() {
 
         backgroundExecutor.execute {
             var targetUri: Uri? = null
+            var privatePartFile: File? = null
             var conn: HttpURLConnection? = null
             var input: InputStream? = null
             var output: OutputStream? = null
@@ -3076,49 +3111,58 @@ class FloatingBubbleService : Service() {
                 val fileName = VideoDownloaderPlugin.buildStyledFileName(this@FloatingBubbleService, cleanTitle, cleanPlatform, ext)
 
                 val resolver = contentResolver
-                val contentValues = ContentValues().apply {
-                    this.put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
-                    this.put(MediaStore.MediaColumns.MIME_TYPE, mediaType)
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        this.put(MediaStore.MediaColumns.RELATIVE_PATH, if (isAudio) "Music/OmniDrop" else "Movies/OmniDrop")
-                        this.put(MediaStore.MediaColumns.IS_PENDING, 1)
-                    }
-                }
+                var finalDestFile: File? = null
+                var savedDisplayName = fileName
 
-                val collectionUri = if (isAudio) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                if (isAudio) {
+                    val contentValues = ContentValues().apply {
+                        this.put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                        this.put(MediaStore.MediaColumns.MIME_TYPE, mediaType)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            this.put(MediaStore.MediaColumns.RELATIVE_PATH, "Music/OmniDrop")
+                            this.put(MediaStore.MediaColumns.IS_PENDING, 1)
+                        }
+                    }
+
+                    val collectionUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
                     } else {
                         MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
                     }
+
+                    targetUri = resolver.insert(collectionUri, contentValues)
+                    if (targetUri == null) {
+                        mainHandler.post {
+                            progressStatusText?.text = "Failed to allocate music storage."
+                            progressSpeedText?.text = "ERR"
+                            isDownloading = false
+                            tabInnerFrame?.setFailed()
+                            panelMachineCard?.setGlowColor(Color.parseColor("#EF4444"))
+                            segmentedProgressBar?.setProgressColor(Color.parseColor("#EF4444"))
+                            updateSmartKeyUI()
+                            performHapticFeedback(isSuccess = false)
+                        }
+                        return@execute
+                    }
+                    activeTargetUri = targetUri
+                    control.targetUri = targetUri
+
+                    output = resolver.openOutputStream(targetUri)
+                    activeDownloadOutputStream = output
+                    control.outputStream = output
                 } else {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-                    } else {
-                        MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-                    }
+                    val videosDir = VideoDownloaderPlugin.getPrivateVideosDir(this@FloatingBubbleService)
+                    val dest = VideoDownloaderPlugin.createUniquePrivateVideoFile(this@FloatingBubbleService, fileName)
+                    finalDestFile = dest
+                    savedDisplayName = dest.name
+                    val part = File(videosDir, ".part_${System.currentTimeMillis()}_${dest.name}")
+                    privatePartFile = part
+                    activeTargetPartFile = part
+                    control.targetFile = part
+                    output = java.io.FileOutputStream(part)
+                    activeDownloadOutputStream = output
+                    control.outputStream = output
                 }
-
-                targetUri = resolver.insert(collectionUri, contentValues)
-                if (targetUri == null) {
-                    mainHandler.post {
-                        progressStatusText?.text = "Failed to allocate gallery storage."
-                        progressSpeedText?.text = "ERR"
-                        isDownloading = false
-                        tabInnerFrame?.setFailed()
-                        panelMachineCard?.setGlowColor(Color.parseColor("#EF4444"))
-                        segmentedProgressBar?.setProgressColor(Color.parseColor("#EF4444"))
-                        updateSmartKeyUI()
-                        performHapticFeedback(isSuccess = false)
-                    }
-                    return@execute
-                }
-                activeTargetUri = targetUri
-                control.targetUri = targetUri
-
-                output = resolver.openOutputStream(targetUri)
-                activeDownloadOutputStream = output
-                control.outputStream = output
                 input = respStream
                 val totalBytes = readyResp.contentLength
 
@@ -3176,19 +3220,43 @@ class FloatingBubbleService : Service() {
                 }
                 if (isDownloadCancelled || control.cancelled.get()) throw InterruptedException("Cancelled")
                 output?.flush()
-                streamSucceeded = true
+                output?.close()
+                output = null
+                activeDownloadOutputStream = null
+                control.outputStream = null
 
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    val updateValues = ContentValues().apply {
-                        this.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                if (isAudio) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && targetUri != null) {
+                        val updateValues = ContentValues().apply {
+                            this.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                        }
+                        resolver.update(targetUri, updateValues, null, null)
                     }
-                    resolver.update(targetUri, updateValues, null, null)
+                } else {
+                    val dest = finalDestFile ?: throw java.io.IOException("Missing private video destination")
+                    val part = privatePartFile ?: throw java.io.IOException("Missing partial video file")
+                    if (!part.renameTo(dest)) {
+                        part.copyTo(dest, overwrite = true)
+                        part.delete()
+                    }
+                    if (!dest.exists() || dest.length() <= 0L) {
+                        throw java.io.IOException("Failed to finalize private video file")
+                    }
+                    privatePartFile = null
+                    activeTargetPartFile = null
+                    control.targetFile = null
+                    targetUri = Uri.fromFile(dest)
+                    activeTargetUri = targetUri
+                    control.targetUri = targetUri
                 }
 
-                val savedFolder = if (isAudio) "Music/OmniDrop" else "Movies/OmniDrop"
+                streamSucceeded = true
+                val finalUriStr = targetUri?.toString() ?: ""
+
+                val savedFolder = if (isAudio) "Music/OmniDrop" else "OmniDrop"
                 val savedTimestamp = System.currentTimeMillis()
                 recentDownloads[normalizedUrl] = savedTimestamp
-                lastFinishedFileUri = targetUri.toString()
+                lastFinishedFileUri = finalUriStr
 
                 val metaObj = JSONObject().apply {
                     this.put("title", title)
@@ -3197,10 +3265,10 @@ class FloatingBubbleService : Service() {
                     this.put("thumbnailUrl", thumbnail)
                     this.put("sourceUrl", normalizedUrl)
                     this.put("downloadTime", savedTimestamp)
-                    this.put("fileName", fileName)
-                    this.put("fileUri", targetUri.toString())
+                    this.put("fileName", savedDisplayName)
+                    this.put("fileUri", finalUriStr)
                 }
-                VideoDownloaderPlugin.saveVideoMetadata(this, fileName, metaObj)
+                VideoDownloaderPlugin.saveVideoMetadata(this, savedDisplayName, metaObj)
 
                 val historyEntry = JSONObject().apply {
                     this.put("id", "dl_$savedTimestamp")
@@ -3211,8 +3279,8 @@ class FloatingBubbleService : Service() {
                     this.put("platform", cleanPlatform)
                     this.put("quality", effectiveQuality)
                     this.put("savedAt", savedTimestamp)
-                    this.put("fileName", fileName)
-                    this.put("fileUri", targetUri.toString())
+                    this.put("fileName", savedDisplayName)
+                    this.put("fileUri", finalUriStr)
                 }
                 VideoDownloaderPlugin.saveHistoryEntry(this, historyEntry)
                 VideoDownloaderPlugin.instance?.emitNativeDownloadFinished(historyEntry)
@@ -3226,8 +3294,8 @@ class FloatingBubbleService : Service() {
                     NotificationHelper.showDownloadFinishedNotification(
                         context = this,
                         title = title,
-                        message = "$fileName saved to $savedFolder",
-                        filePath = targetUri.toString(),
+                        message = "$savedDisplayName saved to $savedFolder",
+                        filePath = finalUriStr,
                         isImage = false,
                         isAudio = isAudio,
                         bytesCopied = bytesCopied,
@@ -3244,7 +3312,7 @@ class FloatingBubbleService : Service() {
                     isDownloading = false
                     speedArcGaugeView?.setSpeedMb(0f)
                     segmentedProgressBar?.setProgress(100)
-                    progressStatusText?.text = "Saved to ${if (isAudio) "Music/OmniDrop" else "Movies/OmniDrop"}"
+                    progressStatusText?.text = "Saved to $savedFolder"
                     progressSpeedText?.text = "READY"
                     updateSmartKeyUI()
                     performHapticFeedback(isSuccess = true)
@@ -3278,8 +3346,15 @@ class FloatingBubbleService : Service() {
                 }
 
             } catch (t: Throwable) {
+                privatePartFile?.let { part ->
+                    try { if (part.exists()) part.delete() } catch (_: Exception) {}
+                }
                 if (targetUri != null) {
-                    try { contentResolver.delete(targetUri, null, null) } catch (_: Exception) {}
+                    if (targetUri.scheme == "file") {
+                        try { targetUri.path?.let { p -> File(p).delete() } } catch (_: Exception) {}
+                    } else {
+                        try { contentResolver.delete(targetUri, null, null) } catch (_: Exception) {}
+                    }
                 }
                 currentDownloadSpeedMb = 0.0
                 if (isDownloadCancelled || control.cancelled.get()) {
@@ -3333,6 +3408,7 @@ class FloatingBubbleService : Service() {
                 NotificationHelper.cancelNotification(this@FloatingBubbleService, notifId)
                 activeDownloadNotifId = -1
                 activeDownloadControl = null
+                activeTargetPartFile = null
                 VideoDownloaderPlugin.activeDownloadControls.remove(normalizedUrl)
                 VideoDownloaderPlugin.inFlightDownloads.remove(normalizedUrl)
                 activeDownloadConnection = null
@@ -3441,8 +3517,22 @@ class FloatingBubbleService : Service() {
                 }
                 startActivity(playerIntent)
             } catch (_: Exception) {
+                val parsed = Uri.parse(uriStr)
+                val externalUri = if (parsed.scheme == "file") {
+                    try {
+                        val privFile = VideoDownloaderPlugin.resolvePrivateVideoFile(this, uriStr)
+                            ?: parsed.path?.let { File(it) }
+                        if (privFile != null) {
+                            androidx.core.content.FileProvider.getUriForFile(this, "${packageName}.fileprovider", privFile)
+                        } else parsed
+                    } catch (_: Throwable) {
+                        parsed
+                    }
+                } else {
+                    parsed
+                }
                 val intent = Intent(Intent.ACTION_VIEW).apply {
-                    this.setDataAndType(Uri.parse(uriStr), "video/*")
+                    this.setDataAndType(externalUri, "video/*")
                     this.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
                 try {
@@ -3469,7 +3559,7 @@ class FloatingBubbleService : Service() {
             try {
                 startActivity(fallback)
             } catch (_: Exception) {
-                Toast.makeText(this, "Files saved in Movies/OmniDrop", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Saved inside OmniDrop", Toast.LENGTH_SHORT).show()
             }
         }
     }

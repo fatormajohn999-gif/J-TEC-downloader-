@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: omnidrop-api
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DEV_OWNER_EMAIL
+        value: fatormajohn999@gmail.com
+      - key: DEV_OWNER_PASSWORD_HASH
+        sync: false
+      - key: DEV_TOTP_ENCRYPTION_KEY
+        sync: false
+      - key: DEV_SESSION_SECRET
+        sync: false
+      - key: DEV_AUTH_STATE_DIR
+        value: /var/data/omnidrop-dev-auth

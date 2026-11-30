@@ -11,6 +11,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.drawable.Icon
+import android.media.MediaMetadataRetriever
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
@@ -107,6 +108,7 @@ class VideoDownloaderPlugin : Plugin() {
             @Volatile var connection: HttpURLConnection? = null,
             @Volatile var outputStream: OutputStream? = null,
             @Volatile var targetUri: Uri? = null,
+            @Volatile var targetFile: File? = null,
             @Volatile var onCancelUiCallback: (() -> Unit)? = null
         )
 
@@ -140,8 +142,15 @@ class VideoDownloaderPlugin : Plugin() {
                         try { connToAbort.disconnect() } catch (_: Throwable) {}
                     }.start()
                 }
+                ctrl.targetFile?.let { f ->
+                    try { if (f.exists()) f.delete() } catch (_: Throwable) {}
+                }
                 ctrl.targetUri?.let { uri ->
-                    try { context.contentResolver.delete(uri, null, null) } catch (_: Throwable) {}
+                    if (uri.scheme == "file") {
+                        try { uri.path?.let { p -> File(p).delete() } } catch (_: Throwable) {}
+                    } else {
+                        try { context.contentResolver.delete(uri, null, null) } catch (_: Throwable) {}
+                    }
                 }
                 NotificationHelper.cancelNotification(context, ctrl.notifId)
                 inFlightDownloads.remove(ctrl.normalizedUrl)
@@ -720,6 +729,145 @@ class VideoDownloaderPlugin : Plugin() {
             }
         }
 
+        const val PRIVATE_VIDEOS_DIR_NAME = "omnidrop_videos"
+        const val PRIVATE_VIDEO_THUMBS_DIR_NAME = "video_thumbs"
+
+        fun getPrivateVideosDir(context: Context): File {
+            val dir = File(context.filesDir, PRIVATE_VIDEOS_DIR_NAME)
+            if (!dir.exists()) {
+                dir.mkdirs()
+            }
+            return dir
+        }
+
+        fun createUniquePrivateVideoFile(context: Context, desiredFileName: String): File {
+            val dir = getPrivateVideosDir(context)
+            val cleanBaseName = desiredFileName
+                .replace("[\\\\/:*?\"<>|\\r\\n]".toRegex(), "_")
+                .trim()
+                .ifBlank { "OmniDrop_Video_${System.currentTimeMillis()}.mp4" }
+            var candidate = File(dir, cleanBaseName)
+            if (!candidate.exists()) {
+                return candidate
+            }
+            val dotIdx = cleanBaseName.lastIndexOf('.')
+            val stem = if (dotIdx > 0) cleanBaseName.substring(0, dotIdx) else cleanBaseName
+            val ext = if (dotIdx > 0) cleanBaseName.substring(dotIdx) else ".mp4"
+            var counter = 1
+            while (candidate.exists()) {
+                candidate = File(dir, "${stem}_$counter$ext")
+                counter++
+            }
+            return candidate
+        }
+
+        fun resolvePrivateVideoFile(context: Context, uriStr: String): File? {
+            if (uriStr.isBlank()) return null
+            return try {
+                val uri = Uri.parse(uriStr)
+                if (uri.scheme != "file") return null
+                val path = uri.path ?: return null
+                val baseDir = getPrivateVideosDir(context).canonicalFile
+                val target = File(path).canonicalFile
+                val basePath = baseDir.path.trimEnd(File.separatorChar) + File.separatorChar
+                if (target.path.startsWith(basePath)) target else null
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        fun removeMetadataForFile(context: Context, fileName: String, uriStr: String) {
+            try {
+                val prefs = context.getSharedPreferences(PREFS_METADATA_NAME, Context.MODE_PRIVATE)
+                val jsonStr = prefs.getString(PREF_METADATA_MAP, "{}") ?: "{}"
+                val root = JSONObject(jsonStr)
+                val keysToRemove = mutableListOf<String>()
+                if (fileName.isNotBlank() && root.has(fileName)) {
+                    keysToRemove.add(fileName)
+                }
+                val keys = root.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val obj = root.optJSONObject(k)
+                    if (obj != null && uriStr.isNotBlank() && obj.optString("fileUri") == uriStr) {
+                        keysToRemove.add(k)
+                    }
+                }
+                if (keysToRemove.isNotEmpty()) {
+                    for (k in keysToRemove) {
+                        root.remove(k)
+                    }
+                    prefs.edit().apply {
+                        this.putString(PREF_METADATA_MAP, root.toString())
+                        this.apply()
+                    }
+                }
+            } catch (_: Exception) {}
+            try {
+                if (fileName.isNotBlank()) {
+                    val thumbDir = File(context.cacheDir, PRIVATE_VIDEO_THUMBS_DIR_NAME)
+                    if (thumbDir.exists()) {
+                        thumbDir.listFiles()?.forEach { tf ->
+                            if (tf.name.startsWith("${fileName}_")) {
+                                try { tf.delete() } catch (_: Throwable) {}
+                            }
+                        }
+                    }
+                }
+            } catch (_: Throwable) {}
+        }
+
+        fun extractPrivateVideoInfo(context: Context, file: File): Pair<Long, String> {
+            var durationMs = 0L
+            var thumbBase64 = ""
+            val thumbDir = File(context.cacheDir, PRIVATE_VIDEO_THUMBS_DIR_NAME)
+            if (!thumbDir.exists()) thumbDir.mkdirs()
+            val cacheFile = File(thumbDir, "${file.name}_${file.length()}.jpg")
+
+            val mmr = MediaMetadataRetriever()
+            try {
+                mmr.setDataSource(file.absolutePath)
+                val durStr = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                durationMs = durStr?.toLongOrNull() ?: 0L
+
+                if (cacheFile.exists() && cacheFile.length() > 0L) {
+                    val bytes = cacheFile.readBytes()
+                    if (bytes.isNotEmpty()) {
+                        thumbBase64 = "data:image/jpeg;base64," + Base64.encodeToString(bytes, Base64.NO_WRAP)
+                    }
+                }
+
+                if (thumbBase64.isBlank()) {
+                    val frame: Bitmap? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                        mmr.getScaledFrameAtTime(-1L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 320, 180)
+                    } else {
+                        mmr.getFrameAtTime(-1L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)?.let { raw ->
+                            val w = raw.width.coerceAtLeast(1)
+                            val h = raw.height.coerceAtLeast(1)
+                            val scale = minOf(320f / w.toFloat(), 180f / h.toFloat(), 1f)
+                            val sw = (w * scale).toInt().coerceAtLeast(1)
+                            val sh = (h * scale).toInt().coerceAtLeast(1)
+                            Bitmap.createScaledBitmap(raw, sw, sh, true)
+                        }
+                    }
+                    if (frame != null) {
+                        val baos = ByteArrayOutputStream()
+                        frame.compress(Bitmap.CompressFormat.JPEG, 70, baos)
+                        val bytes = baos.toByteArray()
+                        if (bytes.isNotEmpty()) {
+                            try { cacheFile.writeBytes(bytes) } catch (_: Throwable) {}
+                            thumbBase64 = "data:image/jpeg;base64," + Base64.encodeToString(bytes, Base64.NO_WRAP)
+                        }
+                        try { frame.recycle() } catch (_: Throwable) {}
+                    }
+                }
+            } catch (_: Throwable) {
+            } finally {
+                try { mmr.release() } catch (_: Throwable) {}
+            }
+            return Pair(durationMs, thumbBase64)
+        }
+
         fun checkDuplicateDownload(context: Context, sourceUrl: String): JSONObject? {
             val norm = normalizeUrl(sourceUrl)
             try {
@@ -733,17 +881,26 @@ class VideoDownloaderPlugin : Plugin() {
                         val uriStr = item.optString("fileUri", "")
                         val isPhoto = item.optString("type") == "photo"
                         if (uriStr.isNotBlank()) {
-                            try {
-                                val uri = Uri.parse(uriStr)
-                                val col = if (isPhoto) arrayOf(MediaStore.Images.Media._ID) else arrayOf(MediaStore.Video.Media._ID)
-                                val cursor = context.contentResolver.query(uri, col, null, null, null)
-                                val exists = cursor?.use { it.count > 0 } ?: false
-                                if (exists) {
+                            if (uriStr.startsWith("file://")) {
+                                val privFile = resolvePrivateVideoFile(context, uriStr)
+                                if (privFile != null && privFile.isFile && privFile.length() > 0L) {
                                     return item.apply {
                                         this.put("fileName", fileName)
                                     }
                                 }
-                            } catch (_: Exception) {}
+                            } else {
+                                try {
+                                    val uri = Uri.parse(uriStr)
+                                    val col = if (isPhoto) arrayOf(MediaStore.Images.Media._ID) else arrayOf(MediaStore.Video.Media._ID)
+                                    val cursor = context.contentResolver.query(uri, col, null, null, null)
+                                    val exists = cursor?.use { it.count > 0 } ?: false
+                                    if (exists) {
+                                        return item.apply {
+                                            this.put("fileName", fileName)
+                                        }
+                                    }
+                                } catch (_: Exception) {}
+                            }
                         }
                     }
                 }
@@ -1047,14 +1204,31 @@ class VideoDownloaderPlugin : Plugin() {
                 for (uStr in uris) {
                     try {
                         val uri = Uri.parse(uStr)
-                        resolver.query(uri, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.SIZE), null, null, null)?.use { cursor ->
-                            if (cursor.moveToFirst()) {
-                                val nIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
-                                val sIdx = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
-                                val name = if (nIdx >= 0) cursor.getString(nIdx) ?: "" else ""
-                                val size = if (sIdx >= 0) cursor.getLong(sIdx) else 0L
-                                if (name.isNotBlank()) {
-                                    keysToRemove.add("${name}_$size")
+                        if (uri.scheme == "file") {
+                            val name = File(uri.path ?: "").name
+                            if (name.isNotBlank()) {
+                                val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                                val favSet = prefs.getStringSet(PREF_FAVORITES_KEY, emptySet()) ?: emptySet()
+                                favSet.filter { it.startsWith("${name}_") }.forEach { keysToRemove.add(it) }
+                                val cols = getCollectionsArray(context)
+                                for (i in 0 until cols.length()) {
+                                    val vk = cols.getJSONObject(i).optJSONArray("videoKeys") ?: continue
+                                    for (j in 0 until vk.length()) {
+                                        val k = vk.optString(j, "")
+                                        if (k.startsWith("${name}_")) keysToRemove.add(k)
+                                    }
+                                }
+                            }
+                        } else {
+                            resolver.query(uri, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.SIZE), null, null, null)?.use { cursor ->
+                                if (cursor.moveToFirst()) {
+                                    val nIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                                    val sIdx = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                                    val name = if (nIdx >= 0) cursor.getString(nIdx) ?: "" else ""
+                                    val size = if (sIdx >= 0) cursor.getLong(sIdx) else 0L
+                                    if (name.isNotBlank()) {
+                                        keysToRemove.add("${name}_$size")
+                                    }
                                 }
                             }
                         }
@@ -1250,8 +1424,18 @@ class VideoDownloaderPlugin : Plugin() {
                 var outUri: Uri? = null
 
                 try {
-                    pfd = context.contentResolver.openFileDescriptor(srcUri, "r")
-                        ?: throw IOException("Cannot open video source file")
+                    pfd = if (srcUri.scheme == "file") {
+                        val privFile = resolvePrivateVideoFile(context, srcUri.toString())
+                            ?: srcUri.path?.let { File(it) }
+                            ?: throw IOException("Cannot locate video source file")
+                        if (!privFile.exists()) {
+                            throw IOException("Video source file does not exist")
+                        }
+                        ParcelFileDescriptor.open(privFile, ParcelFileDescriptor.MODE_READ_ONLY)
+                    } else {
+                        context.contentResolver.openFileDescriptor(srcUri, "r")
+                            ?: throw IOException("Cannot open video source file")
+                    }
 
                     extractor = MediaExtractor()
                     extractor.setDataSource(pfd.fileDescriptor)
@@ -1456,6 +1640,7 @@ class VideoDownloaderPlugin : Plugin() {
                 var inputStream: InputStream? = null
                 var outputStream: OutputStream? = null
                 var targetUri: Uri? = null
+                var privatePartFile: File? = null
                 var finalTitle = rawTitle
                 var cleanPlatform = detectPlatformName(normalizedUrl)
                 var streamSucceeded = false
@@ -1940,47 +2125,54 @@ class VideoDownloaderPlugin : Plugin() {
                         return@Thread
                     }
 
-                    val relativeFolder = if (isAudio) "Music/OmniDrop" else "Movies/OmniDrop"
+                    val relativeFolder = if (isAudio) "Music/OmniDrop" else "OmniDrop"
                     notifyProgressUpdate(30, "DOWNLOADING...")
 
                     val resolver = appContext.contentResolver
-                    val contentValues = ContentValues().apply {
-                        this.put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
-                        this.put(MediaStore.MediaColumns.MIME_TYPE, mediaType)
+                    var finalDestFile: File? = null
+                    var savedDisplayName = fileName
 
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                            this.put(MediaStore.MediaColumns.RELATIVE_PATH, relativeFolder)
-                            this.put(MediaStore.MediaColumns.IS_PENDING, 1)
+                    if (isAudio) {
+                        val contentValues = ContentValues().apply {
+                            this.put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                            this.put(MediaStore.MediaColumns.MIME_TYPE, mediaType)
+
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                this.put(MediaStore.MediaColumns.RELATIVE_PATH, relativeFolder)
+                                this.put(MediaStore.MediaColumns.IS_PENDING, 1)
+                            }
                         }
-                    }
 
-                    val collectionUri = if (isAudio) {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val collectionUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                             MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
                         } else {
                             MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
                         }
-                    } else {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                            MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-                        } else {
-                            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+
+                        targetUri = resolver.insert(collectionUri, contentValues)
+                        if (targetUri == null) {
+                            callToResolve?.reject("Failed to create MediaStore entry in phone music folder.")
+                            return@Thread
                         }
-                    }
+                        control.targetUri = targetUri
 
-                    targetUri = resolver.insert(collectionUri, contentValues)
-                    if (targetUri == null) {
-                        callToResolve?.reject("Failed to create MediaStore entry in phone gallery.")
-                        return@Thread
+                        outputStream = resolver.openOutputStream(targetUri)
+                        if (outputStream == null) {
+                            callToResolve?.reject("Failed to open output stream to phone music folder.")
+                            return@Thread
+                        }
+                        control.outputStream = outputStream
+                    } else {
+                        val videosDir = getPrivateVideosDir(appContext)
+                        val dest = createUniquePrivateVideoFile(appContext, fileName)
+                        finalDestFile = dest
+                        savedDisplayName = dest.name
+                        val part = File(videosDir, ".part_${System.currentTimeMillis()}_${dest.name}")
+                        privatePartFile = part
+                        control.targetFile = part
+                        outputStream = java.io.FileOutputStream(part)
+                        control.outputStream = outputStream
                     }
-                    control.targetUri = targetUri
-
-                    outputStream = resolver.openOutputStream(targetUri)
-                    if (outputStream == null) {
-                        callToResolve?.reject("Failed to open output stream to phone gallery.")
-                        return@Thread
-                    }
-                    control.outputStream = outputStream
 
                     inputStream = responseStream
                     val totalBytes = activeResp.contentLength
@@ -2037,14 +2229,35 @@ class VideoDownloaderPlugin : Plugin() {
                     }
                     if (control.cancelled.get()) throw InterruptedException("Cancelled")
                     outputStream.flush()
-                    streamSucceeded = true
+                    outputStream.close()
+                    outputStream = null
+                    control.outputStream = null
 
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        val updateValues = ContentValues().apply {
-                            this.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                    if (isAudio) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && targetUri != null) {
+                            val updateValues = ContentValues().apply {
+                                this.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                            }
+                            resolver.update(targetUri, updateValues, null, null)
                         }
-                        resolver.update(targetUri, updateValues, null, null)
+                    } else {
+                        val dest = finalDestFile ?: throw IOException("Missing private video destination")
+                        val part = privatePartFile ?: throw IOException("Missing partial video file")
+                        if (!part.renameTo(dest)) {
+                            part.copyTo(dest, overwrite = true)
+                            part.delete()
+                        }
+                        if (!dest.exists() || dest.length() <= 0L) {
+                            throw IOException("Failed to finalize private video file")
+                        }
+                        privatePartFile = null
+                        control.targetFile = null
+                        targetUri = Uri.fromFile(dest)
+                        control.targetUri = targetUri
                     }
+
+                    streamSucceeded = true
+                    val finalUriStr = targetUri?.toString() ?: ""
 
                     notifyProgressUpdate(100, "Saved to $relativeFolder!")
                     NotificationHelper.cancelNotification(appContext, notifId)
@@ -2053,8 +2266,8 @@ class VideoDownloaderPlugin : Plugin() {
                         NotificationHelper.showDownloadFinishedNotification(
                             context = appContext,
                             title = finalTitle,
-                            message = "$fileName saved to $relativeFolder",
-                            filePath = targetUri.toString(),
+                            message = "$savedDisplayName saved to $relativeFolder",
+                            filePath = finalUriStr,
                             isImage = false,
                             isAudio = isAudio,
                             bytesCopied = bytesCopied,
@@ -2070,10 +2283,10 @@ class VideoDownloaderPlugin : Plugin() {
                         this.put("thumbnailUrl", thumbnail)
                         this.put("sourceUrl", normalizedUrl)
                         this.put("downloadTime", System.currentTimeMillis())
-                        this.put("fileName", fileName)
-                        this.put("fileUri", targetUri.toString())
+                        this.put("fileName", savedDisplayName)
+                        this.put("fileUri", finalUriStr)
                     }
-                    saveVideoMetadata(appContext, fileName, metaObj)
+                    saveVideoMetadata(appContext, savedDisplayName, metaObj)
 
                     val entryObj = JSONObject().apply {
                         this.put("id", "dl_" + System.currentTimeMillis())
@@ -2084,8 +2297,8 @@ class VideoDownloaderPlugin : Plugin() {
                         this.put("platform", cleanPlatform)
                         this.put("quality", effectiveQuality)
                         this.put("savedAt", System.currentTimeMillis())
-                        this.put("fileName", fileName)
-                        this.put("fileUri", targetUri.toString())
+                        this.put("fileName", savedDisplayName)
+                        this.put("fileUri", finalUriStr)
                     }
                     saveHistoryEntry(appContext, entryObj)
                     instance?.emitNativeDownloadFinished(entryObj)
@@ -2094,17 +2307,22 @@ class VideoDownloaderPlugin : Plugin() {
                     recordDownloadStat(appContext, cleanPlatform, if (isAudio) "audio" else "video", bytesCopied)
 
                     val res = JSObject().apply {
-                        this.put("fileName", fileName)
-                        this.put("uri", targetUri.toString())
+                        this.put("fileName", savedDisplayName)
+                        this.put("uri", finalUriStr)
                         this.put("usedServer", winningServer.role)
                     }
                     callToResolve?.resolve(res)
 
                 } catch (t: Throwable) {
+                    privatePartFile?.let { part ->
+                        try { if (part.exists()) part.delete() } catch (_: Exception) {}
+                    }
                     if (targetUri != null) {
-                        try {
-                            appContext.contentResolver.delete(targetUri, null, null)
-                        } catch (_: Exception) {}
+                        if (targetUri.scheme == "file") {
+                            try { targetUri.path?.let { p -> File(p).delete() } } catch (_: Exception) {}
+                        } else {
+                            try { appContext.contentResolver.delete(targetUri, null, null) } catch (_: Exception) {}
+                        }
                     }
                     if (control.cancelled.get()) {
                         notifyProgressUpdate(0, "Cancelled", 0.0)
@@ -2318,6 +2536,8 @@ class VideoDownloaderPlugin : Plugin() {
 
         Thread {
             var directDeleted = 0
+            val deletedPrivateKeys = mutableSetOf<String>()
+            val deletedNonPrivateUris = mutableListOf<String>()
             val securityExceptionUris = mutableListOf<Uri>()
             var recoverableException: android.app.RecoverableSecurityException? = null
 
@@ -2328,10 +2548,35 @@ class VideoDownloaderPlugin : Plugin() {
                     null
                 } ?: continue
 
+                if (uri.scheme == "file") {
+                    try {
+                        val privFile = resolvePrivateVideoFile(context, uStr)
+                        if (privFile != null && privFile.exists()) {
+                            deletedPrivateKeys.add("${privFile.name}_${privFile.length()}")
+                            val removed = privFile.delete()
+                            if (removed || !privFile.exists()) {
+                                directDeleted++
+                                removeMetadataForFile(context, privFile.name, uStr)
+                                removeHistoryByUri(context, uStr)
+                            }
+                        } else {
+                            // Already removed from private storage; clean stale history/metadata
+                            val fallbackName = File(uri.path ?: "").name
+                            if (fallbackName.isNotBlank()) {
+                                removeMetadataForFile(context, fallbackName, uStr)
+                            }
+                            directDeleted++
+                            removeHistoryByUri(context, uStr)
+                        }
+                    } catch (_: Exception) {}
+                    continue
+                }
+
                 try {
                     val rows = context.contentResolver.delete(uri, null, null)
                     if (rows > 0) {
                         directDeleted++
+                        deletedNonPrivateUris.add(uStr)
                         removeHistoryByUri(context, uStr)
                     } else {
                         val cursor = context.contentResolver.query(uri, arrayOf(MediaStore.MediaColumns._ID), null, null, null)
@@ -2341,6 +2586,7 @@ class VideoDownloaderPlugin : Plugin() {
                             securityExceptionUris.add(uri)
                         } else {
                             directDeleted++
+                            deletedNonPrivateUris.add(uStr)
                             removeHistoryByUri(context, uStr)
                         }
                     }
@@ -2352,8 +2598,14 @@ class VideoDownloaderPlugin : Plugin() {
                 } catch (_: Exception) {}
             }
 
+            if (deletedPrivateKeys.isNotEmpty()) {
+                cleanUpDeletedMediaKeys(context, deletedPrivateKeys)
+            }
+
             if (securityExceptionUris.isEmpty()) {
-                cleanUpDeletedMediaUris(context, uriStrings)
+                if (deletedNonPrivateUris.isNotEmpty()) {
+                    cleanUpDeletedMediaUris(context, deletedNonPrivateUris)
+                }
                 val ret = JSObject().apply {
                     this.put("deleted", directDeleted)
                     this.put("count", directDeleted)
@@ -2418,15 +2670,19 @@ class VideoDownloaderPlugin : Plugin() {
         Thread {
             try {
                 val uri = Uri.parse(uriStr)
-                val cv = ContentValues().apply {
-                    this.put(MediaStore.Video.Media.TITLE, newTitle)
-                }
-                context.contentResolver.update(uri, cv, null, null)
-
                 var displayName = ""
-                context.contentResolver.query(uri, arrayOf(MediaStore.Video.Media.DISPLAY_NAME), null, null, null)?.use { c ->
-                    if (c.moveToFirst()) {
-                        displayName = c.getString(0) ?: ""
+                if (uri.scheme == "file") {
+                    displayName = resolvePrivateVideoFile(context, uriStr)?.name ?: File(uri.path ?: "").name
+                } else {
+                    val cv = ContentValues().apply {
+                        this.put(MediaStore.Video.Media.TITLE, newTitle)
+                    }
+                    context.contentResolver.update(uri, cv, null, null)
+
+                    context.contentResolver.query(uri, arrayOf(MediaStore.Video.Media.DISPLAY_NAME), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) {
+                            displayName = c.getString(0) ?: ""
+                        }
                     }
                 }
 
@@ -3139,135 +3395,93 @@ class VideoDownloaderPlugin : Plugin() {
                     metaByName[fn] = item
                 }
 
-                val collectionUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
-                } else {
-                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-                }
-
-                val projectionList = mutableListOf(
-                    MediaStore.Video.Media._ID,
-                    MediaStore.Video.Media.DISPLAY_NAME,
-                    MediaStore.Video.Media.SIZE,
-                    MediaStore.Video.Media.DURATION,
-                    MediaStore.Video.Media.DATE_ADDED
-                )
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    projectionList.add(MediaStore.Video.Media.RELATIVE_PATH)
-                }
-                projectionList.add(MediaStore.Video.Media.DATA)
-
-                val projection = projectionList.toTypedArray()
-                val selection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    "${MediaStore.Video.Media.RELATIVE_PATH} LIKE ? OR ${MediaStore.Video.Media.DATA} LIKE ?"
-                } else {
-                    "${MediaStore.Video.Media.DATA} LIKE ?"
-                }
-                val selectionArgs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    arrayOf("%Movies/OmniDrop%", "%/Movies/OmniDrop/%")
-                } else {
-                    arrayOf("%/Movies/OmniDrop/%")
-                }
-                val sortOrder = "${MediaStore.Video.Media.DATE_ADDED} DESC"
+                val videosDir = getPrivateVideosDir(context)
+                val videoFiles = (videosDir.listFiles() ?: emptyArray())
+                    .filter { f ->
+                        f.isFile &&
+                            !f.name.startsWith(".part_") &&
+                            f.length() > 0L
+                    }
+                    .sortedByDescending { f ->
+                        val fUri = Uri.fromFile(f).toString()
+                        val meta = metaByUri[fUri] ?: metaByName[f.name]
+                        meta?.optLong("downloadTime", 0L)?.takeIf { it > 0L } ?: f.lastModified()
+                    }
 
                 val videosArray = JSArray()
-                val cursor = context.contentResolver.query(collectionUri, projection, selection, selectionArgs, sortOrder)
+                for (file in videoFiles) {
+                    val fileUri = Uri.fromFile(file)
+                    val uriStr = fileUri.toString()
+                    val displayName = file.name
+                    val sizeBytes = file.length()
+                    val metaEntry = metaByUri[uriStr] ?: metaByName[displayName]
+                    val dateAddedMs = metaEntry?.optLong("downloadTime", 0L)?.takeIf { it > 0L } ?: file.lastModified()
 
-                cursor?.use { c ->
-                    val idCol = c.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
-                    val nameCol = c.getColumnIndexOrThrow(MediaStore.Video.Media.DISPLAY_NAME)
-                    val sizeCol = c.getColumnIndexOrThrow(MediaStore.Video.Media.SIZE)
-                    val durCol = c.getColumnIndexOrThrow(MediaStore.Video.Media.DURATION)
-                    val dateCol = c.getColumnIndexOrThrow(MediaStore.Video.Media.DATE_ADDED)
+                    // Order of platform determination:
+                    // 1. Saved metadata
+                    var platform = metaEntry?.optString("platform", "")?.trim() ?: ""
+                    if (platform.equals("video", ignoreCase = true)) platform = ""
 
-                    while (c.moveToNext()) {
-                        val idVal = c.getLong(idCol)
-                        val displayName = c.getString(nameCol) ?: "video.mp4"
-                        val sizeBytes = c.getLong(sizeCol)
-                        val durationMs = c.getLong(durCol)
-                        val dateAddedSec = c.getLong(dateCol)
-                        val dateAddedMs = dateAddedSec * 1000L
-
-                        val contentUri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, idVal)
-                        val uriStr = contentUri.toString()
-
-                        val metaEntry = metaByUri[uriStr] ?: metaByName[displayName]
-
-                        // Order of platform determination:
-                        // 1. Saved metadata
-                        var platform = metaEntry?.optString("platform", "")?.trim() ?: ""
-                        if (platform.equals("video", ignoreCase = true)) platform = ""
-
-                        // 2. [platform] tag in filename
-                        if (platform.isBlank()) {
-                            val tagMatch = "\\[([^\\]]+)\\]".toRegex().find(displayName)
-                            if (tagMatch != null) {
-                                val tag = tagMatch.groupValues[1].trim()
-                                if (!tag.equals("video", ignoreCase = true) && tag.isNotBlank()) {
-                                    platform = when (tag.lowercase()) {
-                                        "tiktok" -> "TikTok"
-                                        "youtube" -> "YouTube"
-                                        "instagram" -> "Instagram"
-                                        "facebook" -> "Facebook"
-                                        else -> tag
-                                    }
+                    // 2. [platform] tag in filename
+                    if (platform.isBlank()) {
+                        val tagMatch = "\\[([^\\]]+)\\]".toRegex().find(displayName)
+                        if (tagMatch != null) {
+                            val tag = tagMatch.groupValues[1].trim()
+                            if (!tag.equals("video", ignoreCase = true) && tag.isNotBlank()) {
+                                platform = when (tag.lowercase()) {
+                                    "tiktok" -> "TikTok"
+                                    "youtube" -> "YouTube"
+                                    "instagram" -> "Instagram"
+                                    "facebook" -> "Facebook"
+                                    else -> tag
                                 }
                             }
                         }
-
-                        // 3. Guess from sourceUrl domain
-                        if (platform.isBlank()) {
-                            val sourceUrl = metaEntry?.optString("sourceUrl", "") ?: ""
-                            if (sourceUrl.isNotBlank()) {
-                                val guessed = detectPlatformName(sourceUrl)
-                                if (guessed != "Other") platform = guessed
-                            }
-                        }
-
-                        // 4. "Other"
-                        if (platform.isBlank() || platform.equals("video", ignoreCase = true)) {
-                            platform = "Other"
-                        }
-
-                        // Title resolution: saved metadata -> clean filename
-                        var title = metaEntry?.optString("title", "")?.trim() ?: ""
-                        if (title.isBlank()) {
-                            val base = displayName.substringBeforeLast(".")
-                            val clean = base.replace("\\[[^\\]]+\\]".toRegex(), "").replace("_", " ").trim()
-                            title = if (clean.isNotBlank()) clean else displayName
-                        }
-
-                        var thumbBase64 = ""
-                        try {
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                                val bm = context.contentResolver.loadThumbnail(contentUri, Size(320, 180), null)
-                                val baos = ByteArrayOutputStream()
-                                bm.compress(Bitmap.CompressFormat.JPEG, 70, baos)
-                                val bytes = baos.toByteArray()
-                                thumbBase64 = "data:image/jpeg;base64," + Base64.encodeToString(bytes, Base64.NO_WRAP)
-                            }
-                        } catch (_: Exception) {}
-
-                        if (thumbBase64.isBlank() && metaEntry != null) {
-                            thumbBase64 = metaEntry.optString("thumbnailUrl", metaEntry.optString("thumbnail", ""))
-                        }
-
-                        val vObj = JSObject().apply {
-                            this.put("id", idVal.toString())
-                            this.put("uri", uriStr)
-                            this.put("title", title)
-                            this.put("platform", platform)
-                            this.put("size", sizeBytes)
-                            this.put("durationMs", durationMs)
-                            this.put("dateAdded", dateAddedMs)
-                            this.put("thumbnail", thumbBase64)
-                            this.put("fileName", displayName)
-                            if (metaEntry != null) {
-                                this.put("sourceUrl", metaEntry.optString("sourceUrl", ""))
-                            }
-                        }
-                        videosArray.put(vObj)
                     }
+
+                    // 3. Guess from sourceUrl domain
+                    if (platform.isBlank()) {
+                        val sourceUrl = metaEntry?.optString("sourceUrl", "") ?: ""
+                        if (sourceUrl.isNotBlank()) {
+                            val guessed = detectPlatformName(sourceUrl)
+                            if (guessed != "Other") platform = guessed
+                        }
+                    }
+
+                    // 4. "Other"
+                    if (platform.isBlank() || platform.equals("video", ignoreCase = true)) {
+                        platform = "Other"
+                    }
+
+                    // Title resolution: saved metadata -> clean filename
+                    var title = metaEntry?.optString("title", "")?.trim() ?: ""
+                    if (title.isBlank()) {
+                        val base = displayName.substringBeforeLast(".")
+                        val clean = base.replace("\\[[^\\]]+\\]".toRegex(), "").replace("_", " ").trim()
+                        title = if (clean.isNotBlank()) clean else displayName
+                    }
+
+                    val (durationMs, extractedThumb) = extractPrivateVideoInfo(context, file)
+                    var thumbBase64 = extractedThumb
+                    if (thumbBase64.isBlank() && metaEntry != null) {
+                        thumbBase64 = metaEntry.optString("thumbnailUrl", metaEntry.optString("thumbnail", ""))
+                    }
+
+                    val vObj = JSObject().apply {
+                        this.put("id", uriStr)
+                        this.put("uri", uriStr)
+                        this.put("title", title)
+                        this.put("platform", platform)
+                        this.put("size", sizeBytes)
+                        this.put("durationMs", durationMs)
+                        this.put("dateAdded", dateAddedMs)
+                        this.put("thumbnail", thumbBase64)
+                        this.put("fileName", displayName)
+                        if (metaEntry != null) {
+                            this.put("sourceUrl", metaEntry.optString("sourceUrl", ""))
+                        }
+                    }
+                    videosArray.put(vObj)
                 }
 
                 val ret = JSObject().apply {
@@ -3275,7 +3489,113 @@ class VideoDownloaderPlugin : Plugin() {
                 }
                 call.resolve(ret)
             } catch (e: Exception) {
-                call.reject("Failed to query video library: ${e.message ?: "Unknown error"}")
+                call.reject("Failed to query private video library: ${e.message ?: "Unknown error"}")
+            }
+        }.start()
+    }
+
+    @PluginMethod
+    fun saveVideoToPhone(call: PluginCall) {
+        val uriStr = call.getString("uri") ?: ""
+        val reqTitle = call.getString("title")?.trim() ?: ""
+        val reqFileName = call.getString("fileName")?.trim() ?: ""
+
+        if (uriStr.isBlank()) {
+            call.reject("Missing required parameter: uri")
+            return
+        }
+
+        Thread {
+            var inputStream: InputStream? = null
+            var outputStream: OutputStream? = null
+            var outUri: Uri? = null
+            try {
+                val srcUri = Uri.parse(uriStr)
+                val privFile = if (srcUri.scheme == "file") resolvePrivateVideoFile(context, uriStr) else null
+
+                if (srcUri.scheme == "file" && (privFile == null || !privFile.exists())) {
+                    call.reject("Video file could not be found in OmniDrop storage.")
+                    return@Thread
+                }
+
+                val baseName = when {
+                    reqFileName.isNotBlank() -> reqFileName
+                    privFile != null -> privFile.name
+                    reqTitle.isNotBlank() -> "$reqTitle.mp4"
+                    else -> "OmniDrop_Video_${System.currentTimeMillis()}.mp4"
+                }.replace("[\\\\/:*?\"<>|\\r\\n]".toRegex(), "_").trim().let { name ->
+                    if (name.endsWith(".mp4", ignoreCase = true) ||
+                        name.endsWith(".mkv", ignoreCase = true) ||
+                        name.endsWith(".webm", ignoreCase = true) ||
+                        name.endsWith(".mov", ignoreCase = true)
+                    ) name else "$name.mp4"
+                }
+
+                val resolver = context.contentResolver
+                val contentValues = ContentValues().apply {
+                    this.put(MediaStore.Video.Media.DISPLAY_NAME, baseName)
+                    this.put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                    if (reqTitle.isNotBlank()) {
+                        this.put(MediaStore.Video.Media.TITLE, reqTitle)
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        this.put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/OmniDrop")
+                        this.put(MediaStore.Video.Media.IS_PENDING, 1)
+                    }
+                }
+
+                val collectionUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                } else {
+                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                }
+
+                outUri = resolver.insert(collectionUri, contentValues)
+                    ?: throw IOException("Failed to create video entry in phone storage")
+
+                inputStream = if (privFile != null) {
+                    java.io.FileInputStream(privFile)
+                } else {
+                    resolver.openInputStream(srcUri)
+                        ?: throw IOException("Cannot read source video file")
+                }
+
+                outputStream = resolver.openOutputStream(outUri)
+                    ?: throw IOException("Cannot write video to phone storage")
+
+                val buffer = ByteArray(16384)
+                var read: Int
+                while (inputStream.read(buffer).also { read = it } != -1) {
+                    outputStream.write(buffer, 0, read)
+                }
+                outputStream.flush()
+                outputStream.close()
+                outputStream = null
+                inputStream.close()
+                inputStream = null
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val updateVals = ContentValues().apply {
+                        this.put(MediaStore.Video.Media.IS_PENDING, 0)
+                    }
+                    resolver.update(outUri, updateVals, null, null)
+                }
+
+                val ret = JSObject().apply {
+                    this.put("saved", true)
+                    this.put("uri", outUri.toString())
+                    this.put("fileName", baseName)
+                    this.put("relativePath", "Movies/OmniDrop")
+                }
+                call.resolve(ret)
+            } catch (t: Throwable) {
+                if (outUri != null) {
+                    try { context.contentResolver.delete(outUri, null, null) } catch (_: Throwable) {}
+                }
+                call.reject("Failed to save video to phone: ${t.message ?: "Unknown error"}")
+            } finally {
+                try { inputStream?.close() } catch (_: Throwable) {}
+                try { outputStream?.close() } catch (_: Throwable) {}
             }
         }.start()
     }
@@ -3316,6 +3636,15 @@ class VideoDownloaderPlugin : Plugin() {
         Thread {
             try {
                 val uri = Uri.parse(uriStr)
+                if (uri.scheme == "file") {
+                    val privFile = resolvePrivateVideoFile(context, uriStr)
+                    if (privFile == null || !privFile.exists()) {
+                        call.reject("Video file not found in OmniDrop storage.")
+                        return@Thread
+                    }
+                    applyRenameSuccess(call, uriStr, newTitle, newPlatform)
+                    return@Thread
+                }
                 val cv = ContentValues().apply {
                     this.put(MediaStore.Video.Media.TITLE, newTitle)
                 }
@@ -3394,15 +3723,25 @@ class VideoDownloaderPlugin : Plugin() {
             return
         }
         try {
-            val uri = Uri.parse(uriStr)
+            val parsedUri = Uri.parse(uriStr)
+            val shareUri = if (parsedUri.scheme == "file") {
+                val privFile = resolvePrivateVideoFile(context, uriStr)
+                    ?: parsedUri.path?.let { File(it) }
+                    ?: throw IOException("Video file not found")
+                val authority = "${context.packageName}.fileprovider"
+                androidx.core.content.FileProvider.getUriForFile(context, authority, privFile)
+            } else {
+                parsedUri
+            }
             val shareIntent = Intent(Intent.ACTION_SEND).apply {
                 this.type = "video/*"
-                this.putExtra(Intent.EXTRA_STREAM, uri)
+                this.putExtra(Intent.EXTRA_STREAM, shareUri)
                 this.putExtra(Intent.EXTRA_SUBJECT, title)
+                this.clipData = android.content.ClipData.newRawUri("video", shareUri)
                 this.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             val chooser = Intent.createChooser(shareIntent, "Share video").apply {
-                this.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                this.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             context.startActivity(chooser)
             val ret = JSObject().apply {
@@ -4597,11 +4936,14 @@ class VideoDownloaderPlugin : Plugin() {
             }
 
             try {
-                val vidUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
-                } else {
-                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                val privFiles = getPrivateVideosDir(ctx).listFiles() ?: emptyArray()
+                for (f in privFiles) {
+                    if (f.isFile && !f.name.startsWith(".part_") && f.length() > 0L) {
+                        videoCount++
+                        videoBytes += f.length()
+                    }
                 }
+
                 val imgUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
                 } else {
@@ -4612,10 +4954,6 @@ class VideoDownloaderPlugin : Plugin() {
                 } else {
                     MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
                 }
-
-                val v = queryBucket(vidUri)
-                videoBytes = v.first
-                videoCount = v.second
 
                 val p = queryBucket(imgUri)
                 photoBytes = p.first

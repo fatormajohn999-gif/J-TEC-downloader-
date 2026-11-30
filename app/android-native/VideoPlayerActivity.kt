@@ -1785,20 +1785,41 @@ class VideoPlayerActivity : Activity() {
 
         Thread {
             try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    val uri = Uri.parse(uriStr)
-                    val bm = contentResolver.loadThumbnail(uri, android.util.Size(512, 512), null)
-                    mainHandler.post {
+                val uri = Uri.parse(uriStr)
+                val bm: android.graphics.Bitmap? = if (uri.scheme == "file") {
+                    val path = uri.path
+                    if (!path.isNullOrBlank()) {
+                        val mmr = android.media.MediaMetadataRetriever()
                         try {
-                            if (!isFinishing && !isDestroyed) {
-                                thumbnailImageView.setImageBitmap(bm)
+                            mmr.setDataSource(path)
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                                mmr.getScaledFrameAtTime(-1L, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 512, 512)
+                            } else {
+                                mmr.getFrameAtTime(-1L, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                             }
-                        } catch (_: Throwable) {}
+                        } catch (_: Throwable) {
+                            null
+                        } finally {
+                            try { mmr.release() } catch (_: Throwable) {}
+                        }
+                    } else {
+                        null
                     }
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    contentResolver.loadThumbnail(uri, android.util.Size(512, 512), null)
                 } else {
-                    mainHandler.post {
-                        try { thumbnailImageView.setImageDrawable(null) } catch (_: Throwable) {}
-                    }
+                    null
+                }
+                mainHandler.post {
+                    try {
+                        if (!isFinishing && !isDestroyed) {
+                            if (bm != null) {
+                                thumbnailImageView.setImageBitmap(bm)
+                            } else {
+                                thumbnailImageView.setImageDrawable(null)
+                            }
+                        }
+                    } catch (_: Throwable) {}
                 }
             } catch (_: Throwable) {
                 mainHandler.post {

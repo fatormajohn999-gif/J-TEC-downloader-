@@ -11,6 +11,7 @@ import { createDevAuthController } from './server/devAuth';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const ROOT_DIR = path.basename(__dirname) === 'dist-server' ? path.resolve(__dirname, '..') : __dirname;
 
 const app = express();
 app.set('trust proxy', 1);
@@ -19,7 +20,7 @@ const PORT = parseInt(process.env.PORT || '3000', 10);
 const APP_API_KEY = (process.env.APP_API_KEY || '').trim();
 
 // Locate yt-dlp binary (local workspace bin or /tmp or system)
-const LOCAL_YTDLP = path.resolve(__dirname, 'bin/yt-dlp');
+const LOCAL_YTDLP = path.resolve(ROOT_DIR, 'bin/yt-dlp');
 const YTDLP_BIN = fs.existsSync(LOCAL_YTDLP) ? LOCAL_YTDLP : (fs.existsSync('/tmp/yt-dlp') ? '/tmp/yt-dlp' : 'yt-dlp');
 
 const devAuth = createDevAuthController({ ytdlpBinPath: YTDLP_BIN });
@@ -84,12 +85,41 @@ function verifyApiKey(req: Request, res: Response, next: NextFunction) {
   next();
 }
 
-// Health check endpoints
+// Health & non-sensitive route-registration diagnostic endpoints
 const handleHealth = (_req: Request, res: Response) => {
-  res.json({ status: 'ok', timestamp: new Date().toISOString() });
+  res.json({
+    status: 'ok',
+    service: 'omnidrop-express',
+    timestamp: new Date().toISOString(),
+    routes: {
+      health: true,
+      info: true,
+      download: true,
+      speedtest: true,
+      devStatus: true,
+    },
+    devAuth: {
+      mounted: true,
+      configured: devAuth.validation.ready,
+    },
+  });
 };
 app.get('/health', handleHealth);
 app.get('/api/health', handleHealth);
+
+// Speed test endpoints (for primary/backup server diagnostics)
+const handleSpeedtest = async (req: Request, res: Response) => {
+  const { default: cryptoMod } = await import('node:crypto');
+  const rawSize = parseInt(String(req.query?.size || '2000000'), 10);
+  const size = Number.isFinite(rawSize) && rawSize > 0 ? Math.min(rawSize, 5_000_000) : 2_000_000;
+  res.setHeader('Content-Type', 'application/octet-stream');
+  res.setHeader('Content-Length', String(size));
+  res.setHeader('Content-Encoding', 'identity');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  res.send(cryptoMod.randomBytes(size));
+};
+app.get('/speedtest', verifyApiKey, handleSpeedtest);
+app.get('/api/speedtest', verifyApiKey, handleSpeedtest);
 
 // Video Information endpoint
 const handleInfo = async (req: Request, res: Response) => {
@@ -320,15 +350,26 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.resolve(__dirname, 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.resolve(distPath, 'index.html'));
+    const distPath = path.resolve(ROOT_DIR, 'dist');
+    const indexPath = path.resolve(distPath, 'index.html');
+    if (fs.existsSync(distPath)) {
+      app.use(express.static(distPath));
+    }
+    app.get('*', (req, res) => {
+      if (req.path.startsWith('/api/')) {
+        return res.status(404).json({ error: 'Not found' });
+      }
+      if (fs.existsSync(indexPath)) {
+        return res.sendFile(indexPath);
+      }
+      return res.status(404).json({ error: 'Frontend bundle not built' });
     });
   }
 
   httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`[OmniDrop] Server listening on port ${PORT}`);
+    console.log(
+      `[OmniDrop] Express server listening on port ${PORT} | routes=/health,/info,/download,/speedtest,/api/dev/status | devAuthConfigured=${devAuth.validation.ready}`
+    );
   });
 }
 

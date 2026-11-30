@@ -59,20 +59,22 @@ Open [http://localhost:3000](http://localhost:3000) to use the app in your brows
 ### 1. Deploy the Backend to Render (Docker Web Service)
 
 1. Sign up or log into [Render.com](https://render.com).
-2. Click **New +** → **Web Service**.
+2. Click **New +** → **Web Service** (or use `render.yaml` Blueprint).
 3. Connect your GitHub repository.
 4. Set the following settings:
    - **Name**: `omnidrop-api`
    - **Environment**: `Docker`
-   - **Root Directory**: `backend` *(CRITICAL: must be set to `backend`)*
+   - **Root Directory**: *(leave empty / repository root `.`, using root `Dockerfile`)*
    - **Branch**: `main`
+   - **Health Check Path**: `/health`
    - **Instance Type**: Free or Starter
 5. Under **Environment Variables**:
+   - `NODE_ENV`: `production`
    - `PORT`: `8000` (Render binds this port automatically)
    - `APP_API_KEY`: *(Optional)* Secret key required in `x-api-key` header
+   - `DEV_OWNER_EMAIL`, `DEV_OWNER_PASSWORD_HASH`, `DEV_TOTP_ENCRYPTION_KEY`, `DEV_SESSION_SECRET` *(Required for Owner Developer Access; generate via `npm run dev:secrets`)*
 6. Click **Create Web Service**.
-7. Once deployed, copy your Render URL (e.g., `https://omnidrop-api.onrender.com`).
-8. Open the OmniDrop frontend, go to **Settings**, and paste your Render URL.
+7. Once deployed, copy your Render URL into OmniDrop **Settings** → **Backend URL**.
 
 > **Render Free Tier Note**: Free instances sleep after 15 minutes of inactivity. OmniDrop automatically detects this, displays a *"Waking up server, please wait..."* banner, and polls `/health` until ready.
 

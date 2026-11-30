@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Share2,
   Trash2,
@@ -22,6 +23,7 @@ import {
   Play,
   Loader2,
   FolderMinus,
+  Download,
 } from 'lucide-react';
 import { VideoLibraryItem, CollectionItem } from '../types';
 import { VideoDownloader } from '../plugins/videoDownloader';
@@ -101,8 +103,12 @@ export const VideosScreen: React.FC<VideosScreenProps> = ({
     fileName?: string;
   } | null>(null);
 
-  // Simple consumer notice banner
+  // Save to phone & consumer notice banner
+  const [savingToPhoneUri, setSavingToPhoneUri] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ message: string; isError?: boolean } | null>(null);
+
+  const renderPortal = (node: React.ReactNode) =>
+    typeof document !== 'undefined' && document.body ? createPortal(node, document.body) : node;
 
   useEffect(() => {
     if (externalSearchSignal > 0) {
@@ -140,16 +146,8 @@ export const VideosScreen: React.FC<VideosScreenProps> = ({
   const loadLibrary = useCallback(async () => {
     setIsLoading(true);
     try {
-      if (isNative) {
-        const perm = await VideoDownloader.hasVideoPermission();
-        setHasPermission(perm.granted);
-        if (!perm.granted) {
-          setIsLoading(false);
-          return;
-        }
-      } else {
-        setHasPermission(true);
-      }
+      // Downloaded videos live in OmniDrop's private app storage, which requires no MediaStore read permission.
+      setHasPermission(true);
 
       const res = await VideoDownloader.getVideoLibrary();
       if (res && Array.isArray(res.videos)) {
@@ -160,7 +158,7 @@ export const VideosScreen: React.FC<VideosScreenProps> = ({
     } finally {
       setIsLoading(false);
     }
-  }, [isNative]);
+  }, []);
 
   useEffect(() => {
     loadFavoritesAndCollections();
@@ -311,6 +309,28 @@ export const VideosScreen: React.FC<VideosScreenProps> = ({
       });
     } catch {
       showNotice('Could not share this video.', true);
+    }
+  };
+
+  const handleSaveToPhone = async (video: VideoLibraryItem) => {
+    if (savingToPhoneUri) return;
+    setSavingToPhoneUri(video.uri);
+    try {
+      const res = await VideoDownloader.saveVideoToPhone({
+        uri: video.uri,
+        title: video.title,
+        fileName: video.fileName,
+      });
+      if (res && res.saved) {
+        const folder = res.relativePath || 'Movies/OmniDrop';
+        showNotice(`Saved copy to phone (${folder})`);
+      } else {
+        showNotice('Could not save video to phone storage.', true);
+      }
+    } catch {
+      showNotice('Could not save video to phone storage.', true);
+    } finally {
+      setSavingToPhoneUri(null);
     }
   };
 
@@ -995,6 +1015,7 @@ export const VideosScreen: React.FC<VideosScreenProps> = ({
                           {!isMultiSelectMode && (
                             <button
                               type="button"
+                              onPointerDown={(e) => e.stopPropagation()}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 setActiveMenuVideo(video);
@@ -1067,6 +1088,7 @@ export const VideosScreen: React.FC<VideosScreenProps> = ({
                           {!isMultiSelectMode ? (
                             <button
                               type="button"
+                              onPointerDown={(e) => e.stopPropagation()}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 setActiveMenuVideo(video);
@@ -1098,453 +1120,501 @@ export const VideosScreen: React.FC<VideosScreenProps> = ({
         </>
       )}
 
-      {/* 3-Dot Bottom Action Sheet */}
-      {activeMenuVideo && (
-        <div
-          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4 animate-fade-in"
-          onClick={() => setActiveMenuVideo(null)}
-        >
+      {/* 3-Dot Bottom Action Sheet (rendered in document.body portal to escape tab-transition containing block) */}
+      {activeMenuVideo &&
+        renderPortal(
           <div
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md bg-[#161616] border border-white/[0.1] rounded-t-2xl sm:rounded-2xl p-4 space-y-2 shadow-2xl"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Video actions"
+            className="fixed inset-0 z-[100] bg-black/75 flex items-end sm:items-center justify-center p-0 sm:p-4 animate-fade-in"
+            onClick={() => setActiveMenuVideo(null)}
           >
-            <div className="flex items-center justify-between pb-2.5 border-b border-white/[0.08]">
-              <h4 className="text-sm font-semibold text-white truncate pr-4">
-                {activeMenuVideo.title}
-              </h4>
-              <button
-                type="button"
-                onClick={() => setActiveMenuVideo(null)}
-                className="w-8 h-8 rounded-full flex items-center justify-center text-neutral-400 hover:text-white"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-md bg-[#161616] border-t sm:border border-white/[0.12] rounded-t-2xl sm:rounded-2xl p-4 pb-6 space-y-2 shadow-2xl max-h-[85vh] overflow-y-auto"
+            >
+              <div className="w-10 h-1 rounded-full bg-white/20 mx-auto mb-1 sm:hidden" />
+              <div className="flex items-center justify-between pb-2.5 border-b border-white/[0.08]">
+                <h4 className="text-sm font-semibold text-white truncate pr-4">
+                  {activeMenuVideo.title}
+                </h4>
+                <button
+                  type="button"
+                  onClick={() => setActiveMenuVideo(null)}
+                  className="w-8 h-8 rounded-full flex items-center justify-center text-neutral-400 hover:text-white shrink-0"
+                  aria-label="Close menu"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
 
-            <div className="grid grid-cols-1 gap-0.5 text-sm">
-              <button
-                type="button"
-                onClick={() => {
-                  const v = activeMenuVideo;
-                  setActiveMenuVideo(null);
-                  handlePlay(v);
-                }}
-                className="w-full px-3 py-3 rounded-xl flex items-center gap-3 text-white hover:bg-white/[0.06]"
-              >
-                <Play className="w-4 h-4 text-accent" />
-                <span>Play video</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  const v = activeMenuVideo;
-                  setActiveMenuVideo(null);
-                  handleToggleFavorite(v);
-                }}
-                className="w-full px-3 py-3 rounded-xl flex items-center gap-3 text-white hover:bg-white/[0.06]"
-              >
-                <Star
-                  className={`w-4 h-4 ${
-                    favorites.includes(getVideoKey(activeMenuVideo))
-                      ? 'fill-amber-400 text-amber-400'
-                      : 'text-neutral-300'
-                  }`}
-                />
-                <span>
-                  {favorites.includes(getVideoKey(activeMenuVideo))
-                    ? 'Remove from Favorites'
-                    : 'Add to Favorites'}
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  const v = activeMenuVideo;
-                  setActiveMenuVideo(null);
-                  setCollectionAssignTargetKeys([getVideoKey(v)]);
-                }}
-                className="w-full px-3 py-3 rounded-xl flex items-center gap-3 text-white hover:bg-white/[0.06]"
-              >
-                <FolderPlus className="w-4 h-4 text-neutral-300" />
-                <span>Add to collection</span>
-              </button>
-
-              {activeCollection && (
+              <div className="grid grid-cols-1 gap-0.5 text-sm">
                 <button
                   type="button"
                   onClick={() => {
                     const v = activeMenuVideo;
                     setActiveMenuVideo(null);
-                    handleRemoveFromActiveCollection(v);
+                    handlePlay(v);
                   }}
-                  className="w-full px-3 py-3 rounded-xl flex items-center gap-3 text-amber-300 hover:bg-white/[0.06]"
+                  className="w-full px-3 py-3 rounded-xl flex items-center gap-3 text-white hover:bg-white/[0.06] text-left"
                 >
-                  <FolderMinus className="w-4 h-4" />
-                  <span>Remove from "{activeCollection.name}"</span>
+                  <Play className="w-4 h-4 text-accent shrink-0" />
+                  <span>Play video</span>
                 </button>
-              )}
 
-              <button
-                type="button"
-                onClick={() => {
-                  const v = activeMenuVideo;
-                  setActiveMenuVideo(null);
-                  handleOpenRenameVideo(v);
-                }}
-                className="w-full px-3 py-3 rounded-xl flex items-center gap-3 text-white hover:bg-white/[0.06]"
-              >
-                <Edit3 className="w-4 h-4 text-neutral-300" />
-                <span>Rename</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  const v = activeMenuVideo;
-                  setActiveMenuVideo(null);
-                  handleExtractAudio(v);
-                }}
-                className="w-full px-3 py-3 rounded-xl flex items-center gap-3 text-white hover:bg-white/[0.06]"
-              >
-                <Music className="w-4 h-4 text-neutral-300" />
-                <span>Extract audio (MP3)</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  const v = activeMenuVideo;
-                  setActiveMenuVideo(null);
-                  handleShare(v);
-                }}
-                className="w-full px-3 py-3 rounded-xl flex items-center gap-3 text-white hover:bg-white/[0.06]"
-              >
-                <Share2 className="w-4 h-4 text-neutral-300" />
-                <span>Share</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  const v = activeMenuVideo;
-                  setActiveMenuVideo(null);
-                  setDeleteConfirm({ uris: [v.uri], label: v.title });
-                }}
-                className="w-full px-3 py-3 rounded-xl flex items-center gap-3 text-red-400 hover:bg-red-500/10"
-              >
-                <Trash2 className="w-4 h-4" />
-                <span>Delete</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Create / Rename Collection Modal */}
-      {createCollectionModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fade-in">
-          <div className="w-full max-w-sm rounded-2xl bg-[#161616] border border-white/[0.1] p-5 space-y-4 shadow-2xl">
-            <h3 className="text-base font-bold text-white">
-              {renameCollectionTarget ? 'Rename Collection' : 'New Collection'}
-            </h3>
-            <input
-              type="text"
-              value={newCollectionName}
-              onChange={(e) => setNewCollectionName(e.target.value)}
-              placeholder="Collection name"
-              className="vis-input w-full px-3.5 py-2.5 rounded-xl text-sm"
-              autoFocus
-            />
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setCreateCollectionModalOpen(false)}
-                className="vis-btn-secondary px-4 py-2.5 rounded-xl text-xs"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={handleCreateOrRenameCollection}
-                disabled={!newCollectionName.trim()}
-                className="vis-btn px-4 py-2.5 rounded-xl text-xs disabled:opacity-40"
-              >
-                Save
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Assign Video(s) to Collection Modal */}
-      {collectionAssignTargetKeys && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fade-in">
-          <div className="w-full max-w-sm rounded-2xl bg-[#161616] border border-white/[0.1] p-5 space-y-4 shadow-2xl">
-            <div className="flex items-center justify-between">
-              <h3 className="text-base font-bold text-white">Add to Collection</h3>
-              <button
-                type="button"
-                onClick={() => setCollectionAssignTargetKeys(null)}
-                className="text-neutral-400 hover:text-white"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            {collections.length === 0 ? (
-              <p className="text-xs text-neutral-400">
-                No collections yet. Create a new collection below first.
-              </p>
-            ) : (
-              <div className="space-y-1.5 max-h-60 overflow-y-auto">
-                {collections.map((col) => (
-                  <button
-                    key={col.id}
-                    type="button"
-                    onClick={() => handleAddKeysToCollection(col.id)}
-                    className="w-full p-3 rounded-xl bg-[#202020] hover:bg-[#2a2a2a] flex items-center justify-between text-left"
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <Folder className="w-4 h-4 text-accent shrink-0" />
-                      <span className="text-sm font-medium text-white truncate">{col.name}</span>
-                    </div>
-                    <span className="text-xs text-neutral-400 tabular-nums">{col.videoKeys.length}</span>
-                  </button>
-                ))}
-              </div>
-            )}
-
-            <button
-              type="button"
-              onClick={() => {
-                setCollectionAssignTargetKeys(null);
-                setRenameCollectionTarget(null);
-                setNewCollectionName('');
-                setCreateCollectionModalOpen(true);
-              }}
-              className="vis-btn-secondary w-full py-2.5 rounded-xl text-xs flex items-center justify-center gap-1.5"
-            >
-              <FolderPlus className="w-3.5 h-3.5 text-accent" />
-              <span>Create New Collection</span>
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* Rename Video Modal */}
-      {renameModalVideo && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fade-in">
-          <div className="w-full max-w-sm rounded-2xl bg-[#161616] border border-white/[0.1] p-5 space-y-4 shadow-2xl">
-            <h3 className="text-base font-bold text-white">Rename Video</h3>
-            <div className="space-y-3">
-              <div>
-                <label className="block text-xs text-neutral-400 mb-1">Title</label>
-                <input
-                  type="text"
-                  value={newTitle}
-                  onChange={(e) => setNewTitle(e.target.value)}
-                  className="vis-input w-full px-3.5 py-2.5 rounded-xl text-sm"
-                />
-              </div>
-              <div>
-                <label className="block text-xs text-neutral-400 mb-1">Platform label</label>
-                <select
-                  value={newPlatform}
-                  onChange={(e) => setNewPlatform(e.target.value)}
-                  className="vis-input w-full px-3.5 py-2.5 rounded-xl text-sm"
-                >
-                  <option value="TikTok">TikTok</option>
-                  <option value="YouTube">YouTube</option>
-                  <option value="Instagram">Instagram</option>
-                  <option value="Facebook">Facebook</option>
-                  <option value="Other">Other</option>
-                </select>
-              </div>
-            </div>
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setRenameModalVideo(null)}
-                className="vis-btn-secondary px-4 py-2.5 rounded-xl text-xs"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={handleSaveRenameVideo}
-                disabled={isRenaming || !newTitle.trim()}
-                className="vis-btn px-4 py-2.5 rounded-xl text-xs disabled:opacity-40"
-              >
-                {isRenaming ? 'Saving...' : 'Save'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Delete Confirmation Modal */}
-      {deleteConfirm && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fade-in">
-          <div className="w-full max-w-sm rounded-2xl bg-[#161616] border border-white/[0.1] p-5 space-y-4 shadow-2xl">
-            <h3 className="text-base font-bold text-white">Delete video?</h3>
-            <p className="text-xs text-neutral-300 leading-relaxed">
-              This will permanently remove <strong className="text-white">{deleteConfirm.label}</strong> from your device.
-            </p>
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setDeleteConfirm(null)}
-                className="vis-btn-secondary px-4 py-2.5 rounded-xl text-xs"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                disabled={isDeleting}
-                onClick={handleConfirmDelete}
-                className="px-4 py-2.5 rounded-xl text-xs font-semibold bg-red-600 text-white hover:bg-red-500 disabled:opacity-50"
-              >
-                {isDeleting ? 'Deleting...' : 'Delete'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Duplicate Finder Modal */}
-      {duplicatesOpen && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4 animate-fade-in">
-          <div className="w-full max-w-lg max-h-[82vh] bg-[#141414] border border-white/[0.1] rounded-t-2xl sm:rounded-2xl flex flex-col overflow-hidden shadow-2xl">
-            <div className="p-4 border-b border-white/[0.08] flex items-center justify-between">
-              <div>
-                <h3 className="text-base font-bold text-white">Duplicate Videos</h3>
-                <p className="text-xs text-neutral-400">
-                  {duplicateGroups.length} group{duplicateGroups.length === 1 ? '' : 's'} with matching copies
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setDuplicatesOpen(false)}
-                className="w-8 h-8 rounded-full flex items-center justify-center text-neutral-400 hover:text-white"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="p-3 overflow-y-auto space-y-3">
-              {duplicateGroups.map((group, idx) => (
-                <div key={idx} className="p-3 rounded-2xl bg-[#1b1b1b] space-y-2">
-                  <div className="text-xs font-semibold text-white truncate">
-                    {group[0].title}
-                  </div>
-                  <div className="space-y-1.5">
-                    {group.map((copy, cIdx) => (
-                      <div
-                        key={copy.uri}
-                        className="flex items-center justify-between gap-2 p-2 rounded-xl bg-[#242424]"
-                      >
-                        <div className="min-w-0">
-                          <div className="text-xs text-neutral-200 truncate">
-                            {cIdx === 0 ? 'Original copy' : `Copy #${cIdx + 1}`} · {formatSize(copy.size)}
-                          </div>
-                          <div className="text-[11px] text-neutral-500 truncate">{copy.fileName || copy.uri}</div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setDuplicatesOpen(false);
-                            setDeleteConfirm({ uris: [copy.uri], label: copy.title });
-                          }}
-                          className="p-2 rounded-lg text-red-400 hover:bg-red-500/15 shrink-0"
-                          title="Delete this copy"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Extract Audio Progress Modal */}
-      {extractState && extractState.open && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fade-in">
-          <div className="w-full max-w-sm rounded-2xl bg-[#161616] border border-white/[0.1] p-5 space-y-4 shadow-2xl">
-            <div className="flex items-center justify-between">
-              <h3 className="text-base font-bold text-white">Extract Audio</h3>
-              {extractState.done && (
                 <button
                   type="button"
-                  onClick={() => setExtractState(null)}
+                  disabled={savingToPhoneUri === activeMenuVideo.uri}
+                  onClick={() => {
+                    const v = activeMenuVideo;
+                    setActiveMenuVideo(null);
+                    handleSaveToPhone(v);
+                  }}
+                  className="w-full px-3 py-3 rounded-xl flex items-center gap-3 text-white hover:bg-white/[0.06] text-left disabled:opacity-50"
+                >
+                  <Download className="w-4 h-4 text-accent shrink-0" />
+                  <span>
+                    {savingToPhoneUri === activeMenuVideo.uri ? 'Saving to phone...' : 'Save to phone'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    const v = activeMenuVideo;
+                    setActiveMenuVideo(null);
+                    handleExtractAudio(v);
+                  }}
+                  className="w-full px-3 py-3 rounded-xl flex items-center gap-3 text-white hover:bg-white/[0.06] text-left"
+                >
+                  <Music className="w-4 h-4 text-neutral-300 shrink-0" />
+                  <span>Convert to audio</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    const v = activeMenuVideo;
+                    setActiveMenuVideo(null);
+                    handleToggleFavorite(v);
+                  }}
+                  className="w-full px-3 py-3 rounded-xl flex items-center gap-3 text-white hover:bg-white/[0.06] text-left"
+                >
+                  <Star
+                    className={`w-4 h-4 shrink-0 ${
+                      favorites.includes(getVideoKey(activeMenuVideo))
+                        ? 'fill-amber-400 text-amber-400'
+                        : 'text-neutral-300'
+                    }`}
+                  />
+                  <span>
+                    {favorites.includes(getVideoKey(activeMenuVideo))
+                      ? 'Remove from Favorites'
+                      : 'Add to Favorites'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    const v = activeMenuVideo;
+                    setActiveMenuVideo(null);
+                    setCollectionAssignTargetKeys([getVideoKey(v)]);
+                  }}
+                  className="w-full px-3 py-3 rounded-xl flex items-center gap-3 text-white hover:bg-white/[0.06] text-left"
+                >
+                  <FolderPlus className="w-4 h-4 text-neutral-300 shrink-0" />
+                  <span>Add to collection</span>
+                </button>
+
+                {activeCollection && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const v = activeMenuVideo;
+                      setActiveMenuVideo(null);
+                      handleRemoveFromActiveCollection(v);
+                    }}
+                    className="w-full px-3 py-3 rounded-xl flex items-center gap-3 text-amber-300 hover:bg-white/[0.06] text-left"
+                  >
+                    <FolderMinus className="w-4 h-4 shrink-0" />
+                    <span>Remove from "{activeCollection.name}"</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    const v = activeMenuVideo;
+                    setActiveMenuVideo(null);
+                    handleOpenRenameVideo(v);
+                  }}
+                  className="w-full px-3 py-3 rounded-xl flex items-center gap-3 text-white hover:bg-white/[0.06] text-left"
+                >
+                  <Edit3 className="w-4 h-4 text-neutral-300 shrink-0" />
+                  <span>Rename</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    const v = activeMenuVideo;
+                    setActiveMenuVideo(null);
+                    handleShare(v);
+                  }}
+                  className="w-full px-3 py-3 rounded-xl flex items-center gap-3 text-white hover:bg-white/[0.06] text-left"
+                >
+                  <Share2 className="w-4 h-4 text-neutral-300 shrink-0" />
+                  <span>Share</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    const v = activeMenuVideo;
+                    setActiveMenuVideo(null);
+                    setDeleteConfirm({ uris: [v.uri], label: v.title });
+                  }}
+                  className="w-full px-3 py-3 rounded-xl flex items-center gap-3 text-red-400 hover:bg-red-500/10 text-left"
+                >
+                  <Trash2 className="w-4 h-4 shrink-0" />
+                  <span>Delete</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+      {/* Create / Rename Collection Modal */}
+      {createCollectionModalOpen &&
+        renderPortal(
+          <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/80 animate-fade-in">
+            <div className="w-full max-w-sm rounded-2xl bg-[#161616] border border-white/[0.1] p-5 space-y-4 shadow-2xl">
+              <h3 className="text-base font-bold text-white">
+                {renameCollectionTarget ? 'Rename Collection' : 'New Collection'}
+              </h3>
+              <input
+                type="text"
+                value={newCollectionName}
+                onChange={(e) => setNewCollectionName(e.target.value)}
+                placeholder="Collection name"
+                className="vis-input w-full px-3.5 py-2.5 rounded-xl text-sm"
+                autoFocus
+              />
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setCreateCollectionModalOpen(false)}
+                  className="vis-btn-secondary px-4 py-2.5 rounded-xl text-xs"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCreateOrRenameCollection}
+                  disabled={!newCollectionName.trim()}
+                  className="vis-btn px-4 py-2.5 rounded-xl text-xs disabled:opacity-40"
+                >
+                  Save
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+      {/* Assign Video(s) to Collection Modal */}
+      {collectionAssignTargetKeys &&
+        renderPortal(
+          <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/80 animate-fade-in">
+            <div className="w-full max-w-sm rounded-2xl bg-[#161616] border border-white/[0.1] p-5 space-y-4 shadow-2xl">
+              <div className="flex items-center justify-between">
+                <h3 className="text-base font-bold text-white">Add to Collection</h3>
+                <button
+                  type="button"
+                  onClick={() => setCollectionAssignTargetKeys(null)}
                   className="text-neutral-400 hover:text-white"
                 >
                   <X className="w-4 h-4" />
                 </button>
-              )}
-            </div>
+              </div>
 
-            <p className="text-xs text-neutral-300 truncate">{extractState.title}</p>
-
-            {!extractState.done ? (
-              <div className="space-y-2">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="text-neutral-400 flex items-center gap-1.5">
-                    <Loader2 className="w-3.5 h-3.5 animate-spin text-accent" />
-                    <span>Converting audio...</span>
-                  </span>
-                  <span className="text-accent font-semibold tabular-nums">{extractState.percent}%</span>
+              {collections.length === 0 ? (
+                <p className="text-xs text-neutral-400">
+                  No collections yet. Create a new collection below first.
+                </p>
+              ) : (
+                <div className="space-y-1.5 max-h-60 overflow-y-auto">
+                  {collections.map((col) => (
+                    <button
+                      key={col.id}
+                      type="button"
+                      onClick={() => handleAddKeysToCollection(col.id)}
+                      className="w-full p-3 rounded-xl bg-[#202020] hover:bg-[#2a2a2a] flex items-center justify-between text-left"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <Folder className="w-4 h-4 text-accent shrink-0" />
+                        <span className="text-sm font-medium text-white truncate">{col.name}</span>
+                      </div>
+                      <span className="text-xs text-neutral-400 tabular-nums">{col.videoKeys.length}</span>
+                    </button>
+                  ))}
                 </div>
-                <div className="w-full h-1.5 rounded-full bg-neutral-800 overflow-hidden">
-                  <div
-                    className="h-full rounded-full bg-accent transition-all duration-150"
-                    style={{ width: `${extractState.percent}%` }}
+              )}
+
+              <button
+                type="button"
+                onClick={() => {
+                  setCollectionAssignTargetKeys(null);
+                  setRenameCollectionTarget(null);
+                  setNewCollectionName('');
+                  setCreateCollectionModalOpen(true);
+                }}
+                className="vis-btn-secondary w-full py-2.5 rounded-xl text-xs flex items-center justify-center gap-1.5"
+              >
+                <FolderPlus className="w-3.5 h-3.5 text-accent" />
+                <span>Create New Collection</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+      {/* Rename Video Modal */}
+      {renameModalVideo &&
+        renderPortal(
+          <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/80 animate-fade-in">
+            <div className="w-full max-w-sm rounded-2xl bg-[#161616] border border-white/[0.1] p-5 space-y-4 shadow-2xl">
+              <h3 className="text-base font-bold text-white">Rename Video</h3>
+              <div className="space-y-3">
+                <div>
+                  <label className="block text-xs text-neutral-400 mb-1">Title</label>
+                  <input
+                    type="text"
+                    value={newTitle}
+                    onChange={(e) => setNewTitle(e.target.value)}
+                    className="vis-input w-full px-3.5 py-2.5 rounded-xl text-sm"
                   />
                 </div>
-              </div>
-            ) : extractState.error ? (
-              <div className="p-3 rounded-xl bg-red-500/10 text-xs text-red-300">
-                {extractState.error}
-              </div>
-            ) : (
-              <div className="space-y-3">
-                <p className="text-xs text-emerald-300">
-                  Saved to Music/OmniDrop ({extractState.fileName || 'audio'})
-                </p>
-                <div className="flex gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (extractState.uri) VideoDownloader.openAudio({ uri: extractState.uri }).catch(() => {});
-                      setExtractState(null);
-                    }}
-                    className="vis-btn flex-1 py-2.5 rounded-xl text-xs"
+                <div>
+                  <label className="block text-xs text-neutral-400 mb-1">Platform label</label>
+                  <select
+                    value={newPlatform}
+                    onChange={(e) => setNewPlatform(e.target.value)}
+                    className="vis-input w-full px-3.5 py-2.5 rounded-xl text-sm"
                   >
-                    Play Audio
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (extractState.uri) {
-                        VideoDownloader.shareAudio({ uri: extractState.uri, title: extractState.title }).catch(() => {});
-                      }
-                      setExtractState(null);
-                    }}
-                    className="vis-btn-secondary flex-1 py-2.5 rounded-xl text-xs"
-                  >
-                    Share
-                  </button>
+                    <option value="TikTok">TikTok</option>
+                    <option value="YouTube">YouTube</option>
+                    <option value="Instagram">Instagram</option>
+                    <option value="Facebook">Facebook</option>
+                    <option value="Other">Other</option>
+                  </select>
                 </div>
               </div>
-            )}
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setRenameModalVideo(null)}
+                  className="vis-btn-secondary px-4 py-2.5 rounded-xl text-xs"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSaveRenameVideo}
+                  disabled={isRenaming || !newTitle.trim()}
+                  className="vis-btn px-4 py-2.5 rounded-xl text-xs disabled:opacity-40"
+                >
+                  {isRenaming ? 'Saving...' : 'Save'}
+                </button>
+              </div>
+            </div>
           </div>
-        </div>
-      )}
+        )}
+
+      {/* Delete Confirmation Modal (Single & Bulk Deletion) */}
+      {deleteConfirm &&
+        renderPortal(
+          <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/80 animate-fade-in">
+            <div className="w-full max-w-sm rounded-2xl bg-[#161616] border border-white/[0.1] p-5 space-y-4 shadow-2xl">
+              <h3 className="text-base font-bold text-white">
+                {deleteConfirm.uris.length > 1
+                  ? `Delete ${deleteConfirm.uris.length} videos?`
+                  : 'Delete video?'}
+              </h3>
+              <p className="text-xs text-neutral-300 leading-relaxed">
+                {deleteConfirm.uris.length > 1 ? (
+                  <>
+                    This will permanently remove all{' '}
+                    <strong className="text-white">{deleteConfirm.uris.length} selected videos</strong>{' '}
+                    from OmniDrop. Any copies separately saved to your phone will remain untouched.
+                  </>
+                ) : (
+                  <>
+                    This will permanently remove <strong className="text-white">{deleteConfirm.label}</strong>{' '}
+                    from OmniDrop. Any copy separately saved to your phone will remain untouched.
+                  </>
+                )}
+              </p>
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setDeleteConfirm(null)}
+                  className="vis-btn-secondary px-4 py-2.5 rounded-xl text-xs"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={isDeleting}
+                  onClick={handleConfirmDelete}
+                  className="px-4 py-2.5 rounded-xl text-xs font-semibold bg-red-600 text-white hover:bg-red-500 disabled:opacity-50"
+                >
+                  {isDeleting
+                    ? 'Deleting...'
+                    : deleteConfirm.uris.length > 1
+                    ? `Delete ${deleteConfirm.uris.length} videos`
+                    : 'Delete'}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+      {/* Duplicate Finder Modal */}
+      {duplicatesOpen &&
+        renderPortal(
+          <div className="fixed inset-0 z-[100] bg-black/80 flex items-end sm:items-center justify-center p-0 sm:p-4 animate-fade-in">
+            <div className="w-full max-w-lg max-h-[82vh] bg-[#141414] border border-white/[0.1] rounded-t-2xl sm:rounded-2xl flex flex-col overflow-hidden shadow-2xl">
+              <div className="p-4 border-b border-white/[0.08] flex items-center justify-between">
+                <div>
+                  <h3 className="text-base font-bold text-white">Duplicate Videos</h3>
+                  <p className="text-xs text-neutral-400">
+                    {duplicateGroups.length} group{duplicateGroups.length === 1 ? '' : 's'} with matching copies
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setDuplicatesOpen(false)}
+                  className="w-8 h-8 rounded-full flex items-center justify-center text-neutral-400 hover:text-white"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-3 overflow-y-auto space-y-3">
+                {duplicateGroups.map((group, idx) => (
+                  <div key={idx} className="p-3 rounded-2xl bg-[#1b1b1b] space-y-2">
+                    <div className="text-xs font-semibold text-white truncate">
+                      {group[0].title}
+                    </div>
+                    <div className="space-y-1.5">
+                      {group.map((copy, cIdx) => (
+                        <div
+                          key={copy.uri}
+                          className="flex items-center justify-between gap-2 p-2 rounded-xl bg-[#242424]"
+                        >
+                          <div className="min-w-0">
+                            <div className="text-xs text-neutral-200 truncate">
+                              {cIdx === 0 ? 'Original copy' : `Copy #${cIdx + 1}`} · {formatSize(copy.size)}
+                            </div>
+                            <div className="text-[11px] text-neutral-500 truncate">{copy.fileName || copy.uri}</div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDuplicatesOpen(false);
+                              setDeleteConfirm({ uris: [copy.uri], label: copy.title });
+                            }}
+                            className="p-2 rounded-lg text-red-400 hover:bg-red-500/15 shrink-0"
+                            title="Delete this copy"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
+      {/* Extract Audio Progress Modal */}
+      {extractState &&
+        extractState.open &&
+        renderPortal(
+          <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/80 animate-fade-in">
+            <div className="w-full max-w-sm rounded-2xl bg-[#161616] border border-white/[0.1] p-5 space-y-4 shadow-2xl">
+              <div className="flex items-center justify-between">
+                <h3 className="text-base font-bold text-white">Convert to Audio</h3>
+                {extractState.done && (
+                  <button
+                    type="button"
+                    onClick={() => setExtractState(null)}
+                    className="text-neutral-400 hover:text-white"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                )}
+              </div>
+
+              <p className="text-xs text-neutral-300 truncate">{extractState.title}</p>
+
+              {!extractState.done ? (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-neutral-400 flex items-center gap-1.5">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-accent" />
+                      <span>Converting audio...</span>
+                    </span>
+                    <span className="text-accent font-semibold tabular-nums">{extractState.percent}%</span>
+                  </div>
+                  <div className="w-full h-1.5 rounded-full bg-neutral-800 overflow-hidden">
+                    <div
+                      className="h-full rounded-full bg-accent transition-all duration-150"
+                      style={{ width: `${extractState.percent}%` }}
+                    />
+                  </div>
+                </div>
+              ) : extractState.error ? (
+                <div className="p-3 rounded-xl bg-red-500/10 text-xs text-red-300">
+                  {extractState.error}
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <p className="text-xs text-emerald-300">
+                    Saved to Music/OmniDrop ({extractState.fileName || 'audio'})
+                  </p>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (extractState.uri) VideoDownloader.openAudio({ uri: extractState.uri }).catch(() => {});
+                        setExtractState(null);
+                      }}
+                      className="vis-btn flex-1 py-2.5 rounded-xl text-xs"
+                    >
+                      Play Audio
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (extractState.uri) {
+                          VideoDownloader.shareAudio({ uri: extractState.uri, title: extractState.title }).catch(() => {});
+                        }
+                        setExtractState(null);
+                      }}
+                      className="vis-btn-secondary flex-1 py-2.5 rounded-xl text-xs"
+                    >
+                      Share
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
     </div>
   );
 };

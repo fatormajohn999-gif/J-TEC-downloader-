@@ -57,6 +57,11 @@ export interface VideoDownloaderPlugin {
     initialIndex?: number;
   }): Promise<{ started: boolean }>;
   shareVideo(options: { uri: string; title?: string }): Promise<{ shared: boolean }>;
+  saveVideoToPhone(options: {
+    uri: string;
+    title?: string;
+    fileName?: string;
+  }): Promise<{ saved: boolean; uri?: string; fileName?: string; relativePath?: string }>;
   startBubble(): Promise<{ status: string; needPermission?: boolean }>;
   stopBubble(): Promise<{ status: string }>;
   isBubbleRunning(): Promise<{ running: boolean }>;
@@ -284,6 +289,22 @@ const VideoDownloaderWeb: VideoDownloaderPlugin = {
       }
     }
     return { shared: false };
+  },
+  async saveVideoToPhone(options) {
+    if (typeof document !== 'undefined' && options.uri) {
+      try {
+        const a = document.createElement('a');
+        a.href = options.uri;
+        a.download = options.fileName || `${options.title || 'omnidrop_video'}.mp4`;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        return { saved: true, uri: options.uri, fileName: a.download, relativePath: 'Downloads' };
+      } catch {
+        return { saved: false };
+      }
+    }
+    return { saved: false };
   },
   async startBubble() {
     return { status: 'unsupported_web' };

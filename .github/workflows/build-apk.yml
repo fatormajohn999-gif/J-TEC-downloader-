@@ -234,7 +234,17 @@ jobs:
               android:updatePeriodMillis="0"
               android:widgetCategory="home_screen" />
           """)
-          print("Patched manifest and gradle, version 1.0." + run_no)
+
+          # ---- FileProvider paths (private videos + update APKs) ----
+          open(res + "/xml/file_paths.xml", "w").write("""<?xml version="1.0" encoding="utf-8"?>
+          <paths xmlns:android="http://schemas.android.com/apk/res/android">
+              <external-files-path name="my_images" path="." />
+              <cache-path name="my_cache_images" path="." />
+              <files-path name="omnidrop_private_videos" path="omnidrop_videos/" />
+              <files-path name="omnidrop_files" path="." />
+          </paths>
+          """)
+          print("Patched manifest, file_paths.xml and gradle, version 1.0." + run_no)
           PY
 
       - name: Generate Custom App Icon
