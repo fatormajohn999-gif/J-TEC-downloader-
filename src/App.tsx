@@ -132,7 +132,7 @@ export default function App() {
 
   // Tab switch with directional transition
   const handleSelectTab = useCallback((nextTab: NavTab) => {
-    setCurrentTab((prev) => {
+    setCurrentTab((prev: NavTab) => {
       if (prev === nextTab) return prev;
       const oldIdx = TAB_ORDER.indexOf(prev);
       const newIdx = TAB_ORDER.indexOf(nextTab);

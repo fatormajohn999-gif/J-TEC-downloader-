@@ -1,5 +1,5 @@
 import React from 'react';
-import { DownloadCloud, Smartphone, Share2 } from 'lucide-react';
+import { DownloadCloud, Smartphone, Share2, Search, SlidersHorizontal } from 'lucide-react';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 
 interface HeaderProps {
@@ -13,94 +13,84 @@ export const Header: React.FC<HeaderProps> = ({
   serverStatus,
   serverLatency,
   onRefreshHealth,
+  onOpenSettings,
 }) => {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showIOSModal, setShowIOSModal] = React.useState(false);
 
-  let chipClass = 'border-rose-500/40 text-rose-300 bg-rose-950/40';
   let ledClass = 'led-rose';
   let label = 'OFFLINE';
 
   if (serverStatus === 'checking') {
-    chipClass = 'border-amber-500/40 text-amber-300 bg-amber-950/40 animate-pulse';
     ledClass = 'led-amber';
     label = 'PING...';
   } else if (serverStatus === 'connected' && serverLatency !== null) {
     if (serverLatency > 3000) {
-      chipClass = 'border-amber-500/60 text-amber-300 bg-amber-950/60 animate-pulse';
       ledClass = 'led-amber';
       label = 'SLEEPING';
     } else if (serverLatency < 400) {
-      chipClass = 'border-emerald-500/40 text-emerald-300 bg-emerald-950/40';
       ledClass = 'led-emerald';
       label = `${serverLatency}ms`;
     } else if (serverLatency < 1500) {
-      chipClass = 'border-amber-500/40 text-amber-300 bg-amber-950/40';
       ledClass = 'led-amber';
       label = `${serverLatency}ms`;
     } else {
-      chipClass = 'border-rose-500/40 text-rose-300 bg-rose-950/40';
       ledClass = 'led-rose';
       label = `${serverLatency}ms`;
     }
   }
 
   return (
-    <header className="sticky top-0 z-40 bg-[var(--od-bg-canvas)]/95 backdrop-blur-md border-b border-accent px-4 py-2.5">
-      <div className="max-w-md mx-auto flex items-center justify-between gap-2">
-        {/* Brand in Robotic Style */}
-        <div className="flex items-center gap-2.5 min-w-0">
-          <div className="relative flex items-center justify-center w-9 h-9 rounded-lg bg-slate-950 border border-accent-strong glow-accent-sm shrink-0">
-            <DownloadCloud className="w-4 h-4 text-accent" />
-            <div className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 rounded-full led-accent" />
-          </div>
-          <div className="min-w-0">
-            <div className="flex items-center gap-1.5">
-              <span className="font-mono font-black text-sm tracking-widest text-white uppercase whitespace-nowrap">
-                OMNIDROP
-              </span>
-              <span className="font-mono text-[9px] font-bold px-1.5 py-0.2 rounded bg-accent-soft text-accent-soft border border-accent whitespace-nowrap">
-                PRO
-              </span>
-            </div>
-            <p className="font-mono text-[10px] text-slate-400 tracking-tight whitespace-nowrap truncate">
-              INGESTION UNIT
-            </p>
-          </div>
+    <header className="sticky top-0 z-40 bg-black/95 backdrop-blur-md border-b border-neutral-800 px-4 py-3">
+      <div className="max-w-md mx-auto flex items-center justify-between gap-3">
+        {/* VISHO style Brand */}
+        <div className="flex items-center gap-2">
+          <span className="text-xl font-black tracking-wider text-white">
+            J-TEC<span className="text-accent ml-0.5">▶</span>
+          </span>
+          <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-neutral-900 text-neutral-400 border border-neutral-800">
+            Downloader
+          </span>
         </div>
 
-        {/* Status Chip & Actions */}
-        <div className="flex items-center gap-2 shrink-0">
+        {/* Server status & Actions */}
+        <div className="flex items-center gap-2.5">
           {isInstallable && !isInstalled && (
             <button
               onClick={install}
-              className="machine-btn flex items-center gap-1 text-[11px] font-mono px-2 py-1 rounded-md text-accent-soft whitespace-nowrap"
-              title="Install app to home screen"
+              className="p-2 rounded-full bg-neutral-900 border border-neutral-800 text-neutral-300 hover:text-white"
+              title="Install app"
             >
-              <Smartphone className="w-3 h-3 text-accent" />
-              <span>INSTALL</span>
+              <Smartphone className="w-4 h-4 text-accent" />
             </button>
           )}
 
           {isIOS && !isInstalled && (
             <button
               onClick={() => setShowIOSModal(true)}
-              className="machine-btn flex items-center gap-1 text-[11px] font-mono px-2 py-1 rounded-md text-accent-soft whitespace-nowrap"
-              title="Add to iOS Home Screen"
+              className="p-2 rounded-full bg-neutral-900 border border-neutral-800 text-neutral-300 hover:text-white"
+              title="Add to Home Screen"
             >
-              <Share2 className="w-3 h-3 text-accent" />
-              <span>INSTALL</span>
+              <Share2 className="w-4 h-4 text-accent" />
             </button>
           )}
 
-          {/* Machine Latency Chip with fixed width slot */}
+          {/* Server Latency Pill */}
           <button
             onClick={onRefreshHealth}
-            className={`machine-btn flex items-center justify-center gap-1.5 min-w-[84px] text-xs font-mono px-2.5 py-1 rounded-lg border transition whitespace-nowrap tabular-nums ${chipClass}`}
-            title="Click to ping backend server"
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-neutral-900 border border-neutral-800 text-xs font-medium text-neutral-200 tabular-nums hover:border-neutral-700 transition"
+            title="Tap to ping server"
           >
-            <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${ledClass}`} />
-            <span className="font-bold tracking-wider">{label}</span>
+            <span className={`w-2 h-2 rounded-full shrink-0 ${ledClass}`} />
+            <span>{label}</span>
+          </button>
+
+          <button
+            onClick={onOpenSettings}
+            className="p-2 rounded-full bg-neutral-900 border border-neutral-800 text-neutral-300 hover:text-white"
+            title="Settings"
+          >
+            <SlidersHorizontal className="w-4 h-4" />
           </button>
         </div>
       </div>
@@ -108,25 +98,18 @@ export const Header: React.FC<HeaderProps> = ({
       {/* iOS Modal */}
       {showIOSModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm animate-fade-in">
-          <div className="machine-surface w-full max-w-sm rounded-xl p-5 shadow-2xl space-y-4">
-            <div className="flex items-center gap-3">
-              <div className="p-2 rounded-lg bg-accent-soft border border-accent text-accent">
-                <Share2 className="w-5 h-5" />
-              </div>
-              <h3 className="font-mono text-sm font-bold text-white uppercase tracking-wider">
-                Install OmniDrop on iOS
-              </h3>
-            </div>
-            <ol className="text-xs text-slate-300 space-y-2 list-decimal list-inside bg-slate-950 p-3 rounded-lg border border-slate-800 font-mono">
+          <div className="vis-surface w-full max-w-sm rounded-2xl p-6 shadow-2xl space-y-4">
+            <h3 className="text-base font-bold text-white">Install J-TEC Downloader</h3>
+            <ol className="text-xs text-neutral-300 space-y-2 list-decimal list-inside bg-neutral-900 p-4 rounded-xl border border-neutral-800">
               <li>Tap the <strong className="text-white">Share</strong> button in Safari.</li>
               <li>Select <strong className="text-accent">Add to Home Screen</strong>.</li>
               <li>Tap <strong className="text-white">Add</strong> in top right.</li>
             </ol>
             <button
               onClick={() => setShowIOSModal(false)}
-              className="machine-btn-primary w-full py-2 rounded-lg font-mono text-xs uppercase"
+              className="vis-btn w-full py-2.5 rounded-xl text-xs uppercase"
             >
-              CONFIRM // CLOSE
+              Close
             </button>
           </div>
         </div>
