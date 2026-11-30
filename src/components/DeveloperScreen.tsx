@@ -201,7 +201,10 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
       for (let i = 0; i < orderedCandidates.length; i++) {
         const candidate = orderedCandidates[i];
         try {
-          const res = await fetch(`${candidate.baseUrl}${endpoint}`, {
+          const baseClean = candidate.baseUrl ? candidate.baseUrl.replace(/\/api\/*$/, '') : '';
+          const cleanEndpoint = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
+          const requestUrl = baseClean ? `${baseClean}${cleanEndpoint}` : cleanEndpoint;
+          const res = await fetch(requestUrl, {
             ...init,
             headers: buildHeaders(),
             credentials: isNative ? 'omit' : 'include',

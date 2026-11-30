@@ -331,7 +331,8 @@ export async function probeDevAuthStatus(
   } | null = null;
 
   for (const candidate of candidates) {
-    const endpointUrl = candidate.baseUrl ? `${candidate.baseUrl}/api/dev/status` : '/api/dev/status';
+    const baseClean = candidate.baseUrl ? candidate.baseUrl.replace(/\/api\/*$/, '') : '';
+    const endpointUrl = baseClean ? `${baseClean}/api/dev/status` : '/api/dev/status';
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 

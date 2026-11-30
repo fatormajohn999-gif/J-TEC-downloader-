@@ -34,6 +34,7 @@ if (!devAuth.validation.ready) {
 
 // Mount strict origin/CSRF-protected Developer Access routes BEFORE general CORS
 app.use('/api/dev', express.json({ limit: '64kb' }), devAuth.router);
+app.use('/dev', express.json({ limit: '64kb' }), devAuth.router);
 
 app.use(cors());
 app.use(express.json());
