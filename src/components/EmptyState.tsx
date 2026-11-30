@@ -18,31 +18,31 @@ export const EmptyState: React.FC<EmptyStateProps> = ({
 }) => {
   const iconBoxStyle =
     tone === 'emerald'
-      ? 'border-emerald-500/40 text-emerald-400 bg-emerald-950/30 shadow-[0_0_14px_rgba(16,185,129,0.2)]'
+      ? 'text-emerald-400 bg-emerald-500/10'
       : tone === 'amber'
-      ? 'border-amber-500/40 text-amber-400 bg-amber-950/30 shadow-[0_0_14px_rgba(245,158,11,0.2)]'
+      ? 'text-amber-400 bg-amber-500/10'
       : tone === 'muted'
-      ? 'border-slate-700 text-slate-400 bg-slate-900/70'
-      : 'border-accent text-accent bg-accent-subtle glow-accent-sm';
+      ? 'text-neutral-400 bg-neutral-800'
+      : 'text-accent bg-accent-soft';
 
   return (
     <div
-      className={`machine-surface rounded-xl text-center flex flex-col items-center justify-center ${
-        compact ? 'px-4 py-5 space-y-2' : 'px-6 py-7 space-y-2.5'
+      className={`vis-surface rounded-2xl text-center flex flex-col items-center justify-center ${
+        compact ? 'px-4 py-6 space-y-2.5' : 'px-6 py-10 space-y-3'
       }`}
     >
       <div
-        className={`rounded-xl border flex items-center justify-center shrink-0 ${
-          compact ? 'w-10 h-10' : 'w-12 h-12'
+        className={`rounded-2xl flex items-center justify-center shrink-0 ${
+          compact ? 'w-11 h-11' : 'w-14 h-14'
         } ${iconBoxStyle}`}
       >
         <Icon className={compact ? 'w-5 h-5' : 'w-6 h-6'} />
       </div>
       <div className="space-y-1 max-w-xs mx-auto">
-        <h4 className="font-mono text-xs font-bold text-white uppercase tracking-wider truncate">
+        <h4 className="text-sm font-semibold text-white">
           {title}
         </h4>
-        <p className="text-xs text-slate-400 font-sans leading-relaxed">
+        <p className="text-xs text-neutral-400 leading-relaxed">
           {message}
         </p>
       </div>

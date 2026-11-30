@@ -15,6 +15,7 @@ import { ServerWakingBanner } from './components/ServerWakingBanner';
 import { ClipboardPromptModal } from './components/ClipboardPromptModal';
 import { BootSplash } from './components/BootSplash';
 import { FirstRunSetupModal, SETUP_COMPLETED_STORAGE_KEY } from './components/FirstRunSetupModal';
+import { DeveloperScreen } from './components/DeveloperScreen';
 import { AppSettings, AppUpdateInfo, DownloadHistoryItem, PlatformType } from './types';
 import { checkServerHealth, isSupportedUrl } from './services/api';
 import { VideoDownloader } from './plugins/videoDownloader';
@@ -65,14 +66,18 @@ const DEFAULT_SETTINGS: AppSettings = {
   floatingHideInsideApp: true,
   hideInRecents: false,
   autoCheckUpdates: true,
-  accentColor: 'cyan',
+  accentColor: 'orange',
   reduceAnimations: false,
 };
 
 function applyAppearanceToDom(settings: AppSettings) {
   if (typeof document === 'undefined') return;
   const root = document.documentElement;
-  root.setAttribute('data-accent', settings.accentColor || 'cyan');
+  const resolvedAccent =
+    !settings.accentColor || (settings.accentColor as string) === 'cyan'
+      ? 'orange'
+      : settings.accentColor;
+  root.setAttribute('data-accent', resolvedAccent);
   root.classList.toggle('reduce-motion', Boolean(settings.reduceAnimations));
 }
 
@@ -81,7 +86,22 @@ export default function App() {
     let loaded = DEFAULT_SETTINGS;
     try {
       const saved = localStorage.getItem(STORAGE_KEY_SETTINGS);
-      if (saved) loaded = { ...DEFAULT_SETTINGS, ...JSON.parse(saved) };
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        loaded = {
+          ...DEFAULT_SETTINGS,
+          ...parsed,
+          accentColor:
+            !parsed?.accentColor || parsed.accentColor === 'cyan'
+              ? 'orange'
+              : parsed.accentColor,
+        };
+        // Scrub any legacy stored secrets from localStorage
+        if (parsed && ('apiKey' in parsed || 'backupApiKey' in parsed)) {
+          const { apiKey: _k, backupApiKey: _bk, ...safeRest } = loaded;
+          localStorage.setItem(STORAGE_KEY_SETTINGS, JSON.stringify(safeRest));
+        }
+      }
     } catch {}
     applyAppearanceToDom(loaded);
     return loaded;
@@ -89,6 +109,9 @@ export default function App() {
 
   const [showBootSplash, setShowBootSplash] = useState<boolean>(() => !settings.reduceAnimations);
   const [showSetupGuide, setShowSetupGuide] = useState<boolean>(false);
+  const [showDeveloperScreen, setShowDeveloperScreen] = useState<boolean>(false);
+  const [devAuthToken, setDevAuthToken] = useState<string | null>(null);
+  const [searchSignal, setSearchSignal] = useState<number>(0);
   const [currentTab, setCurrentTab] = useState<NavTab>('home');
   const prevTabIndexRef = useRef<number>(0);
   const [tabDirection, setTabDirection] = useState<'left' | 'right' | 'none'>('none');
@@ -116,8 +139,6 @@ export default function App() {
     return [];
   });
 
-  const [serverStatus, setServerStatus] = useState<'connected' | 'checking' | 'offline'>('checking');
-  const [serverLatency, setServerLatency] = useState<number | null>(null);
   const [isWakingServer, setIsWakingServer] = useState(false);
   const [wakingAttempt, setWakingAttempt] = useState(1);
 
@@ -177,12 +198,13 @@ export default function App() {
     hideInRecents: s.hideInRecents ?? false,
   });
 
-  // Persist settings
+  // Persist settings (keep secrets in memory + native storage only, never localStorage)
   const handleUpdateSettings = (newSettings: AppSettings) => {
     setSettings(newSettings);
     applyAppearanceToDom(newSettings);
     try {
-      localStorage.setItem(STORAGE_KEY_SETTINGS, JSON.stringify(newSettings));
+      const { apiKey: _k, backupApiKey: _bk, ...safeToPersist } = newSettings;
+      localStorage.setItem(STORAGE_KEY_SETTINGS, JSON.stringify(safeToPersist));
       VideoDownloader.saveNativeSettings(syncNativePrefsPayload(newSettings)).catch(() => {});
     } catch {}
   };
@@ -346,17 +368,9 @@ export default function App() {
     } catch {}
   };
 
-  // Health check
+  // Background health refresh (exposed to developer diagnostics)
   const refreshHealth = useCallback(async () => {
-    setServerStatus('checking');
-    const res = await checkServerHealth(settings);
-    if (res.ok) {
-      setServerStatus('connected');
-      setServerLatency(res.latencyMs);
-    } else {
-      setServerStatus('offline');
-      setServerLatency(null);
-    }
+    await checkServerHealth(settings).catch(() => null);
   }, [settings]);
 
   useEffect(() => {
@@ -449,6 +463,13 @@ export default function App() {
     latestRelease?.tagName && latestRelease.tagName !== seenWhatsNewTag
   );
 
+  const handleHeaderSearch = useCallback(() => {
+    if (currentTab !== 'videos' && currentTab !== 'photos') {
+      handleSelectTab('videos');
+    }
+    setSearchSignal((n) => n + 1);
+  }, [currentTab, handleSelectTab]);
+
   const tabTransitionClass =
     settings.reduceAnimations || tabDirection === 'none'
       ? ''
@@ -457,8 +478,8 @@ export default function App() {
       : 'tab-enter-left';
 
   return (
-    <div className="min-h-screen bg-[var(--od-bg-canvas)] bg-grid-machine text-slate-100 flex flex-col font-sans antialiased">
-      {/* 1.2s Boot Splash */}
+    <div className="min-h-screen bg-black text-white flex flex-col font-sans antialiased">
+      {/* Clean Boot Splash */}
       {showBootSplash && (
         <BootSplash
           reduceAnimations={Boolean(settings.reduceAnimations)}
@@ -468,10 +489,8 @@ export default function App() {
 
       {/* Top Header */}
       <Header
-        serverStatus={serverStatus}
-        serverLatency={serverLatency}
-        onRefreshHealth={refreshHealth}
         onOpenSettings={() => handleSelectTab('settings')}
+        onOpenSearch={handleHeaderSearch}
       />
 
       {/* Main View Area */}
@@ -479,12 +498,12 @@ export default function App() {
         <ServerWakingBanner isWaking={isWakingServer} attempt={wakingAttempt} />
 
         {notifBanner && (
-          <div className="mb-3 rounded-xl border border-amber-500/40 bg-amber-950/60 px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs text-amber-100">
-            <span className="font-mono leading-snug">{notifBanner}</span>
+          <div className="mb-3 rounded-2xl border border-white/[0.1] bg-[#161616] px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs text-neutral-100">
+            <span className="leading-snug">{notifBanner}</span>
             <button
               type="button"
               onClick={() => setNotifBanner(null)}
-              className="px-2 py-1 rounded bg-amber-500/20 text-amber-200 font-mono text-[11px] hover:bg-amber-500/30 shrink-0"
+              className="px-2.5 py-1 rounded-lg bg-white/[0.08] text-white text-xs font-medium hover:bg-white/[0.14] shrink-0"
             >
               OK
             </button>
@@ -506,22 +525,18 @@ export default function App() {
                 setIsWakingServer(false);
                 refreshHealth();
               }}
-              onOpenSettings={() => handleSelectTab('settings')}
               recentDownloads={history}
-              serverStatus={serverStatus}
-              serverLatency={serverLatency}
             />
           )}
 
-          {currentTab === 'videos' && <VideosScreen />}
+          {currentTab === 'videos' && <VideosScreen externalSearchSignal={searchSignal} />}
 
-          {currentTab === 'photos' && <PhotosScreen />}
+          {currentTab === 'photos' && <PhotosScreen externalSearchSignal={searchSignal} />}
 
           {currentTab === 'settings' && (
             <SettingsScreen
               settings={settings}
               onUpdateSettings={handleUpdateSettings}
-              onRefreshHealth={refreshHealth}
               onUpdateAvailableChange={setHasUpdateWaiting}
               onOpenSetupGuide={() => setShowSetupGuide(true)}
             />
@@ -533,6 +548,7 @@ export default function App() {
               hasUnreadWhatsNew={hasUnreadWhatsNew}
               onMarkWhatsNewSeen={handleMarkWhatsNewSeen}
               onRefreshRelease={handleRefreshRelease}
+              onOpenDeveloperOptions={() => setShowDeveloperScreen(true)}
             />
           )}
         </div>
@@ -552,17 +568,24 @@ export default function App() {
       {/* First-Run Setup Wizard Modal */}
       <FirstRunSetupModal
         isOpen={showSetupGuide}
+        onClose={() => setShowSetupGuide(false)}
+      />
+
+      {/* Hidden Owner-Only Developer Screen (7 taps on App Version in About) */}
+      <DeveloperScreen
+        isOpen={showDeveloperScreen}
+        onClose={() => setShowDeveloperScreen(false)}
         settings={settings}
         onUpdateSettings={handleUpdateSettings}
-        onClose={() => setShowSetupGuide(false)}
         onRefreshHealth={refreshHealth}
+        authToken={devAuthToken}
+        onAuthTokenChange={setDevAuthToken}
       />
 
       {/* Bottom Navigation */}
       <BottomNav
         currentTab={currentTab}
         onSelectTab={handleSelectTab}
-        videoCount={history.length}
         hasUpdate={hasUpdateWaiting}
         hasUnreadWhatsNew={hasUnreadWhatsNew}
       />

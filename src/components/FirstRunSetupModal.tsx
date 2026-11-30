@@ -1,43 +1,27 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import {
   X,
-  Server,
   Layers,
   HardDrive,
   BatteryCharging,
   ChevronRight,
   ChevronLeft,
   CheckCircle2,
-  AlertCircle,
-  Loader2,
-  RefreshCw,
 } from 'lucide-react';
-import { AppSettings } from '../types';
-import { checkServerHealth } from '../services/api';
 import { VideoDownloader, SystemChecksResult } from '../plugins/videoDownloader';
 
 interface FirstRunSetupModalProps {
   isOpen: boolean;
-  settings: AppSettings;
-  onUpdateSettings: (newSettings: AppSettings) => void;
   onClose: () => void;
-  onRefreshHealth: () => void;
 }
 
 export const SETUP_COMPLETED_STORAGE_KEY = 'omnidrop_setup_completed_v1';
 
 export const FirstRunSetupModal: React.FC<FirstRunSetupModalProps> = ({
   isOpen,
-  settings,
-  onUpdateSettings,
   onClose,
-  onRefreshHealth,
 }) => {
   const [step, setStep] = useState<number>(1);
-  const [backendUrl, setBackendUrl] = useState<string>(settings.backendUrl || '');
-  const [apiKey, setApiKey] = useState<string>(settings.apiKey || '');
-  const [testStatus, setTestStatus] = useState<'idle' | 'testing' | 'ok' | 'error'>('idle');
-  const [testMessage, setTestMessage] = useState<string>('');
   const [checks, setChecks] = useState<SystemChecksResult>({
     overlayGranted: false,
     notificationsGranted: false,
@@ -49,13 +33,9 @@ export const FirstRunSetupModal: React.FC<FirstRunSetupModalProps> = ({
 
   useEffect(() => {
     if (isOpen) {
-      setBackendUrl(settings.backendUrl || '');
-      setApiKey(settings.apiKey || '');
       setStep(1);
-      setTestStatus('idle');
-      setTestMessage('');
     }
-  }, [isOpen, settings.backendUrl, settings.apiKey]);
+  }, [isOpen]);
 
   const refreshChecks = useCallback(async () => {
     try {
@@ -87,39 +67,7 @@ export const FirstRunSetupModal: React.FC<FirstRunSetupModalProps> = ({
 
   if (!isOpen) return null;
 
-  const saveServerConfig = () => {
-    const cleanUrl = backendUrl.trim();
-    const cleanKey = apiKey.trim();
-    if (cleanUrl !== settings.backendUrl || cleanKey !== settings.apiKey) {
-      onUpdateSettings({
-        ...settings,
-        backendUrl: cleanUrl,
-        apiKey: cleanKey,
-      });
-      onRefreshHealth();
-    }
-  };
-
-  const handleTestServer = async () => {
-    setTestStatus('testing');
-    setTestMessage('');
-    saveServerConfig();
-    const res = await checkServerHealth({
-      ...settings,
-      backendUrl: backendUrl.trim(),
-      apiKey: apiKey.trim(),
-    });
-    if (res.ok) {
-      setTestStatus('ok');
-      setTestMessage(`ONLINE • ${res.latencyMs}ms`);
-    } else {
-      setTestStatus('error');
-      setTestMessage(res.error || 'Server unreachable');
-    }
-  };
-
   const markCompletedAndClose = () => {
-    saveServerConfig();
     try {
       localStorage.setItem(SETUP_COMPLETED_STORAGE_KEY, 'true');
     } catch {}
@@ -127,10 +75,7 @@ export const FirstRunSetupModal: React.FC<FirstRunSetupModalProps> = ({
   };
 
   const handleNext = () => {
-    if (step === 1) {
-      saveServerConfig();
-    }
-    if (step < 4) {
+    if (step < 3) {
       setStep(step + 1);
       refreshChecks();
     } else {
@@ -168,175 +113,94 @@ export const FirstRunSetupModal: React.FC<FirstRunSetupModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-4 animate-fade-in">
-      <div className="w-full max-w-md rounded-2xl bg-[#090D15] border border-accent-strong glow-accent p-5 space-y-4">
+      <div className="w-full max-w-md rounded-2xl bg-[#141414] border border-white/[0.1] p-5 space-y-4 shadow-2xl">
         {/* Header */}
-        <div className="flex items-center justify-between pb-2.5 border-b border-accent">
-          <div className="flex items-center gap-2 min-w-0">
-            <span className="w-2.5 h-2.5 rounded-full led-accent shrink-0" />
-            <div className="min-w-0">
-              <h3 className="font-mono text-xs font-bold uppercase tracking-wider text-white truncate">
-                OMNIDROP // SETUP GUIDE
-              </h3>
-              <p className="font-mono text-[10px] text-accent-soft tabular-nums">
-                STEP {step} OF 4
-              </p>
-            </div>
+        <div className="flex items-center justify-between pb-3 border-b border-white/[0.08]">
+          <div className="min-w-0">
+            <h3 className="text-base font-bold text-white truncate">
+              Welcome to J-TEC Downloader
+            </h3>
+            <p className="text-xs text-neutral-400 tabular-nums">
+              Step {step} of 3
+            </p>
           </div>
 
           <button
+            type="button"
             onClick={markCompletedAndClose}
-            className="machine-btn px-2.5 py-1 rounded-md font-mono text-[10px] text-slate-400 hover:text-white flex items-center gap-1 shrink-0 whitespace-nowrap"
+            className="vis-btn-secondary px-3 py-1.5 rounded-xl text-xs flex items-center gap-1 shrink-0"
           >
-            <span>SKIP</span>
-            <X className="w-3 h-3" />
+            <span>Skip</span>
+            <X className="w-3.5 h-3.5" />
           </button>
         </div>
 
-        {/* Stepper progress blocks */}
-        <div className="grid grid-cols-4 gap-1.5">
-          {[1, 2, 3, 4].map((idx) => (
+        {/* Stepper indicator */}
+        <div className="grid grid-cols-3 gap-1.5">
+          {[1, 2, 3].map((idx) => (
             <div
               key={idx}
-              className={`h-1.5 rounded-full transition-all ${
-                idx <= step ? 'bg-accent glow-accent-sm' : 'bg-slate-800'
+              className={`h-1 rounded-full transition-all ${
+                idx <= step ? 'bg-accent' : 'bg-neutral-800'
               }`}
             />
           ))}
         </div>
 
-        {/* Step 1: Server URL */}
+        {/* Step 1: Overlay & Notifications */}
         {step === 1 && (
           <div className="space-y-3">
             <div className="flex items-center gap-2">
-              <Server className="w-4 h-4 text-accent shrink-0" />
-              <h4 className="font-mono text-xs font-bold text-white uppercase">
-                1. SET THE SERVER URL
-              </h4>
-            </div>
-            <p className="text-xs text-slate-400 leading-relaxed">
-              Enter your Render / FastAPI backend URL so OmniDrop can inspect and download videos.
-            </p>
-
-            <div className="space-y-2.5">
-              <div>
-                <label className="block font-mono text-[10px] text-slate-400 uppercase mb-1">
-                  BACKEND SERVER URL
-                </label>
-                <input
-                  type="url"
-                  value={backendUrl}
-                  onChange={(e) => setBackendUrl(e.target.value)}
-                  placeholder="https://your-omni-server.onrender.com"
-                  className="machine-input w-full px-3 py-2 rounded-lg font-mono text-xs"
-                />
-              </div>
-
-              <div>
-                <label className="block font-mono text-[10px] text-slate-400 uppercase mb-1">
-                  API SECURITY KEY (OPTIONAL)
-                </label>
-                <input
-                  type="password"
-                  value={apiKey}
-                  onChange={(e) => setApiKey(e.target.value)}
-                  placeholder="••••••••••••••••"
-                  className="machine-input w-full px-3 py-2 rounded-lg font-mono text-xs"
-                />
-              </div>
-
-              <div className="flex items-center justify-between gap-2 pt-1">
-                <button
-                  onClick={handleTestServer}
-                  disabled={testStatus === 'testing'}
-                  className="machine-btn px-3 py-1.5 rounded-lg text-xs font-mono text-accent-soft flex items-center gap-1.5 shrink-0 whitespace-nowrap"
-                >
-                  {testStatus === 'testing' ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <RefreshCw className="w-3.5 h-3.5" />
-                  )}
-                  <span>TEST LINK</span>
-                </button>
-
-                {testStatus === 'ok' && (
-                  <span className="font-mono text-xs text-emerald-400 flex items-center gap-1 tabular-nums whitespace-nowrap">
-                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                    {testMessage}
-                  </span>
-                )}
-                {testStatus === 'error' && (
-                  <span className="font-mono text-xs text-rose-400 flex items-center gap-1 truncate">
-                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                    {testMessage}
-                  </span>
-                )}
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* Step 2: Overlay & Notifications */}
-        {step === 2 && (
-          <div className="space-y-3">
-            <div className="flex items-center gap-2">
               <Layers className="w-4 h-4 text-accent shrink-0" />
-              <h4 className="font-mono text-xs font-bold text-white uppercase">
-                2. ALLOW OVERLAY &amp; NOTIFICATIONS
+              <h4 className="text-sm font-semibold text-white">
+                Quick-Download &amp; Alerts
               </h4>
             </div>
-            <p className="text-xs text-slate-400 leading-relaxed">
-              Required for the floating edge download tab and completion alerts while downloading in the background.
+            <p className="text-xs text-neutral-400 leading-relaxed">
+              Allow overlay access for the floating quick-download button and notifications so you can track download progress.
             </p>
 
             <div className="space-y-2">
-              <div className="p-3 rounded-lg bg-slate-950 border border-slate-800 flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <span
-                    className={`w-2.5 h-2.5 rounded-full shrink-0 ${
-                      checks.overlayGranted ? 'led-emerald' : 'led-amber'
-                    }`}
-                  />
-                  <div className="min-w-0">
-                    <div className="font-mono text-xs font-bold text-white truncate">
-                      Display over other apps
-                    </div>
-                    <div className="font-mono text-[10px] text-slate-400">
-                      {checks.overlayGranted ? 'GRANTED' : 'REQUIRED FOR FLOATING TAB'}
-                    </div>
+              <div className="p-3.5 rounded-xl bg-[#1d1d1d] border border-white/[0.06] flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-white truncate">
+                    Display over other apps
+                  </div>
+                  <div className="text-[11px] text-neutral-400 mt-0.5">
+                    {checks.overlayGranted ? 'Allowed' : 'Needed for floating quick-download button'}
                   </div>
                 </div>
-                {!checks.overlayGranted && (
+                {checks.overlayGranted ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                ) : (
                   <button
+                    type="button"
                     onClick={handleFixOverlay}
-                    className="machine-btn px-3 py-1 rounded text-[11px] font-mono font-bold text-accent-soft shrink-0 whitespace-nowrap"
+                    className="vis-btn-secondary px-3 py-1.5 rounded-lg text-xs text-accent shrink-0"
                   >
-                    FIX
+                    Allow
                   </button>
                 )}
               </div>
 
-              <div className="p-3 rounded-lg bg-slate-950 border border-slate-800 flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <span
-                    className={`w-2.5 h-2.5 rounded-full shrink-0 ${
-                      checks.notificationsGranted ? 'led-emerald' : 'led-amber'
-                    }`}
-                  />
-                  <div className="min-w-0">
-                    <div className="font-mono text-xs font-bold text-white truncate">
-                      Notifications
-                    </div>
-                    <div className="font-mono text-[10px] text-slate-400">
-                      {checks.notificationsGranted ? 'GRANTED' : 'DOWNLOAD FINISH & FAIL ALERTS'}
-                    </div>
+              <div className="p-3.5 rounded-xl bg-[#1d1d1d] border border-white/[0.06] flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-white truncate">
+                    Notifications
+                  </div>
+                  <div className="text-[11px] text-neutral-400 mt-0.5">
+                    {checks.notificationsGranted ? 'Allowed' : 'Download progress and completion alerts'}
                   </div>
                 </div>
-                {!checks.notificationsGranted && (
+                {checks.notificationsGranted ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                ) : (
                   <button
+                    type="button"
                     onClick={handleFixNotifications}
-                    className="machine-btn px-3 py-1 rounded text-[11px] font-mono font-bold text-accent-soft shrink-0 whitespace-nowrap"
+                    className="vis-btn-secondary px-3 py-1.5 rounded-lg text-xs text-accent shrink-0"
                   >
-                    FIX
+                    Allow
                   </button>
                 )}
               </div>
@@ -344,117 +208,108 @@ export const FirstRunSetupModal: React.FC<FirstRunSetupModalProps> = ({
           </div>
         )}
 
-        {/* Step 3: Media Access */}
-        {step === 3 && (
+        {/* Step 2: Media Access */}
+        {step === 2 && (
           <div className="space-y-3">
             <div className="flex items-center gap-2">
               <HardDrive className="w-4 h-4 text-accent shrink-0" />
-              <h4 className="font-mono text-xs font-bold text-white uppercase">
-                3. ALLOW MEDIA ACCESS
+              <h4 className="text-sm font-semibold text-white">
+                Media Library Access
               </h4>
             </div>
-            <p className="text-xs text-slate-400 leading-relaxed">
-              Allows OmniDrop to list and play videos, photos, and audio saved inside your gallery folders.
+            <p className="text-xs text-neutral-400 leading-relaxed">
+              Lets J-TEC Downloader organize, play, and manage videos and photos saved to your device gallery.
             </p>
 
-            <div className="p-3.5 rounded-lg bg-slate-950 border border-slate-800 flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <span
-                  className={`w-2.5 h-2.5 rounded-full shrink-0 ${
-                    checks.mediaGranted ? 'led-emerald' : 'led-amber'
-                  }`}
-                />
-                <div className="min-w-0">
-                  <div className="font-mono text-xs font-bold text-white truncate">
-                    Videos &amp; Photos Access
-                  </div>
-                  <div className="font-mono text-[10px] text-slate-400">
-                    {checks.mediaGranted ? 'GRANTED' : 'REQUIRED FOR GALLERY LIBRARY'}
-                  </div>
+            <div className="p-3.5 rounded-xl bg-[#1d1d1d] border border-white/[0.06] flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-white truncate">
+                  Videos &amp; Photos Access
+                </div>
+                <div className="text-[11px] text-neutral-400 mt-0.5">
+                  {checks.mediaGranted ? 'Allowed' : 'Required to browse saved videos and photos'}
                 </div>
               </div>
-              {!checks.mediaGranted && (
+              {checks.mediaGranted ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+              ) : (
                 <button
+                  type="button"
                   onClick={handleFixMedia}
-                  className="machine-btn px-3 py-1 rounded text-[11px] font-mono font-bold text-accent-soft shrink-0 whitespace-nowrap"
+                  className="vis-btn-secondary px-3 py-1.5 rounded-lg text-xs text-accent shrink-0"
                 >
-                  FIX
+                  Allow
                 </button>
               )}
             </div>
           </div>
         )}
 
-        {/* Step 4: Battery Unrestricted */}
-        {step === 4 && (
+        {/* Step 3: Battery Unrestricted */}
+        {step === 3 && (
           <div className="space-y-3">
             <div className="flex items-center gap-2">
               <BatteryCharging className="w-4 h-4 text-accent shrink-0" />
-              <h4 className="font-mono text-xs font-bold text-white uppercase">
-                4. BATTERY UNRESTRICTED
+              <h4 className="text-sm font-semibold text-white">
+                Reliable Background Downloads
               </h4>
             </div>
-            <p className="text-xs text-slate-400 leading-relaxed">
-              Keeps background downloads and the floating edge tab keep-alive running without Android killing them.
+            <p className="text-xs text-neutral-400 leading-relaxed">
+              Prevents your phone from pausing active downloads when you switch apps or lock your screen.
             </p>
 
-            <div className="p-3.5 rounded-lg bg-slate-950 border border-slate-800 flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <span
-                  className={`w-2.5 h-2.5 rounded-full shrink-0 ${
-                    checks.batteryUnrestricted ? 'led-emerald' : 'led-amber'
-                  }`}
-                />
-                <div className="min-w-0">
-                  <div className="font-mono text-xs font-bold text-white truncate">
-                    Battery Optimization
-                  </div>
-                  <div className="font-mono text-[10px] text-slate-400">
-                    {checks.batteryUnrestricted ? 'UNRESTRICTED' : 'RESTRICTED BY SYSTEM'}
-                  </div>
+            <div className="p-3.5 rounded-xl bg-[#1d1d1d] border border-white/[0.06] flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-white truncate">
+                  Battery optimization
+                </div>
+                <div className="text-[11px] text-neutral-400 mt-0.5">
+                  {checks.batteryUnrestricted ? 'Unrestricted' : 'Tap to set J-TEC Downloader to Unrestricted'}
                 </div>
               </div>
-              {!checks.batteryUnrestricted && (
+              {checks.batteryUnrestricted ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+              ) : (
                 <button
+                  type="button"
                   onClick={handleFixBattery}
-                  className="machine-btn px-3 py-1 rounded text-[11px] font-mono font-bold text-accent-soft shrink-0 whitespace-nowrap"
+                  className="vis-btn-secondary px-3 py-1.5 rounded-lg text-xs text-accent shrink-0"
                 >
-                  FIX
+                  Configure
                 </button>
               )}
-            </div>
-
-            <div className="p-3 rounded-lg bg-amber-950/30 border border-amber-500/40 font-mono text-[11px] text-amber-200 leading-relaxed">
-              Choose OmniDrop and set it to Unrestricted / Don&apos;t optimize.
             </div>
           </div>
         )}
 
         {/* Footer navigation */}
-        <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-800">
+        <div className="flex items-center justify-between gap-2 pt-3 border-t border-white/[0.08]">
           {step > 1 ? (
             <button
+              type="button"
               onClick={() => setStep(step - 1)}
-              className="machine-btn px-3 py-2 rounded-lg font-mono text-xs text-slate-300 flex items-center gap-1 whitespace-nowrap"
+              className="vis-btn-secondary px-4 py-2.5 rounded-xl text-xs flex items-center gap-1 whitespace-nowrap"
             >
-              <ChevronLeft className="w-3.5 h-3.5" />
-              <span>BACK</span>
+              <ChevronLeft className="w-4 h-4" />
+              <span>Back</span>
             </button>
           ) : (
             <button
+              type="button"
               onClick={markCompletedAndClose}
-              className="machine-btn px-3 py-2 rounded-lg font-mono text-xs text-slate-400 whitespace-nowrap"
+              className="px-3 py-2.5 rounded-xl text-xs text-neutral-400 hover:text-white whitespace-nowrap"
             >
-              SKIP SETUP
+              Skip setup
             </button>
           )}
 
           <button
+            type="button"
             onClick={handleNext}
-            className="machine-btn-primary px-4 py-2 rounded-lg font-mono text-xs font-bold flex items-center gap-1.5 whitespace-nowrap"
+            className="vis-btn px-5 py-2.5 rounded-xl text-xs flex items-center gap-1.5 whitespace-nowrap"
           >
-            <span>{step < 4 ? 'NEXT STEP' : 'FINISH'}</span>
-            {step < 4 && <ChevronRight className="w-3.5 h-3.5" />}
+            <span>{step < 3 ? 'Next' : 'Done'}</span>
+            {step < 3 && <ChevronRight className="w-4 h-4" />}
           </button>
         </div>
       </div>

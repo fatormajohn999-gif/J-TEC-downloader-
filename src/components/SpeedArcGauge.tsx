@@ -14,7 +14,6 @@ export const SpeedArcGauge: React.FC<SpeedArcGaugeProps> = ({
   const safeSpeed = Number.isFinite(speedMb) && speedMb > 0 ? speedMb : 0;
   const ratio = Math.min(1, Math.max(0, safeSpeed / maxSpeedMb));
 
-  // 220-degree speedometer arc from 160deg to 380deg
   const size = 68;
   const cx = size / 2;
   const cy = size / 2 + 4;
@@ -43,20 +42,15 @@ export const SpeedArcGauge: React.FC<SpeedArcGaugeProps> = ({
   const activePath = isActive && safeSpeed > 0 ? describeArc(startAngle, activeAngle) : '';
   const tipPoint = polarToCartesian(activeAngle);
 
-  const formattedSpeed =
-    safeSpeed >= 10
-      ? safeSpeed.toFixed(1)
-      : safeSpeed > 0
-      ? safeSpeed.toFixed(1)
-      : '0.0';
+  const formattedSpeed = safeSpeed > 0 ? safeSpeed.toFixed(1) : '0.0';
 
   return (
-    <div className="flex flex-col items-center justify-center px-2 py-1 rounded-lg bg-slate-950 border border-accent shrink-0 w-[86px]">
+    <div className="flex flex-col items-center justify-center px-2 py-1 rounded-xl bg-[#1a1a1a] border border-white/[0.08] shrink-0 w-[86px]">
       <svg width={size} height={46} viewBox={`0 0 ${size} 50`} className="overflow-visible">
         <path
           d={trackPath}
           fill="none"
-          stroke="rgba(30, 41, 59, 0.9)"
+          stroke="rgba(255, 255, 255, 0.1)"
           strokeWidth={5}
           strokeLinecap="round"
         />
@@ -67,7 +61,6 @@ export const SpeedArcGauge: React.FC<SpeedArcGaugeProps> = ({
             stroke="var(--od-accent)"
             strokeWidth={5}
             strokeLinecap="round"
-            style={{ filter: 'drop-shadow(0 0 4px rgba(var(--od-accent-rgb), 0.75))' }}
           />
         )}
         {isActive && (
@@ -79,8 +72,8 @@ export const SpeedArcGauge: React.FC<SpeedArcGaugeProps> = ({
           />
         )}
       </svg>
-      <div className="font-mono text-[10px] font-bold text-accent-soft tabular-nums whitespace-nowrap -mt-2">
-        {formattedSpeed} <span className="text-[9px] text-slate-400">MB/s</span>
+      <div className="text-[10px] font-bold text-white tabular-nums whitespace-nowrap -mt-2">
+        {formattedSpeed} <span className="text-[9px] text-neutral-400">MB/s</span>
       </div>
     </div>
   );

@@ -228,7 +228,7 @@ export async function checkServerHealth(settings: AppSettings): Promise<{ ok: bo
   const isNative = Capacitor.isNativePlatform();
   const target = getActiveServerTarget(settings);
   if (isNative && !target.baseUrl) {
-    return { ok: false, latencyMs: 0, error: 'Configure Render URL in Settings', serverRole: target.role };
+    return { ok: false, latencyMs: 0, error: 'Download service is not configured yet', serverRole: target.role };
   }
   const res = await probeEndpointHealth(target.baseUrl, target.apiKey);
   return { ok: res.ok, latencyMs: res.latencyMs, error: res.error, serverRole: target.role };
@@ -303,7 +303,7 @@ export async function fetchVideoInfo(url: string, settings: AppSettings): Promis
   const candidates = buildCandidateServers(settings);
 
   if (isNative && candidates.length === 0) {
-    throw new Error('Please set your Render Backend URL in Settings before inspecting links on mobile.');
+    throw new Error('Download service is not configured on this device.');
   }
 
   const normalized = normalizeUrl(url);
@@ -453,7 +453,7 @@ export async function downloadVideoFile(
     const primaryUrl = cleanBackendUrl(settings.backendUrl || '');
     const backupUrl = cleanBackendUrl(settings.backupBackendUrl || '');
     if (!primaryUrl && !backupUrl) {
-      throw new Error('Please set your Render Backend URL in Settings before downloading on mobile.');
+      throw new Error('Download service is not configured on this device.');
     }
 
     let progressHandle: any = null;

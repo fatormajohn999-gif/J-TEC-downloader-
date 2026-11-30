@@ -1,113 +1,99 @@
 import React from 'react';
-import { DownloadCloud, Smartphone, Share2, Search, SlidersHorizontal } from 'lucide-react';
+import { Smartphone, Share2, Search, Settings } from 'lucide-react';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 
 interface HeaderProps {
-  serverStatus: 'connected' | 'checking' | 'offline';
-  serverLatency: number | null;
-  onRefreshHealth: () => void;
   onOpenSettings: () => void;
+  onOpenSearch?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
-  serverStatus,
-  serverLatency,
-  onRefreshHealth,
   onOpenSettings,
+  onOpenSearch,
 }) => {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showIOSModal, setShowIOSModal] = React.useState(false);
 
-  let ledClass = 'led-rose';
-  let label = 'OFFLINE';
-
-  if (serverStatus === 'checking') {
-    ledClass = 'led-amber';
-    label = 'PING...';
-  } else if (serverStatus === 'connected' && serverLatency !== null) {
-    if (serverLatency > 3000) {
-      ledClass = 'led-amber';
-      label = 'SLEEPING';
-    } else if (serverLatency < 400) {
-      ledClass = 'led-emerald';
-      label = `${serverLatency}ms`;
-    } else if (serverLatency < 1500) {
-      ledClass = 'led-amber';
-      label = `${serverLatency}ms`;
-    } else {
-      ledClass = 'led-rose';
-      label = `${serverLatency}ms`;
-    }
-  }
-
   return (
-    <header className="sticky top-0 z-40 bg-black/95 backdrop-blur-md border-b border-neutral-800 px-4 py-3">
+    <header className="sticky top-0 z-40 bg-black/95 backdrop-blur-md border-b border-white/[0.06] px-4 py-2.5">
       <div className="max-w-md mx-auto flex items-center justify-between gap-3">
-        {/* VISHO style Brand */}
-        <div className="flex items-center gap-2">
-          <span className="text-xl font-black tracking-wider text-white">
-            J-TEC<span className="text-accent ml-0.5">▶</span>
+        {/* Clean VISHO-inspired Wordmark */}
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="font-display text-xl font-extrabold tracking-tight text-white flex items-center whitespace-nowrap">
+            J-TEC
+            <span className="inline-flex items-center justify-center w-5 h-5 rounded-full bg-accent text-white text-[10px] ml-1.5">
+              ▶
+            </span>
           </span>
-          <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-neutral-900 text-neutral-400 border border-neutral-800">
+          <span className="text-xs font-medium text-neutral-400 truncate">
             Downloader
           </span>
         </div>
 
-        {/* Server status & Actions */}
-        <div className="flex items-center gap-2.5">
+        {/* Simple monochrome icon actions */}
+        <div className="flex items-center gap-1 shrink-0">
           {isInstallable && !isInstalled && (
             <button
+              type="button"
               onClick={install}
-              className="p-2 rounded-full bg-neutral-900 border border-neutral-800 text-neutral-300 hover:text-white"
+              className="w-11 h-11 rounded-full flex items-center justify-center text-neutral-300 hover:text-white hover:bg-white/[0.06] transition"
               title="Install app"
+              aria-label="Install app"
             >
-              <Smartphone className="w-4 h-4 text-accent" />
+              <Smartphone className="w-5 h-5 text-accent" />
             </button>
           )}
 
           {isIOS && !isInstalled && (
             <button
+              type="button"
               onClick={() => setShowIOSModal(true)}
-              className="p-2 rounded-full bg-neutral-900 border border-neutral-800 text-neutral-300 hover:text-white"
+              className="w-11 h-11 rounded-full flex items-center justify-center text-neutral-300 hover:text-white hover:bg-white/[0.06] transition"
               title="Add to Home Screen"
+              aria-label="Add to Home Screen"
             >
-              <Share2 className="w-4 h-4 text-accent" />
+              <Share2 className="w-5 h-5 text-accent" />
             </button>
           )}
 
-          {/* Server Latency Pill */}
-          <button
-            onClick={onRefreshHealth}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-neutral-900 border border-neutral-800 text-xs font-medium text-neutral-200 tabular-nums hover:border-neutral-700 transition"
-            title="Tap to ping server"
-          >
-            <span className={`w-2 h-2 rounded-full shrink-0 ${ledClass}`} />
-            <span>{label}</span>
-          </button>
+          {onOpenSearch && (
+            <button
+              type="button"
+              onClick={onOpenSearch}
+              className="w-11 h-11 rounded-full flex items-center justify-center text-neutral-200 hover:text-white hover:bg-white/[0.06] transition"
+              title="Search saved media"
+              aria-label="Search saved media"
+            >
+              <Search className="w-5 h-5" />
+            </button>
+          )}
 
           <button
+            type="button"
             onClick={onOpenSettings}
-            className="p-2 rounded-full bg-neutral-900 border border-neutral-800 text-neutral-300 hover:text-white"
+            className="w-11 h-11 rounded-full flex items-center justify-center text-neutral-200 hover:text-white hover:bg-white/[0.06] transition"
             title="Settings"
+            aria-label="Settings"
           >
-            <SlidersHorizontal className="w-4 h-4" />
+            <Settings className="w-5 h-5" />
           </button>
         </div>
       </div>
 
-      {/* iOS Modal */}
+      {/* iOS Add to Home Screen Modal */}
       {showIOSModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm animate-fade-in">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4 backdrop-blur-sm animate-fade-in">
           <div className="vis-surface w-full max-w-sm rounded-2xl p-6 shadow-2xl space-y-4">
             <h3 className="text-base font-bold text-white">Install J-TEC Downloader</h3>
-            <ol className="text-xs text-neutral-300 space-y-2 list-decimal list-inside bg-neutral-900 p-4 rounded-xl border border-neutral-800">
+            <ol className="text-xs text-neutral-300 space-y-2 list-decimal list-inside bg-neutral-900 p-4 rounded-xl border border-white/[0.08]">
               <li>Tap the <strong className="text-white">Share</strong> button in Safari.</li>
               <li>Select <strong className="text-accent">Add to Home Screen</strong>.</li>
-              <li>Tap <strong className="text-white">Add</strong> in top right.</li>
+              <li>Tap <strong className="text-white">Add</strong> in the top right.</li>
             </ol>
             <button
+              type="button"
               onClick={() => setShowIOSModal(false)}
-              className="vis-btn w-full py-2.5 rounded-xl text-xs uppercase"
+              className="vis-btn w-full py-3 rounded-xl text-sm"
             >
               Close
             </button>

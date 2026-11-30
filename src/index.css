@@ -2,9 +2,9 @@
 
 :root {
   --od-bg-canvas: #000000;
-  --od-bg-surface: #121212;
-  --od-bg-card: #1a1a1a;
-  --od-bg-input: #242424;
+  --od-bg-surface: #111111;
+  --od-bg-card: #181818;
+  --od-bg-input: #222222;
 
   --od-accent: #FF5722;
   --od-accent-soft: #ff8a65;
@@ -21,8 +21,8 @@
 html[data-accent="purple"] {
   --od-accent: #a855f7;
   --od-accent-soft: #d8b4fe;
-  --od-accent-strong: #7e22ce;
-  --od-accent-dark: #4c1d95;
+  --od-accent-strong: #9333ea;
+  --od-accent-dark: #581c87;
   --od-accent-rgb: 168, 85, 247;
 }
 
@@ -43,27 +43,24 @@ html[data-accent="amber"] {
 }
 
 html[data-accent="red"] {
-  --od-accent: #f43f5e;
-  --od-accent-soft: #fda4af;
-  --od-accent-strong: #be123c;
-  --od-accent-dark: #6b0f27;
-  --od-accent-rgb: 244, 63, 94;
-}
-
-html[data-accent="cyan"] {
-  --od-accent: #00f0ff;
-  --od-accent-soft: #67e8f9;
-  --od-accent-strong: #0099bb;
-  --od-accent-dark: #005063;
-  --od-accent-rgb: 0, 240, 255;
+  --od-accent: #ef4444;
+  --od-accent-soft: #fca5a5;
+  --od-accent-strong: #dc2626;
+  --od-accent-dark: #7f1d1d;
+  --od-accent-rgb: 239, 68, 68;
 }
 
 html,
 body {
   background-color: var(--od-bg-canvas);
-  color: #f3f4f6;
-  font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+  color: #ffffff;
+  font-family: 'DM Sans', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   overscroll-behavior-y: contain;
+  -webkit-tap-highlight-color: transparent;
+}
+
+h1, h2, h3, h4, h5, h6, .font-display {
+  font-family: 'Plus Jakarta Sans', 'DM Sans', system-ui, sans-serif;
 }
 
 button:not(:disabled):active {
@@ -94,13 +91,13 @@ html.reduce-motion *::after {
 
 @layer utilities {
   .animate-fade-in {
-    animation: fadeIn 200ms ease-out both;
+    animation: fadeIn 180ms ease-out both;
   }
   .tab-enter-right {
-    animation: slideRight 200ms ease-out both;
+    animation: slideRight 180ms ease-out both;
   }
   .tab-enter-left {
-    animation: slideLeft 200ms ease-out both;
+    animation: slideLeft 180ms ease-out both;
   }
 
   .no-scrollbar::-webkit-scrollbar {
@@ -121,59 +118,56 @@ html.reduce-motion *::after {
     background-color: var(--od-accent);
   }
   .bg-accent-soft {
-    background-color: rgba(var(--od-accent-rgb), 0.15);
+    background-color: rgba(var(--od-accent-rgb), 0.14);
   }
   .border-accent {
-    border-color: rgba(var(--od-accent-rgb), 0.3);
+    border-color: rgba(var(--od-accent-rgb), 0.35);
   }
 
-  /* VISHO Cards & Surfaces */
+  /* Pure black VISHO consumer surfaces & controls */
   .vis-surface {
-    background-color: #121212;
+    background-color: var(--od-bg-surface);
     border: 1px solid rgba(255, 255, 255, 0.08);
   }
   .vis-card {
-    background-color: #181818;
+    background-color: var(--od-bg-card);
     border: 1px solid rgba(255, 255, 255, 0.06);
-    transition: transform 150ms ease, border-color 150ms ease;
+    transition: transform 120ms ease, background-color 150ms ease;
   }
   .vis-card:active {
-    transform: scale(0.98);
+    transform: scale(0.985);
   }
   .vis-input {
     background-color: var(--od-bg-input);
-    border: 1px solid rgba(255, 255, 255, 0.12);
+    border: 1px solid rgba(255, 255, 255, 0.1);
     color: #ffffff;
     outline: none;
+    transition: border-color 150ms ease;
   }
   .vis-input:focus {
     border-color: var(--od-accent);
   }
   .vis-btn {
     background-color: var(--od-accent);
-    color: #000000;
+    color: #ffffff;
     font-weight: 600;
-    transition: filter 150ms ease, transform 100ms ease;
+    transition: filter 140ms ease, transform 100ms ease;
   }
-  .vis-btn:active {
+  .vis-btn:hover:not(:disabled) {
+    filter: brightness(1.06);
+  }
+  .vis-btn:active:not(:disabled) {
     transform: scale(0.97);
-    filter: brightness(0.9);
+    filter: brightness(0.92);
   }
-
-  .led-accent {
-    background-color: var(--od-accent);
-    box-shadow: 0 0 8px var(--od-accent);
+  .vis-btn-secondary {
+    background-color: #242424;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    color: #e5e5e5;
+    font-weight: 500;
+    transition: background-color 140ms ease, transform 100ms ease;
   }
-  .led-emerald {
-    background-color: #10b981;
-    box-shadow: 0 0 8px #10b981;
-  }
-  .led-amber {
-    background-color: #f59e0b;
-    box-shadow: 0 0 8px #f59e0b;
-  }
-  .led-rose {
-    background-color: #f43f5e;
-    box-shadow: 0 0 8px #f43f5e;
+  .vis-btn-secondary:hover:not(:disabled) {
+    background-color: #2e2e2e;
   }
 }

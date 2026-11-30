@@ -57,7 +57,7 @@ export interface DownloadHistoryItem {
   fileUri?: string;
 }
 
-export type AccentTheme = 'cyan' | 'purple' | 'green' | 'amber' | 'red';
+export type AccentTheme = 'orange' | 'purple' | 'green' | 'amber' | 'red';
 export type FileNameStyle = 'title_platform' | 'platform_title_date' | 'title_only';
 export type FloatingSize = 'small' | 'medium' | 'large';
 export type FloatingOpacity = 30 | 45 | 70 | 100;

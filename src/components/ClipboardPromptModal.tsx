@@ -29,49 +29,53 @@ export const ClipboardPromptModal: React.FC<ClipboardPromptModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fade-in">
-      <div className="machine-surface w-full max-w-sm rounded-xl p-5 shadow-2xl space-y-4">
-        <div className="flex items-center justify-between pb-2 border-b border-accent">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="p-2 rounded-lg bg-accent-soft border border-accent text-accent shrink-0">
-              <Clipboard className="w-4 h-4" />
+      <div className="vis-surface w-full max-w-sm rounded-2xl p-5 shadow-2xl space-y-4">
+        <div className="flex items-center justify-between pb-3 border-b border-white/[0.08]">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-xl bg-accent-soft text-accent flex items-center justify-center shrink-0">
+              <Clipboard className="w-5 h-5" />
             </div>
             <div className="min-w-0">
-              <h3 className="font-mono text-xs font-bold text-white uppercase tracking-wider truncate">
-                CLIPBOARD LINK DETECTED
+              <h3 className="text-sm font-bold text-white truncate">
+                Link detected in clipboard
               </h3>
-              <p className="text-[11px] font-mono text-accent-soft truncate">
-                SOURCE: {platformName.toUpperCase()} URL
+              <p className="text-xs text-neutral-400 truncate">
+                {platformName} link ready to download
               </p>
             </div>
           </div>
           <button
+            type="button"
             onClick={onDismiss}
-            className="p-1.5 rounded-lg text-slate-400 hover:text-white transition shrink-0"
+            className="w-9 h-9 rounded-full flex items-center justify-center text-neutral-400 hover:text-white hover:bg-white/[0.06] transition shrink-0"
+            aria-label="Close"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <div className="p-3 rounded-lg bg-slate-950 border border-slate-800 flex items-center gap-2 overflow-hidden">
+        <div className="p-3 rounded-xl bg-[#1b1b1b] border border-white/[0.06] flex items-center gap-2.5 overflow-hidden">
           <LinkIcon className="w-4 h-4 text-accent shrink-0" />
-          <span className="text-xs font-mono text-slate-300 truncate">
+          <span className="text-xs text-neutral-300 truncate">
             {detectedUrl}
           </span>
         </div>
 
-        <div className="flex gap-2 pt-1">
+        <div className="flex gap-2.5 pt-1">
           <button
+            type="button"
             onClick={onDismiss}
-            className="machine-btn flex-1 py-2.5 px-3 rounded-lg text-slate-300 text-xs font-mono uppercase whitespace-nowrap"
+            className="vis-btn-secondary flex-1 py-3 px-4 rounded-xl text-xs whitespace-nowrap"
           >
-            IGNORE
+            Ignore
           </button>
           <button
+            type="button"
             onClick={() => onConfirm(detectedUrl)}
-            className="machine-btn-primary flex-1 py-2.5 px-3 rounded-lg text-xs font-mono uppercase flex items-center justify-center gap-1.5 whitespace-nowrap"
+            className="vis-btn flex-1 py-3 px-4 rounded-xl text-xs flex items-center justify-center gap-1.5 whitespace-nowrap"
           >
-            <Download className="w-3.5 h-3.5" />
-            <span>INGEST LINK</span>
+            <Download className="w-4 h-4" />
+            <span>Load Link</span>
           </button>
         </div>
       </div>
