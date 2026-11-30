@@ -177,6 +177,9 @@ export interface VideoDownloaderPlugin {
     pingsToday: number;
     estimatedHoursThisMonth: number;
   }>;
+  saveDevSessionToken(options: { token: string }): Promise<{ saved: boolean }>;
+  getDevSessionToken(): Promise<{ token: string | null }>;
+  clearDevSessionToken(): Promise<{ cleared: boolean }>;
   addListener(
     eventName: 'onUrlReceived',
     listenerFunc: (data: { url: string }) => void
@@ -638,6 +641,15 @@ const VideoDownloaderWeb: VideoDownloaderPlugin = {
         estimatedHoursThisMonth: 0,
       };
     }
+  },
+  async saveDevSessionToken() {
+    return { saved: false };
+  },
+  async getDevSessionToken() {
+    return { token: null };
+  },
+  async clearDevSessionToken() {
+    return { cleared: true };
   },
   async addListener() {
     return {

@@ -110,7 +110,6 @@ export default function App() {
   const [showBootSplash, setShowBootSplash] = useState<boolean>(() => !settings.reduceAnimations);
   const [showSetupGuide, setShowSetupGuide] = useState<boolean>(false);
   const [showDeveloperScreen, setShowDeveloperScreen] = useState<boolean>(false);
-  const [devAuthToken, setDevAuthToken] = useState<string | null>(null);
   const [searchSignal, setSearchSignal] = useState<number>(0);
   const [currentTab, setCurrentTab] = useState<NavTab>('home');
   const prevTabIndexRef = useRef<number>(0);
@@ -578,8 +577,6 @@ export default function App() {
         settings={settings}
         onUpdateSettings={handleUpdateSettings}
         onRefreshHealth={refreshHealth}
-        authToken={devAuthToken}
-        onAuthTokenChange={setDevAuthToken}
       />
 
       {/* Bottom Navigation */}

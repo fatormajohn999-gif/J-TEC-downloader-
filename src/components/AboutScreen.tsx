@@ -49,9 +49,8 @@ export const AboutScreen: React.FC<AboutScreenProps> = ({
   const [stats, setStats] = useState<DownloadStatsData | null>(null);
   const [isLoadingStats, setIsLoadingStats] = useState(false);
 
-  // 7-tap developer trigger state
+  // Hidden 7-tap developer trigger state (zero visual feedback)
   const [versionTapCount, setVersionTapCount] = useState(0);
-  const [tapHint, setTapHint] = useState<string | null>(null);
 
   useEffect(() => {
     VideoDownloader.getAppVersion()
@@ -61,12 +60,11 @@ export const AboutScreen: React.FC<AboutScreenProps> = ({
       .catch(() => {});
   }, []);
 
-  // Reset tap counter after 3 seconds of inactivity
+  // Reset tap sequence after 3 seconds of inactivity
   useEffect(() => {
     if (versionTapCount === 0) return;
     const t = setTimeout(() => {
       setVersionTapCount(0);
-      setTapHint(null);
     }, 3000);
     return () => clearTimeout(t);
   }, [versionTapCount]);
@@ -75,15 +73,10 @@ export const AboutScreen: React.FC<AboutScreenProps> = ({
     const nextCount = versionTapCount + 1;
     if (nextCount >= 7) {
       setVersionTapCount(0);
-      setTapHint(null);
       if (onOpenDeveloperOptions) onOpenDeveloperOptions();
       return;
     }
     setVersionTapCount(nextCount);
-    if (nextCount >= 3) {
-      const remaining = 7 - nextCount;
-      setTapHint(`Tap ${remaining} more time${remaining === 1 ? '' : 's'} for developer options`);
-    }
   };
 
   const loadStats = useCallback(async () => {
@@ -619,11 +612,11 @@ export const AboutScreen: React.FC<AboutScreenProps> = ({
         })}
       </div>
 
-      {/* App Version Row (Tap 7 times to unlock Developer Options) */}
+      {/* App Version Row (7 rapid taps reveal Developer Options silently) */}
       <button
         type="button"
         onClick={handleVersionTap}
-        className="vis-surface w-full rounded-2xl p-4 flex items-center justify-between text-left active:scale-[0.99] transition"
+        className="vis-surface w-full rounded-2xl p-4 flex items-center justify-between text-left"
       >
         <div>
           <div className="text-sm font-medium text-white">App Version</div>
@@ -633,12 +626,6 @@ export const AboutScreen: React.FC<AboutScreenProps> = ({
           v1.0.{appVersion.versionCode} ({appVersion.versionName})
         </span>
       </button>
-
-      {tapHint && (
-        <div className="text-center text-xs text-neutral-400 animate-fade-in">
-          {tapHint}
-        </div>
-      )}
     </div>
   );
 };

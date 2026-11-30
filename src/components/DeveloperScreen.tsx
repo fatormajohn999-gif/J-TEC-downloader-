@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   X,
   Lock,
@@ -16,6 +16,10 @@ import {
   RotateCcw,
   LogOut,
   Info,
+  KeyRound,
+  Smartphone,
+  Clock,
+  ShieldAlert,
 } from 'lucide-react';
 import { Capacitor } from '@capacitor/core';
 import { AppSettings, ServerHealthProbe, SpeedTestResult } from '../types';
@@ -36,8 +40,83 @@ interface DeveloperScreenProps {
   settings: AppSettings;
   onUpdateSettings: (newSettings: AppSettings) => void;
   onRefreshHealth: () => void;
-  authToken: string | null;
-  onAuthTokenChange: (token: string | null) => void;
+}
+
+interface DevSessionInfo {
+  id: string;
+  email: string;
+  issuedAt: number;
+  expiresAt: number;
+  remainingSeconds: number;
+  clientType: 'web' | 'android';
+  userAgentHint?: string;
+}
+
+interface DevSecurityInfo {
+  totpEnrolled: boolean;
+  persistenceMode: 'persistent_disk' | 'env_totp_hybrid' | 'ephemeral';
+  remainingRecoveryCodes: number;
+  totalRecoveryCodes: number;
+  sessionTtlHours: number;
+  rateLimitEnabled: boolean;
+  activeSessionsCount: number;
+}
+
+interface DevServerDiagnostics {
+  nodeVersion: string;
+  platform: string;
+  uptimeSeconds: number;
+  environment: string;
+  ytdlpReady: boolean;
+  apiKeyProtectionEnabled: boolean;
+  envHealth: {
+    ownerEmailConfigured: boolean;
+    passwordHashConfigured: boolean;
+    totpEncryptionKeyConfigured: boolean;
+    sessionSecretConfigured: boolean;
+    envTotpSeeded: boolean;
+    persistentStateDirConfigured: boolean;
+  };
+  activeSessionsCount: number;
+  enrolledAt: number | null;
+}
+
+interface ListedSessionItem {
+  id: string;
+  email: string;
+  clientType: 'web' | 'android';
+  issuedAt: number;
+  expiresAt: number;
+  remainingSeconds: number;
+  userAgentHint: string;
+  isCurrent: boolean;
+}
+
+type AuthStep =
+  | 'loading'
+  | 'unconfigured'
+  | 'unavailable'
+  | 'credentials'
+  | 'enroll_totp'
+  | 'enroll_backup'
+  | 'verify_totp'
+  | 'authenticated';
+
+function formatDurationRemaining(totalSeconds: number): string {
+  if (totalSeconds <= 0) return 'Expired';
+  const hrs = Math.floor(totalSeconds / 3600);
+  const mins = Math.floor((totalSeconds % 3600) / 60);
+  return `${hrs}h ${mins}m`;
+}
+
+function formatDateTime(ms: number | null | undefined): string {
+  if (!ms || ms <= 0) return '—';
+  return new Date(ms).toLocaleString([], {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
 }
 
 export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
@@ -46,19 +125,72 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
   settings,
   onUpdateSettings,
   onRefreshHealth,
-  authToken,
-  onAuthTokenChange,
 }) => {
   const isNative = Capacitor.isNativePlatform();
+  const nativeBearerRef = useRef<string | null>(null);
 
-  // Owner auth UI state
-  const [authStatusLoading, setAuthStatusLoading] = useState(true);
-  const [authConfigured, setAuthConfigured] = useState<boolean>(true);
-  const [authUnavailable, setAuthUnavailable] = useState<boolean>(false);
-  const [passcodeInput, setPasscodeInput] = useState('');
-  const [confirmPasscodeInput, setConfirmPasscodeInput] = useState('');
-  const [authError, setAuthError] = useState<string | null>(null);
+  // Resolve auth API base URL (same-origin on web; primary backend URL on Android Capacitor if configured)
+  const getAuthBaseUrl = useCallback(() => {
+    if (!isNative) return '';
+    const raw = (settings.backendUrl || '').trim().replace(/\/+$/, '');
+    if (!raw) return '';
+    return raw.startsWith('http://') || raw.startsWith('https://') ? raw : `https://${raw}`;
+  }, [isNative, settings.backendUrl]);
+
+  const devFetch = useCallback(
+    async (endpoint: string, init: RequestInit = {}) => {
+      const headers = new Headers(init.headers || {});
+      headers.set('X-Requested-With', 'OmniDrop');
+      if (init.body && !headers.has('Content-Type')) {
+        headers.set('Content-Type', 'application/json');
+      }
+      if (isNative && nativeBearerRef.current) {
+        headers.set('Authorization', `Bearer ${nativeBearerRef.current}`);
+      }
+      return fetch(`${getAuthBaseUrl()}${endpoint}`, {
+        ...init,
+        headers,
+        credentials: 'include',
+      });
+    },
+    [getAuthBaseUrl, isNative]
+  );
+
+  // Auth flow state
+  const [authStep, setAuthStep] = useState<AuthStep>('loading');
   const [authSubmitting, setAuthSubmitting] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  // Step 1 credentials (never persisted)
+  const [emailInput, setEmailInput] = useState('');
+  const [passwordInput, setPasswordInput] = useState('');
+
+  // Step 2 challenge & enrollment state
+  const [pendingToken, setPendingToken] = useState<string | null>(null);
+  const [qrDataUrl, setQrDataUrl] = useState<string>('');
+  const [manualKey, setManualKey] = useState<string>('');
+  const [copiedKey, setCopiedKey] = useState(false);
+  const [totpCodeInput, setTotpCodeInput] = useState('');
+  const [useRecoveryMode, setUseRecoveryMode] = useState(false);
+  const [recoveryCodeInput, setRecoveryCodeInput] = useState('');
+  const [hasRecoveryCodes, setHasRecoveryCodes] = useState(false);
+
+  // One-time post-enrollment backup codes + Render env backup
+  const [oneTimeRecoveryCodes, setOneTimeRecoveryCodes] = useState<string[]>([]);
+  const [encryptedTotpBackup, setEncryptedTotpBackup] = useState<string>('');
+  const [copiedRecovery, setCopiedRecovery] = useState(false);
+  const [copiedEncryptedTotp, setCopiedEncryptedTotp] = useState(false);
+
+  // Authenticated session & backend security data
+  const [sessionInfo, setSessionInfo] = useState<DevSessionInfo | null>(null);
+  const [securityInfo, setSecurityInfo] = useState<DevSecurityInfo | null>(null);
+  const [serverDiagnostics, setServerDiagnostics] = useState<DevServerDiagnostics | null>(null);
+  const [activeSessions, setActiveSessions] = useState<ListedSessionItem[]>([]);
+  const [regenCodeInput, setRegenCodeInput] = useState('');
+  const [regenBusy, setRegenBusy] = useState(false);
+  const [regenError, setRegenError] = useState<string | null>(null);
+  const [newlyGeneratedCodes, setNewlyGeneratedCodes] = useState<string[]>([]);
+  const [revokeAllBusy, setRevokeAllBusy] = useState(false);
 
   // Server config local form state
   const [backendUrl, setBackendUrl] = useState(settings.backendUrl || '');
@@ -127,47 +259,102 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
     setKeepBackupAwake(settings.keepBackupAwake ?? false);
   }, [isOpen, settings]);
 
-  // Verify auth session or fetch auth status from Express backend
+  const loadAuthorizedOverview = useCallback(async () => {
+    try {
+      const [diagRes, sessRes] = await Promise.all([
+        devFetch('/api/dev/diagnostics'),
+        devFetch('/api/dev/sessions'),
+      ]);
+
+      if (diagRes.status === 401 || diagRes.status === 503) {
+        if (isNative) {
+          nativeBearerRef.current = null;
+          await VideoDownloader.clearDevSessionToken().catch(() => {});
+        }
+        setSessionInfo(null);
+        setAuthStep(diagRes.status === 503 ? 'unconfigured' : 'credentials');
+        return;
+      }
+
+      if (diagRes.ok) {
+        const dData = await diagRes.json();
+        if (dData?.session) setSessionInfo(dData.session);
+        if (dData?.security) setSecurityInfo(dData.security);
+        if (dData?.server) setServerDiagnostics(dData.server);
+      }
+      if (sessRes.ok) {
+        const sData = await sessRes.json();
+        if (Array.isArray(sData?.sessions)) {
+          setActiveSessions(sData.sessions);
+        }
+      }
+    } catch {
+      // Ignore transient network errors inside dashboard refresh
+    }
+  }, [devFetch, isNative]);
+
+  // Initial check on screen open: restore native Keystore token (Android) or HttpOnly cookie (Web)
   useEffect(() => {
     if (!isOpen) return;
     let cancelled = false;
+
     (async () => {
-      setAuthStatusLoading(true);
+      setAuthStep('loading');
       setAuthError(null);
-      setAuthUnavailable(false);
+      setOneTimeRecoveryCodes([]);
+      setEncryptedTotpBackup('');
+      setNewlyGeneratedCodes([]);
+      setPendingToken(null);
+      setTotpCodeInput('');
+      setRecoveryCodeInput('');
+      setUseRecoveryMode(false);
+
       try {
-        if (authToken) {
-          const vRes = await fetch('/api/dev/verify', {
-            headers: { Authorization: `Bearer ${authToken}` },
-          });
-          if (vRes.ok) {
-            const vData = await vRes.json();
-            if (!cancelled && vData?.authenticated) {
-              setAuthStatusLoading(false);
-              return;
-            }
-          }
-          if (!cancelled) onAuthTokenChange(null);
+        if (isNative) {
+          const stored = await VideoDownloader.getDevSessionToken().catch(() => ({ token: null }));
+          nativeBearerRef.current = stored?.token || null;
+        } else {
+          nativeBearerRef.current = null;
         }
 
-        const stRes = await fetch('/api/dev/status');
+        const stRes = await devFetch('/api/dev/status');
         if (!stRes.ok) throw new Error('Auth service unavailable');
         const stData = await stRes.json();
+
+        if (!stData?.ready) {
+          if (!cancelled) setAuthStep('unconfigured');
+          return;
+        }
+
+        // Check existing valid session (cookie on web or Keystore Bearer on Android)
+        const sRes = await devFetch('/api/dev/session');
+        if (sRes.ok) {
+          const sData = await sRes.json();
+          if (!cancelled && sData?.authenticated) {
+            setSessionInfo(sData.session || null);
+            setSecurityInfo(sData.security || null);
+            setAuthStep('authenticated');
+            return;
+          }
+        } else if (isNative && nativeBearerRef.current) {
+          nativeBearerRef.current = null;
+          await VideoDownloader.clearDevSessionToken().catch(() => {});
+        }
+
         if (!cancelled) {
-          setAuthConfigured(Boolean(stData?.configured));
+          setAuthStep('credentials');
         }
       } catch {
         if (!cancelled) {
-          setAuthUnavailable(true);
+          setAuthStep('unavailable');
         }
-      } finally {
-        if (!cancelled) setAuthStatusLoading(false);
       }
     })();
+
     return () => {
       cancelled = true;
     };
-  }, [isOpen, authToken, onAuthTokenChange]);
+  }, [isOpen, devFetch, isNative]);
 
   const loadDeveloperDiagnostics = useCallback(async () => {
     setIsRunningChecks(true);
@@ -214,49 +401,177 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
   }, [settings, backendUrl, apiKey, backupBackendUrl, autoSwitchToBackup, isNative]);
 
   useEffect(() => {
-    if (isOpen && authToken) {
+    if (isOpen && authStep === 'authenticated') {
+      loadAuthorizedOverview();
       loadDeveloperDiagnostics();
     }
-  }, [isOpen, authToken, loadDeveloperDiagnostics]);
+  }, [isOpen, authStep, loadAuthorizedOverview, loadDeveloperDiagnostics]);
 
   if (!isOpen) return null;
 
-  const handleAuthSubmit = async (e: React.FormEvent) => {
+  const completeNativeTokenIfReturned = async (data: any) => {
+    if (isNative && typeof data?.token === 'string' && data.token) {
+      nativeBearerRef.current = data.token;
+      await VideoDownloader.saveDevSessionToken({ token: data.token }).catch(() => {});
+    }
+  };
+
+  // Step 1: Submit Owner Email + Password
+  const handleCredentialsSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
-
-    if (!authConfigured) {
-      if (passcodeInput.trim().length < 8) {
-        setAuthError('Choose a passcode with at least 8 characters.');
-        return;
-      }
-      if (passcodeInput !== confirmPasscodeInput) {
-        setAuthError('Passcodes do not match.');
-        return;
-      }
-    } else if (!passcodeInput.trim()) {
-      setAuthError('Please enter the owner passcode.');
+    const cleanEmail = emailInput.trim();
+    if (!cleanEmail || !passwordInput) {
+      setAuthError('Owner email and password are required.');
       return;
     }
 
     setAuthSubmitting(true);
     try {
-      const endpoint = authConfigured ? '/api/dev/login' : '/api/dev/claim';
-      const res = await fetch(endpoint, {
+      const res = await devFetch('/api/dev/login', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ passcode: passcodeInput.trim() }),
+        body: JSON.stringify({
+          email: cleanEmail,
+          password: passwordInput,
+        }),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data?.token) {
+      if (!res.ok) {
         setAuthError(data?.error || 'Authentication failed.');
         return;
       }
-      setPasscodeInput('');
-      setConfirmPasscodeInput('');
-      onAuthTokenChange(data.token);
+
+      setPasswordInput('');
+      setPendingToken(data.pendingToken || null);
+      setTotpCodeInput('');
+      setRecoveryCodeInput('');
+      setUseRecoveryMode(false);
+
+      if (data.step === 'enroll_totp') {
+        setQrDataUrl(data.qrDataUrl || '');
+        setManualKey(data.manualKey || '');
+        setAuthStep('enroll_totp');
+      } else if (data.step === 'verify_totp') {
+        setHasRecoveryCodes(Boolean(data.hasRecoveryCodes));
+        setAuthStep('verify_totp');
+      } else {
+        setAuthError('Unexpected server authentication challenge.');
+      }
     } catch {
-      setAuthError('Could not connect to authentication service.');
+      setAuthError('Could not connect to authentication server.');
+    } finally {
+      setAuthSubmitting(false);
+    }
+  };
+
+  // Step 2A: Verify first 6-digit TOTP code to finalize enrollment
+  const handleEnrollTotpSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    const cleanCode = totpCodeInput.replace(/\s+/g, '');
+    if (!/^\d{6}$/.test(cleanCode)) {
+      setAuthError('Enter the 6-digit code from your authenticator app.');
+      return;
+    }
+    if (!pendingToken) {
+      setAuthStep('credentials');
+      setAuthError('Enrollment session expired. Sign in again.');
+      return;
+    }
+
+    setAuthSubmitting(true);
+    try {
+      const res = await devFetch('/api/dev/totp/enroll', {
+        method: 'POST',
+        body: JSON.stringify({
+          pendingToken,
+          code: cleanCode,
+          clientPlatform: isNative ? 'android' : 'web',
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.authenticated) {
+        setAuthError(data?.error || 'Could not verify authenticator code.');
+        return;
+      }
+
+      await completeNativeTokenIfReturned(data);
+      setSessionInfo(data.session || null);
+      setSecurityInfo(data.security || null);
+      setOneTimeRecoveryCodes(Array.isArray(data.recoveryCodes) ? data.recoveryCodes : []);
+      setEncryptedTotpBackup(typeof data.encryptedTotpBackup === 'string' ? data.encryptedTotpBackup : '');
+      setPendingToken(null);
+      setTotpCodeInput('');
+      setManualKey('');
+      setQrDataUrl('');
+      setAuthStep('enroll_backup');
+    } catch {
+      setAuthError('Could not connect to authentication server.');
+    } finally {
+      setAuthSubmitting(false);
+    }
+  };
+
+  // Step 2B: Verify 6-digit TOTP or Recovery Code
+  const handleVerifySecondFactorSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    if (!pendingToken) {
+      setAuthStep('credentials');
+      setAuthError('Verification session expired. Sign in again.');
+      return;
+    }
+
+    setAuthSubmitting(true);
+    try {
+      let res: globalThis.Response;
+      if (useRecoveryMode) {
+        const cleanRecovery = recoveryCodeInput.trim();
+        if (!cleanRecovery) {
+          setAuthError('Enter one of your single-use recovery codes.');
+          setAuthSubmitting(false);
+          return;
+        }
+        res = await devFetch('/api/dev/recovery', {
+          method: 'POST',
+          body: JSON.stringify({
+            pendingToken,
+            recoveryCode: cleanRecovery,
+            clientPlatform: isNative ? 'android' : 'web',
+          }),
+        });
+      } else {
+        const cleanCode = totpCodeInput.replace(/\s+/g, '');
+        if (!/^\d{6}$/.test(cleanCode)) {
+          setAuthError('Enter the 6-digit authenticator code.');
+          setAuthSubmitting(false);
+          return;
+        }
+        res = await devFetch('/api/dev/totp/verify', {
+          method: 'POST',
+          body: JSON.stringify({
+            pendingToken,
+            code: cleanCode,
+            clientPlatform: isNative ? 'android' : 'web',
+          }),
+        });
+      }
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.authenticated) {
+        setAuthError(data?.error || 'Verification failed.');
+        return;
+      }
+
+      await completeNativeTokenIfReturned(data);
+      setSessionInfo(data.session || null);
+      setSecurityInfo(data.security || null);
+      setPendingToken(null);
+      setTotpCodeInput('');
+      setRecoveryCodeInput('');
+      setAuthStep('authenticated');
+    } catch {
+      setAuthError('Could not connect to authentication server.');
     } finally {
       setAuthSubmitting(false);
     }
@@ -264,10 +579,63 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
 
   const handleLogout = async () => {
     try {
-      await fetch('/api/dev/logout', { method: 'POST' });
+      await devFetch('/api/dev/logout', { method: 'POST' });
     } catch {}
-    onAuthTokenChange(null);
+    if (isNative) {
+      nativeBearerRef.current = null;
+      await VideoDownloader.clearDevSessionToken().catch(() => {});
+    }
+    setSessionInfo(null);
+    setSecurityInfo(null);
+    setServerDiagnostics(null);
+    setActiveSessions([]);
+    setAuthStep('credentials');
     onClose();
+  };
+
+  const handleRevokeAllSessions = async () => {
+    setRevokeAllBusy(true);
+    try {
+      await devFetch('/api/dev/sessions/revoke-all', { method: 'POST' });
+    } catch {}
+    if (isNative) {
+      nativeBearerRef.current = null;
+      await VideoDownloader.clearDevSessionToken().catch(() => {});
+    }
+    setRevokeAllBusy(false);
+    setSessionInfo(null);
+    setSecurityInfo(null);
+    setActiveSessions([]);
+    setAuthStep('credentials');
+  };
+
+  const handleRegenerateRecoveryCodes = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setRegenError(null);
+    const cleanCode = regenCodeInput.replace(/\s+/g, '');
+    if (!/^\d{6}$/.test(cleanCode)) {
+      setRegenError('Enter your current 6-digit authenticator code to regenerate recovery codes.');
+      return;
+    }
+    setRegenBusy(true);
+    try {
+      const res = await devFetch('/api/dev/recovery-codes/regenerate', {
+        method: 'POST',
+        body: JSON.stringify({ code: cleanCode }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setRegenError(data?.error || 'Failed to regenerate recovery codes.');
+        return;
+      }
+      setRegenCodeInput('');
+      setNewlyGeneratedCodes(Array.isArray(data.recoveryCodes) ? data.recoveryCodes : []);
+      loadAuthorizedOverview();
+    } catch {
+      setRegenError('Request failed.');
+    } finally {
+      setRegenBusy(false);
+    }
   };
 
   const persistServerSettings = (overrides?: Partial<AppSettings>) => {
@@ -387,19 +755,19 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
       <div className="sticky top-0 z-20 bg-black/95 backdrop-blur-md border-b border-white/[0.08] px-4 py-3 flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
           <Lock className="w-4 h-4 text-accent shrink-0" />
-          <h2 className="text-base font-bold text-white truncate">Developer Options</h2>
+          <h2 className="text-base font-bold text-white truncate">OmniDrop Developer Options</h2>
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
-          {authToken && (
+          {authStep === 'authenticated' && (
             <button
               type="button"
               onClick={handleLogout}
               className="vis-btn-secondary px-3 py-1.5 rounded-xl text-xs flex items-center gap-1.5"
-              title="Lock developer options"
+              title="Log out and lock Developer Options"
             >
               <LogOut className="w-3.5 h-3.5" />
-              <span>Lock</span>
+              <span>Log out</span>
             </button>
           )}
           <button
@@ -416,83 +784,525 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
       {/* Main Content */}
       <div className="flex-1 overflow-y-auto px-4 py-4">
         <div className="max-w-md mx-auto space-y-4 pb-12">
-          {authStatusLoading ? (
+          {authStep === 'loading' && (
             <div className="vis-surface rounded-2xl p-8 flex flex-col items-center justify-center space-y-3">
               <Loader2 className="w-6 h-6 animate-spin text-accent" />
-              <p className="text-xs text-neutral-400">Verifying session...</p>
+              <p className="text-xs text-neutral-400">Checking developer session...</p>
             </div>
-          ) : !authToken ? (
-            <form onSubmit={handleAuthSubmit} className="vis-surface rounded-2xl p-5 space-y-4">
+          )}
+
+          {authStep === 'unconfigured' && (
+            <div className="vis-surface rounded-2xl p-5 space-y-3">
+              <div className="flex items-center gap-3">
+                <div className="w-11 h-11 rounded-2xl bg-red-500/15 text-red-400 flex items-center justify-center shrink-0">
+                  <ShieldAlert className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-white">Developer Access Locked</h3>
+                  <p className="text-xs text-neutral-400 mt-0.5">
+                    Server environment authentication secrets are not configured.
+                  </p>
+                </div>
+              </div>
+              <p className="text-xs text-neutral-400 leading-relaxed">
+                Configure <span className="text-neutral-200 font-medium">DEV_OWNER_EMAIL</span>,{' '}
+                <span className="text-neutral-200 font-medium">DEV_OWNER_PASSWORD_HASH</span>,{' '}
+                <span className="text-neutral-200 font-medium">DEV_TOTP_ENCRYPTION_KEY</span>, and{' '}
+                <span className="text-neutral-200 font-medium">DEV_SESSION_SECRET</span> on the Express backend server to unlock owner sign-in.
+              </p>
+            </div>
+          )}
+
+          {authStep === 'unavailable' && (
+            <div className="vis-surface rounded-2xl p-5 space-y-3">
+              <div className="flex items-center gap-3">
+                <div className="w-11 h-11 rounded-2xl bg-amber-500/15 text-amber-400 flex items-center justify-center shrink-0">
+                  <AlertTriangle className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-white">Authentication Server Unreachable</h3>
+                  <p className="text-xs text-neutral-400 mt-0.5">
+                    Connect to the OmniDrop Express backend to verify owner credentials.
+                  </p>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {authStep === 'credentials' && (
+            <form onSubmit={handleCredentialsSubmit} className="vis-surface rounded-2xl p-5 space-y-4">
               <div className="flex items-center gap-3">
                 <div className="w-11 h-11 rounded-2xl bg-accent-soft text-accent flex items-center justify-center shrink-0">
                   <Lock className="w-5 h-5" />
                 </div>
                 <div>
-                  <h3 className="text-base font-bold text-white">
-                    {authConfigured ? 'Owner Authentication' : 'Set Owner Passcode'}
-                  </h3>
+                  <h3 className="text-base font-bold text-white">Owner Authentication</h3>
                   <p className="text-xs text-neutral-400 mt-0.5">
-                    {authUnavailable
-                      ? 'Owner authentication server is unavailable offline.'
-                      : authConfigured
-                      ? 'Enter the owner passcode to access server and diagnostic controls.'
-                      : 'Create an owner passcode (minimum 8 characters) to lock this developer area.'}
+                    Sign in with the configured owner email, password, and authenticator 2FA.
                   </p>
                 </div>
               </div>
 
-              {!authUnavailable && (
-                <>
-                  <div>
-                    <label className="block text-xs text-neutral-400 mb-1.5">
-                      Owner Passcode
-                    </label>
-                    <input
-                      type="password"
-                      value={passcodeInput}
-                      onChange={(e) => setPasscodeInput(e.target.value)}
-                      placeholder="Enter passcode"
-                      className="vis-input w-full px-3.5 py-3 rounded-xl text-sm"
-                      autoFocus
-                    />
+              <div className="space-y-3">
+                <div>
+                  <label className="block text-xs text-neutral-400 mb-1.5">Owner Email</label>
+                  <input
+                    type="email"
+                    value={emailInput}
+                    onChange={(e) => setEmailInput(e.target.value)}
+                    placeholder="owner@example.com"
+                    autoComplete="username"
+                    className="vis-input w-full px-3.5 py-3 rounded-xl text-sm"
+                    autoFocus
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-neutral-400 mb-1.5">Password</label>
+                  <input
+                    type="password"
+                    value={passwordInput}
+                    onChange={(e) => setPasswordInput(e.target.value)}
+                    placeholder="Enter owner password"
+                    autoComplete="current-password"
+                    className="vis-input w-full px-3.5 py-3 rounded-xl text-sm"
+                  />
+                </div>
+              </div>
+
+              {authError && (
+                <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/30 text-xs text-red-200 flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+                  <span>{authError}</span>
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={authSubmitting}
+                className="vis-btn w-full py-3 rounded-xl text-sm flex items-center justify-center gap-2 disabled:opacity-50"
+              >
+                {authSubmitting && <Loader2 className="w-4 h-4 animate-spin" />}
+                <span>Continue to Two-Factor Verification</span>
+              </button>
+            </form>
+          )}
+
+          {authStep === 'enroll_totp' && (
+            <form onSubmit={handleEnrollTotpSubmit} className="vis-surface rounded-2xl p-5 space-y-4">
+              <div className="flex items-center gap-3">
+                <div className="w-11 h-11 rounded-2xl bg-accent-soft text-accent flex items-center justify-center shrink-0">
+                  <Smartphone className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-white">Enroll Authenticator App</h3>
+                  <p className="text-xs text-neutral-400 mt-0.5">
+                    Scan the QR code in Google Authenticator, Authy, or 1Password, then confirm the first 6-digit code.
+                  </p>
+                </div>
+              </div>
+
+              {qrDataUrl && (
+                <div className="bg-white rounded-2xl p-3 w-fit mx-auto">
+                  <img
+                    src={qrDataUrl}
+                    alt="OmniDrop TOTP QR Code"
+                    className="w-44 h-44 block"
+                  />
+                </div>
+              )}
+
+              {manualKey && (
+                <div className="p-3 rounded-xl bg-[#161616] border border-white/[0.08] space-y-1.5">
+                  <div className="flex items-center justify-between text-xs text-neutral-400">
+                    <span>Manual setup key (Base32)</span>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await navigator.clipboard.writeText(manualKey);
+                        setCopiedKey(true);
+                        setTimeout(() => setCopiedKey(false), 1800);
+                      }}
+                      className="text-accent font-semibold flex items-center gap-1"
+                    >
+                      <Copy className="w-3 h-3" />
+                      <span>{copiedKey ? 'Copied' : 'Copy'}</span>
+                    </button>
                   </div>
+                  <div className="text-xs font-mono text-white break-all select-all">{manualKey}</div>
+                </div>
+              )}
 
-                  {!authConfigured && (
-                    <div>
-                      <label className="block text-xs text-neutral-400 mb-1.5">
-                        Confirm Passcode
-                      </label>
-                      <input
-                        type="password"
-                        value={confirmPasscodeInput}
-                        onChange={(e) => setConfirmPasscodeInput(e.target.value)}
-                        placeholder="Confirm passcode"
-                        className="vis-input w-full px-3.5 py-3 rounded-xl text-sm"
-                      />
-                    </div>
-                  )}
+              <div>
+                <label className="block text-xs text-neutral-400 mb-1.5">
+                  Verify First 6-Digit Code
+                </label>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={6}
+                  value={totpCodeInput}
+                  onChange={(e) => setTotpCodeInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  placeholder="000000"
+                  autoComplete="one-time-code"
+                  className="vis-input w-full px-3.5 py-3 rounded-xl text-base tracking-[0.35em] text-center font-mono"
+                  autoFocus
+                />
+              </div>
 
-                  {authError && (
-                    <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/30 text-xs text-red-200 flex items-center gap-2">
-                      <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
-                      <span>{authError}</span>
-                    </div>
-                  )}
+              {authError && (
+                <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/30 text-xs text-red-200 flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+                  <span>{authError}</span>
+                </div>
+              )}
 
-                  <button
-                    type="submit"
-                    disabled={authSubmitting}
-                    className="vis-btn w-full py-3 rounded-xl text-sm flex items-center justify-center gap-2 disabled:opacity-50"
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPendingToken(null);
+                    setAuthError(null);
+                    setAuthStep('credentials');
+                  }}
+                  className="vis-btn-secondary px-4 py-3 rounded-xl text-xs"
+                >
+                  Back
+                </button>
+                <button
+                  type="submit"
+                  disabled={authSubmitting}
+                  className="vis-btn flex-1 py-3 rounded-xl text-sm flex items-center justify-center gap-2 disabled:opacity-50"
+                >
+                  {authSubmitting && <Loader2 className="w-4 h-4 animate-spin" />}
+                  <span>Verify &amp; Complete Enrollment</span>
+                </button>
+              </div>
+            </form>
+          )}
+
+          {authStep === 'enroll_backup' && (
+            <div className="vis-surface rounded-2xl p-5 space-y-4">
+              <div className="flex items-center gap-3">
+                <div className="w-11 h-11 rounded-2xl bg-emerald-500/15 text-emerald-400 flex items-center justify-center shrink-0">
+                  <CheckCircle2 className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-white">Save Your Recovery Codes</h3>
+                  <p className="text-xs text-neutral-400 mt-0.5">
+                    Shown once only. Each code works a single time if you lose your authenticator device.
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                {oneTimeRecoveryCodes.map((rc) => (
+                  <div
+                    key={rc}
+                    className="px-3 py-2 rounded-xl bg-[#161616] border border-white/[0.08] text-xs font-mono text-white text-center select-all"
                   >
-                    {authSubmitting && <Loader2 className="w-4 h-4 animate-spin" />}
-                    <span>{authConfigured ? 'Unlock Developer Options' : 'Save & Unlock'}</span>
-                  </button>
-                </>
+                    {rc}
+                  </div>
+                ))}
+              </div>
+
+              <button
+                type="button"
+                onClick={async () => {
+                  await navigator.clipboard.writeText(oneTimeRecoveryCodes.join('\n'));
+                  setCopiedRecovery(true);
+                  setTimeout(() => setCopiedRecovery(false), 1800);
+                }}
+                className="vis-btn-secondary w-full py-2.5 rounded-xl text-xs flex items-center justify-center gap-1.5 text-accent"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                <span>{copiedRecovery ? 'Copied All Recovery Codes' : 'Copy All Recovery Codes'}</span>
+              </button>
+
+              {encryptedTotpBackup && securityInfo?.persistenceMode !== 'persistent_disk' && (
+                <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 space-y-2 text-xs">
+                  <div className="flex items-center justify-between text-amber-200 font-semibold">
+                    <span>Render Free-Tier Backup Variable</span>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await navigator.clipboard.writeText(encryptedTotpBackup);
+                        setCopiedEncryptedTotp(true);
+                        setTimeout(() => setCopiedEncryptedTotp(false), 1800);
+                      }}
+                      className="text-accent flex items-center gap-1"
+                    >
+                      <Copy className="w-3 h-3" />
+                      <span>{copiedEncryptedTotp ? 'Copied' : 'Copy'}</span>
+                    </button>
+                  </div>
+                  <p className="text-neutral-300 leading-relaxed">
+                    Without a mounted Render Persistent Disk (<span className="font-mono">DEV_STATE_DIR</span>), set{' '}
+                    <span className="font-mono text-white">DEV_TOTP_SECRET_ENCRYPTED</span> in Render Environment Variables so enrollment survives restarts:
+                  </p>
+                  <div className="p-2 rounded-lg bg-black/70 font-mono text-[11px] text-neutral-300 break-all select-all">
+                    {encryptedTotpBackup}
+                  </div>
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={() => {
+                  setOneTimeRecoveryCodes([]);
+                  setEncryptedTotpBackup('');
+                  setAuthStep('authenticated');
+                }}
+                className="vis-btn w-full py-3 rounded-xl text-sm"
+              >
+                Continue to Developer Options
+              </button>
+            </div>
+          )}
+
+          {authStep === 'verify_totp' && (
+            <form onSubmit={handleVerifySecondFactorSubmit} className="vis-surface rounded-2xl p-5 space-y-4">
+              <div className="flex items-center gap-3">
+                <div className="w-11 h-11 rounded-2xl bg-accent-soft text-accent flex items-center justify-center shrink-0">
+                  <KeyRound className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-white">
+                    {useRecoveryMode ? 'Recovery Code Verification' : 'Authenticator Verification'}
+                  </h3>
+                  <p className="text-xs text-neutral-400 mt-0.5">
+                    {useRecoveryMode
+                      ? 'Enter one unused single-use recovery code.'
+                      : 'Enter the 6-digit code from your authenticator app.'}
+                  </p>
+                </div>
+              </div>
+
+              {useRecoveryMode ? (
+                <div>
+                  <label className="block text-xs text-neutral-400 mb-1.5">Recovery Code</label>
+                  <input
+                    type="text"
+                    value={recoveryCodeInput}
+                    onChange={(e) => setRecoveryCodeInput(e.target.value.toUpperCase())}
+                    placeholder="XXXX-XXXX-XXXX"
+                    className="vis-input w-full px-3.5 py-3 rounded-xl text-sm font-mono tracking-wider text-center"
+                    autoFocus
+                  />
+                </div>
+              ) : (
+                <div>
+                  <label className="block text-xs text-neutral-400 mb-1.5">6-Digit Authenticator Code</label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={6}
+                    value={totpCodeInput}
+                    onChange={(e) => setTotpCodeInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                    placeholder="000000"
+                    autoComplete="one-time-code"
+                    className="vis-input w-full px-3.5 py-3 rounded-xl text-base tracking-[0.35em] text-center font-mono"
+                    autoFocus
+                  />
+                </div>
+              )}
+
+              {authError && (
+                <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/30 text-xs text-red-200 flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+                  <span>{authError}</span>
+                </div>
+              )}
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPendingToken(null);
+                    setAuthError(null);
+                    setAuthStep('credentials');
+                  }}
+                  className="vis-btn-secondary px-4 py-3 rounded-xl text-xs"
+                >
+                  Back
+                </button>
+                <button
+                  type="submit"
+                  disabled={authSubmitting}
+                  className="vis-btn flex-1 py-3 rounded-xl text-sm flex items-center justify-center gap-2 disabled:opacity-50"
+                >
+                  {authSubmitting && <Loader2 className="w-4 h-4 animate-spin" />}
+                  <span>Verify &amp; Unlock</span>
+                </button>
+              </div>
+
+              {hasRecoveryCodes && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthError(null);
+                    setUseRecoveryMode((prev) => !prev);
+                  }}
+                  className="w-full text-center text-xs text-accent font-medium pt-1"
+                >
+                  {useRecoveryMode ? 'Use 6-digit authenticator code instead' : 'Use a single-use recovery code'}
+                </button>
               )}
             </form>
-          ) : (
+          )}
+
+          {authStep === 'authenticated' && (
             <>
-              {/* 1. Server Endpoints */}
+              {/* 1. Active Session & Security Status */}
+              <div className="vis-surface rounded-2xl p-4 space-y-3">
+                <div className="flex items-center justify-between pb-2.5 border-b border-white/[0.08]">
+                  <div className="flex items-center gap-2">
+                    <Clock className="w-4 h-4 text-accent" />
+                    <h3 className="text-sm font-bold text-white">Security &amp; Active Session</h3>
+                  </div>
+                  <span className="text-xs font-semibold text-emerald-400">Owner Verified</span>
+                </div>
+
+                {sessionInfo && (
+                  <div className="grid grid-cols-2 gap-2 text-xs">
+                    <div className="p-2.5 rounded-xl bg-[#1a1a1a]">
+                      <div className="text-neutral-500">Owner Account</div>
+                      <div className="text-white font-semibold mt-0.5 truncate">{sessionInfo.email}</div>
+                    </div>
+                    <div className="p-2.5 rounded-xl bg-[#1a1a1a]">
+                      <div className="text-neutral-500">Session Remaining</div>
+                      <div className="text-accent font-semibold mt-0.5 tabular-nums">
+                        {formatDurationRemaining(sessionInfo.remainingSeconds)} (72h max)
+                      </div>
+                    </div>
+                    <div className="p-2.5 rounded-xl bg-[#1a1a1a]">
+                      <div className="text-neutral-500">Issued</div>
+                      <div className="text-white font-medium mt-0.5">{formatDateTime(sessionInfo.issuedAt)}</div>
+                    </div>
+                    <div className="p-2.5 rounded-xl bg-[#1a1a1a]">
+                      <div className="text-neutral-500">Expires</div>
+                      <div className="text-white font-medium mt-0.5">{formatDateTime(sessionInfo.expiresAt)}</div>
+                    </div>
+                  </div>
+                )}
+
+                {securityInfo && (
+                  <div className="space-y-1.5 text-xs">
+                    <div className="px-3 py-2 rounded-xl bg-[#1a1a1a] flex items-center justify-between">
+                      <span className="text-neutral-300">2FA Authenticator (TOTP)</span>
+                      <span className="text-emerald-400 font-medium">
+                        {securityInfo.totpEnrolled ? 'Enabled (AES-256-GCM)' : 'Not enrolled'}
+                      </span>
+                    </div>
+                    <div className="px-3 py-2 rounded-xl bg-[#1a1a1a] flex items-center justify-between">
+                      <span className="text-neutral-300">Single-Use Recovery Codes</span>
+                      <span className="text-white font-medium tabular-nums">
+                        {securityInfo.remainingRecoveryCodes} / {securityInfo.totalRecoveryCodes} left
+                      </span>
+                    </div>
+                    <div className="px-3 py-2 rounded-xl bg-[#1a1a1a] flex items-center justify-between">
+                      <span className="text-neutral-300">Token Storage</span>
+                      <span className="text-white font-medium">
+                        {isNative ? 'Android Keystore (AES-GCM)' : 'HttpOnly Secure Cookie'}
+                      </span>
+                    </div>
+                    <div className="px-3 py-2 rounded-xl bg-[#1a1a1a] flex items-center justify-between">
+                      <span className="text-neutral-300">State Persistence</span>
+                      <span className="text-neutral-200 font-medium">
+                        {securityInfo.persistenceMode === 'persistent_disk'
+                          ? 'Persistent Disk'
+                          : securityInfo.persistenceMode === 'env_totp_hybrid'
+                          ? 'Env Seeded + Local State'
+                          : 'Local Disk State'}
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                {activeSessions.length > 0 && (
+                  <div className="pt-2 border-t border-white/[0.06] space-y-1.5">
+                    <div className="text-xs font-semibold text-neutral-300">
+                      Active Owner Sessions ({activeSessions.length})
+                    </div>
+                    {activeSessions.map((s) => (
+                      <div
+                        key={s.id}
+                        className="px-3 py-2 rounded-xl bg-[#141414] flex items-center justify-between text-xs gap-2"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-white font-medium truncate">
+                            {s.clientType === 'android' ? 'Android App' : 'Web Browser'}{' '}
+                            {s.isCurrent ? '(Current)' : ''}
+                          </div>
+                          <div className="text-[11px] text-neutral-500">
+                            ID {s.id.slice(0, 8)} • Expires {formatDateTime(s.expiresAt)}
+                          </div>
+                        </div>
+                        <span className="text-neutral-400 tabular-nums shrink-0">
+                          {formatDurationRemaining(s.remainingSeconds)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="flex items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={handleLogout}
+                    className="vis-btn-secondary flex-1 py-2 rounded-xl text-xs text-neutral-200"
+                  >
+                    Log Out Current
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleRevokeAllSessions}
+                    disabled={revokeAllBusy}
+                    className="vis-btn-secondary flex-1 py-2 rounded-xl text-xs text-red-300 disabled:opacity-50"
+                  >
+                    {revokeAllBusy ? 'Revoking...' : 'Revoke All Sessions'}
+                  </button>
+                </div>
+
+                {/* Regenerate Recovery Codes */}
+                <form onSubmit={handleRegenerateRecoveryCodes} className="pt-2 border-t border-white/[0.06] space-y-2">
+                  <div className="text-xs font-semibold text-neutral-300">Regenerate Recovery Codes</div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={6}
+                      value={regenCodeInput}
+                      onChange={(e) => setRegenCodeInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                      placeholder="Current 6-digit TOTP"
+                      className="vis-input flex-1 px-3 py-2 rounded-xl text-xs font-mono"
+                    />
+                    <button
+                      type="submit"
+                      disabled={regenBusy}
+                      className="vis-btn-secondary px-3.5 py-2 rounded-xl text-xs text-accent disabled:opacity-50"
+                    >
+                      {regenBusy ? 'Working...' : 'Regenerate'}
+                    </button>
+                  </div>
+                  {regenError && <div className="text-xs text-red-400">{regenError}</div>}
+                  {newlyGeneratedCodes.length > 0 && (
+                    <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/25 space-y-2">
+                      <div className="text-xs font-semibold text-emerald-300">
+                        New Single-Use Recovery Codes (save now)
+                      </div>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {newlyGeneratedCodes.map((c) => (
+                          <div key={c} className="px-2 py-1 rounded bg-black/70 text-[11px] font-mono text-white text-center select-all">
+                            {c}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </form>
+              </div>
+
+              {/* 2. Server Endpoints */}
               <div className="vis-surface rounded-2xl p-4 space-y-3.5">
                 <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-white/[0.08]">
                   <div className="flex items-center gap-2">
@@ -638,17 +1448,35 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
                 </div>
               </div>
 
-              {/* 2. Keep-Alive Telemetry */}
+              {/* 3. Download Engine & Keep-Alive Monitoring */}
               <div className="vis-surface rounded-2xl p-4 space-y-3">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
                     <Activity className="w-4 h-4 text-accent" />
-                    <h3 className="text-sm font-bold text-white">Server Keep-Alive</h3>
+                    <h3 className="text-sm font-bold text-white">Download Engine &amp; Keep-Alive</h3>
                   </div>
                   <span className={`text-xs font-medium ${keepAliveStatus.isRunning ? 'text-emerald-400' : 'text-neutral-400'}`}>
                     {keepAliveStatus.isRunning ? 'Running' : 'Stopped'}
                   </span>
                 </div>
+
+                {serverDiagnostics && (
+                  <div className="grid grid-cols-2 gap-2 text-xs">
+                    <div className="p-2.5 rounded-xl bg-[#1a1a1a]">
+                      <div className="text-neutral-500">Extractor (yt-dlp)</div>
+                      <div className={`font-semibold mt-0.5 ${serverDiagnostics.ytdlpReady ? 'text-emerald-400' : 'text-amber-400'}`}>
+                        {serverDiagnostics.ytdlpReady ? 'Ready' : 'Binary Missing'}
+                      </div>
+                    </div>
+                    <div className="p-2.5 rounded-xl bg-[#1a1a1a]">
+                      <div className="text-neutral-500">Backend Uptime</div>
+                      <div className="text-white font-semibold mt-0.5 tabular-nums">
+                        {Math.floor(serverDiagnostics.uptimeSeconds / 60)}m ({serverDiagnostics.nodeVersion})
+                      </div>
+                    </div>
+                  </div>
+                )}
+
                 <div className="grid grid-cols-2 gap-2 text-xs">
                   <div className="p-2.5 rounded-xl bg-[#1a1a1a]">
                     <div className="text-neutral-500">Last ping</div>
@@ -677,7 +1505,7 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
                 </div>
               </div>
 
-              {/* 3. Server Speed Test */}
+              {/* 4. Server Speed Test */}
               <div className="vis-surface rounded-2xl p-4 space-y-3">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
@@ -740,7 +1568,7 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
                 )}
               </div>
 
-              {/* 4. System Diagnostics (7/7) */}
+              {/* 5. System Diagnostics (7/7) */}
               <div className="vis-surface rounded-2xl p-4 space-y-3">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
@@ -781,24 +1609,24 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
                 </div>
               </div>
 
-              {/* 5. Technical Specs & Logs */}
+              {/* 6. Build Info & Logs */}
               <div className="vis-surface rounded-2xl p-4 space-y-3">
                 <div className="flex items-center gap-2">
                   <Info className="w-4 h-4 text-accent" />
-                  <h3 className="text-sm font-bold text-white">Technical Build &amp; Logs</h3>
+                  <h3 className="text-sm font-bold text-white">App Version &amp; Logs</h3>
                 </div>
                 <div className="text-xs space-y-1.5 text-neutral-400">
+                  <div className="flex justify-between">
+                    <span>App Identity</span>
+                    <span className="text-white">OmniDrop (com.omnidrop.app)</span>
+                  </div>
                   <div className="flex justify-between">
                     <span>Version</span>
                     <span className="text-white tabular-nums">v1.0.{appVersion.versionCode} ({appVersion.versionName})</span>
                   </div>
                   <div className="flex justify-between">
                     <span>Runtime</span>
-                    <span className="text-white">Capacitor 6 + Native Kotlin</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span>Core Plugins</span>
-                    <span className="text-white">VideoDownloaderPlugin.kt</span>
+                    <span className="text-white">Capacitor + Native Kotlin</span>
                   </div>
                 </div>
 

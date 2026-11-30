@@ -57,6 +57,13 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import org.json.JSONArray
 import org.json.JSONObject
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 
 @CapacitorPlugin(name = "VideoDownloader")
 class VideoDownloaderPlugin : Plugin() {
@@ -82,6 +89,10 @@ class VideoDownloaderPlugin : Plugin() {
         const val PREF_ACTIVE_SERVER = "active_server_role"
         const val PREF_ACTIVE_SERVER_AT = "active_server_set_at"
         const val STICKY_BACKUP_WINDOW_MS = 600_000L
+
+        private const val DEV_SECURE_PREFS_NAME = "omnidrop_dev_secure"
+        private const val DEV_SECURE_TOKEN_KEY = "dev_session_enc_v1"
+        private const val DEV_KEYSTORE_ALIAS = "omnidrop_dev_session_aes_key"
 
         const val REQUEST_CODE_DELETE = 7101
         const val REQUEST_CODE_RENAME = 7102
@@ -4822,6 +4833,91 @@ class VideoDownloaderPlugin : Plugin() {
                 call.reject(t.message ?: "Speed test failed")
             }
         }.start()
+    }
+
+    private fun getOrCreateDevKeystoreKey(): SecretKey {
+        val keyStore = KeyStore.getInstance("AndroidKeyStore")
+        keyStore.load(null)
+        val existing = keyStore.getKey(DEV_KEYSTORE_ALIAS, null) as? SecretKey
+        if (existing != null) return existing
+
+        val keyGenerator = KeyGenerator.getInstance(
+            KeyProperties.KEY_ALGORITHM_AES,
+            "AndroidKeyStore"
+        )
+        val spec = KeyGenParameterSpec.Builder(
+            DEV_KEYSTORE_ALIAS,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .setRandomizedEncryptionRequired(true)
+            .build()
+        keyGenerator.init(spec)
+        return keyGenerator.generateKey()
+    }
+
+    @PluginMethod
+    fun saveDevSessionToken(call: PluginCall) {
+        val token = call.getString("token")?.trim() ?: ""
+        if (token.isBlank()) {
+            call.reject("Token is required")
+            return
+        }
+        try {
+            val key = getOrCreateDevKeystoreKey()
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, key)
+            val iv = cipher.iv
+            val encryptedBytes = cipher.doFinal(token.toByteArray(Charsets.UTF_8))
+            val payload = Base64.encodeToString(iv, Base64.NO_WRAP) + ":" +
+                Base64.encodeToString(encryptedBytes, Base64.NO_WRAP)
+
+            val prefs = context.getSharedPreferences(DEV_SECURE_PREFS_NAME, Context.MODE_PRIVATE)
+            prefs.edit().putString(DEV_SECURE_TOKEN_KEY, payload).apply()
+            call.resolve(JSObject().apply { this.put("saved", true) })
+        } catch (t: Throwable) {
+            call.reject("Failed to store session in Android Keystore: ${t.message}")
+        }
+    }
+
+    @PluginMethod
+    fun getDevSessionToken(call: PluginCall) {
+        try {
+            val prefs = context.getSharedPreferences(DEV_SECURE_PREFS_NAME, Context.MODE_PRIVATE)
+            val payload = prefs.getString(DEV_SECURE_TOKEN_KEY, null)
+            if (payload.isNullOrBlank() || !payload.contains(":")) {
+                call.resolve(JSObject().apply { this.put("token", JSONObject.NULL) })
+                return
+            }
+            val parts = payload.split(":", limit = 2)
+            val iv = Base64.decode(parts[0], Base64.NO_WRAP)
+            val cipherBytes = Base64.decode(parts[1], Base64.NO_WRAP)
+
+            val key = getOrCreateDevKeystoreKey()
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+            val plain = String(cipher.doFinal(cipherBytes), Charsets.UTF_8)
+            call.resolve(JSObject().apply { this.put("token", plain) })
+        } catch (_: Throwable) {
+            try {
+                context.getSharedPreferences(DEV_SECURE_PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit().remove(DEV_SECURE_TOKEN_KEY).apply()
+            } catch (_: Throwable) {}
+            call.resolve(JSObject().apply { this.put("token", JSONObject.NULL) })
+        }
+    }
+
+    @PluginMethod
+    fun clearDevSessionToken(call: PluginCall) {
+        try {
+            context.getSharedPreferences(DEV_SECURE_PREFS_NAME, Context.MODE_PRIVATE)
+                .edit().remove(DEV_SECURE_TOKEN_KEY).apply()
+            call.resolve(JSObject().apply { this.put("cleared", true) })
+        } catch (t: Throwable) {
+            call.reject("Failed to clear session token: ${t.message}")
+        }
     }
 }
 
