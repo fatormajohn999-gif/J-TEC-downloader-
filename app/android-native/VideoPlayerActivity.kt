@@ -8,15 +8,17 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.content.SharedPreferences
-import android.content.pm.ActivityInfo
 import android.content.res.ColorStateList
 import android.content.res.Configuration
-import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorFilter
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.ClipDrawable
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.Icon
 import android.graphics.drawable.LayerDrawable
@@ -29,7 +31,6 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import android.text.TextUtils
-import android.util.Base64
 import android.util.Rational
 import android.util.TypedValue
 import android.view.GestureDetector
@@ -40,7 +41,7 @@ import android.view.ViewConfiguration
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
-import android.view.animation.AlphaAnimation
+import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -55,23 +56,18 @@ import java.io.StringWriter
 import java.util.Date
 import java.util.HashSet
 import java.util.Locale
-import org.json.JSONArray
-import org.json.JSONObject
 
 /**
- * Modern In-App Hardware Video Player.
- * Built with pure Android SDK (VideoView + Canvas/Drawables).
+ * OmniDrop Fullscreen Android Video Player.
+ * Built with pure Android SDK (VideoView + custom vector Drawables).
  * Features:
- * - Playlist support: seamlessly browse filtered library clips.
- * - Previous (⏮) and Next (⏭) mechanical keys cycling playlist.
- * - Custom navy/cyan seekbar and round cyan/white thumb.
- * - Center-crop FIT / FILL scaling.
- * - Left vertical drag brightness & right vertical drag volume HUD.
- * - Swipe left/right gestures for next/previous video with smooth slide animations.
- * - Flash HUD banner ("X / Y - Title") and thumbnail placeholder during loading.
- * - Autoplay & Repeat modes: OFF, ONE, ALL with cycling mechanical button & LED indicator.
- * - Auto-rotation from video aspect ratio + manual orientation lock.
- * - Persistent per-video playback resumption saved in SharedPreferences.
+ * - Clean fullscreen immersive playback with native Android auto-rotation.
+ * - Single tap toggles playback controls; auto-hides after 3s during playback.
+ * - Double-tap left/right halves to rewind/forward 10 seconds with animated feedback.
+ * - Center play/pause button and conditional previous/next buttons for playlists.
+ * - Smooth bottom seekbar with elapsed time, total duration, and scrub preview.
+ * - Left/right vertical drag for brightness & volume, horizontal swipe for playlist navigation.
+ * - Persistent per-video playback position, favorites, and audio extraction preserved.
  */
 class VideoPlayerActivity : Activity() {
 
@@ -81,9 +77,10 @@ class VideoPlayerActivity : Activity() {
         private const val PREFS_PLAYBACK = "omnidrop_playback_positions"
         private const val PREFS_PLAYER_UI = "omnidrop_player_prefs"
         private const val KEY_SWIPE_HINT_SHOWN = "swipe_hint_shown"
+        private const val ACCENT_HEX = "#FF5722"
+        private const val CONTROLS_HIDE_DELAY_MS = 3000L
 
         private val sharedPlaylist = ArrayList<PlaylistItem>()
-        var sessionFillMode: Boolean = false
 
         fun setPlaylist(items: List<PlaylistItem>) {
             sharedPlaylist.clear()
@@ -96,12 +93,12 @@ class VideoPlayerActivity : Activity() {
 
         fun recordCrash(context: Context, t: Throwable) {
             try {
-                val file = java.io.File(context.filesDir, "last_crash.txt")
-                val sw = java.io.StringWriter()
-                val pw = java.io.PrintWriter(sw)
+                val file = File(context.filesDir, "last_crash.txt")
+                val sw = StringWriter()
+                val pw = PrintWriter(sw)
                 t.printStackTrace(pw)
                 val stackTrace = sw.toString()
-                val content = "TIMESTAMP: ${java.util.Date()}\nCOMPONENT: VideoPlayerActivity\nERROR: ${t.javaClass.name}: ${t.message}\n\n$stackTrace\n"
+                val content = "TIMESTAMP: ${Date()}\nCOMPONENT: VideoPlayerActivity\nERROR: ${t.javaClass.name}: ${t.message}\n\n$stackTrace\n"
                 file.writeText(content, Charsets.UTF_8)
             } catch (_: Exception) {}
         }
@@ -122,48 +119,51 @@ class VideoPlayerActivity : Activity() {
     private val pipActionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == ACTION_PIP_PLAY_PAUSE) {
-                togglePlayback()
+                togglePlayback(showCenterFlash = false)
                 updatePipActions()
             }
         }
     }
 
+    // Root & Video Layers
     private lateinit var rootContainer: FrameLayout
     private lateinit var videoContentContainer: FrameLayout
     private lateinit var videoView: VideoView
     private lateinit var thumbnailImageView: ImageView
+    private lateinit var touchOverlay: View
+    private lateinit var loadingSpinner: ProgressBar
+
+    // Controls Overlay (HUD)
     private lateinit var hudOverlay: FrameLayout
     private lateinit var topBarLayout: LinearLayout
     private lateinit var bottomBarLayout: LinearLayout
+    private lateinit var centerControlsRow: LinearLayout
 
     private lateinit var titleTextView: TextView
     private lateinit var playlistCounterTextView: TextView
-    private lateinit var favoriteStarButton: TextView
-    private lateinit var prevVideoBtn: TextView
-    private lateinit var nextVideoBtn: TextView
-    private lateinit var playPauseButton: TextView
-    private lateinit var skipBackwardButton: TextView
-    private lateinit var skipForwardButton: TextView
+    private lateinit var favoriteStarButton: ImageView
+    private lateinit var audioExtractBtn: ImageView
+    private lateinit var prevVideoBtn: ImageView
+    private lateinit var nextVideoBtn: ImageView
+    private lateinit var playPauseButton: ImageView
     private lateinit var currentTimeTextView: TextView
     private lateinit var totalTimeTextView: TextView
     private lateinit var seekBar: SeekBar
     private lateinit var seekTooltipTextView: TextView
-    private lateinit var fitFillButton: TextView
-    private lateinit var speedButton: TextView
-    private lateinit var rotateButton: TextView
-    private lateinit var repeatButton: LinearLayout
-    private lateinit var repeatLabelTextView: TextView
-    private lateinit var repeatLedView: View
 
-    // Feedback overlays for gestures & cues
-    private lateinit var leftRippleView: TextView
-    private lateinit var rightRippleView: TextView
-    private lateinit var centerFlashView: TextView
-    private lateinit var titleFlashBannerView: TextView
+    // Skip & Gesture Feedback Overlays
+    private lateinit var leftSkipFeedback: LinearLayout
+    private lateinit var leftSkipArrowView: TextView
+    private lateinit var leftSkipLabelView: TextView
+    private lateinit var rightSkipFeedback: LinearLayout
+    private lateinit var rightSkipArrowView: TextView
+    private lateinit var rightSkipLabelView: TextView
+    private lateinit var centerFlashView: ImageView
+    private lateinit var toastBannerView: TextView
     private lateinit var swipeHintOverlay: LinearLayout
     private lateinit var errorOverlay: LinearLayout
 
-    // Brightness and Volume Robotic HUD
+    // Brightness and Volume Gesture HUD
     private lateinit var gestureHudCard: LinearLayout
     private lateinit var gestureHudIcon: TextView
     private lateinit var gestureHudValue: TextView
@@ -178,24 +178,19 @@ class VideoPlayerActivity : Activity() {
     private var initialBrightness: Float = 0.5f
     private var initialVolume: Int = 0
 
-    private val hideGestureHudRunnable = Runnable {
-        try {
-            gestureHudCard.animate().alpha(0f).setDuration(250).withEndAction {
-                try { gestureHudCard.visibility = View.GONE } catch (_: Throwable) {}
-            }.start()
-        } catch (_: Throwable) {}
-    }
+    // Double-tap chaining state (prevents single-tap conflict during rapid seeks)
+    private var lastDoubleTapSkipTime = 0L
+    private var lastDoubleTapSide = 0 // -1 left, 1 right, 0 none
+    private var accumulatedSkipSeconds = 0
+    private var suppressNextSingleTapConfirmed = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var mediaPlayer: MediaPlayer? = null
     private var isControlsVisible = true
     private var isUserTrackingSeek = false
-    private var isOrientationLockedByUser = false
-    private var currentSpeedIndex = 1 // 1.0x by default
-    private val speedOptions = floatArrayOf(0.5f, 1.0f, 1.5f, 2.0f)
-    private val speedLabels = arrayOf("0.5x", "1.0x", "1.5x", "2.0x")
+    private var defaultSpeedFactor = 1.0f
 
-    // Repeat modes: "off", "one", "all"
+    // Settings-driven behavior
     private var currentRepeatMode = "off"
     private var autoPlayNext = true
     private var resumePlaybackEnabled = true
@@ -205,7 +200,7 @@ class VideoPlayerActivity : Activity() {
     private var hideInRecentsEnabled = false
     private var consecutiveLoadFailures = 0
 
-    // Safe playback and video sizing state
+    // Safe playback state
     @Volatile private var playerReady = false
     private var videoW = 0
     private var videoH = 0
@@ -218,10 +213,42 @@ class VideoPlayerActivity : Activity() {
         try { hideControls() } catch (_: Throwable) {}
     }
 
-    private val hideTitleFlashRunnable = Runnable {
+    private val hideLeftSkipRunnable = Runnable {
         try {
-            titleFlashBannerView.animate().alpha(0f).setDuration(300).withEndAction {
-                try { titleFlashBannerView.visibility = View.GONE } catch (_: Throwable) {}
+            leftSkipFeedback.animate()
+                .alpha(0f)
+                .setDuration(220)
+                .withEndAction { leftSkipFeedback.visibility = View.GONE }
+                .start()
+            accumulatedSkipSeconds = 0
+            lastDoubleTapSide = 0
+        } catch (_: Throwable) {}
+    }
+
+    private val hideRightSkipRunnable = Runnable {
+        try {
+            rightSkipFeedback.animate()
+                .alpha(0f)
+                .setDuration(220)
+                .withEndAction { rightSkipFeedback.visibility = View.GONE }
+                .start()
+            accumulatedSkipSeconds = 0
+            lastDoubleTapSide = 0
+        } catch (_: Throwable) {}
+    }
+
+    private val hideToastBannerRunnable = Runnable {
+        try {
+            toastBannerView.animate().alpha(0f).setDuration(240).withEndAction {
+                try { toastBannerView.visibility = View.GONE } catch (_: Throwable) {}
+            }.start()
+        } catch (_: Throwable) {}
+    }
+
+    private val hideGestureHudRunnable = Runnable {
+        try {
+            gestureHudCard.animate().alpha(0f).setDuration(220).withEndAction {
+                try { gestureHudCard.visibility = View.GONE } catch (_: Throwable) {}
             }.start()
         } catch (_: Throwable) {}
     }
@@ -250,7 +277,7 @@ class VideoPlayerActivity : Activity() {
             }
             try {
                 if (!isFinishing && !isDestroyed) {
-                    mainHandler.postDelayed(this, 300)
+                    mainHandler.postDelayed(this, 150)
                 }
             } catch (_: Throwable) {}
         }
@@ -267,19 +294,19 @@ class VideoPlayerActivity : Activity() {
             audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
             touchSlop = ViewConfiguration.get(this).scaledTouchSlop
 
+            configureFullscreenWindow()
             parseIntentData()
-            loadNativeSettings(applyInitialPlaybackDefaults = (savedInstanceState == null))
+            loadNativeSettings()
             applyWindowFlagsFromSettings()
 
             if (savedInstanceState != null) {
-                currentSpeedIndex = savedInstanceState.getInt("saved_speed", currentSpeedIndex)
-                isOrientationLockedByUser = savedInstanceState.getBoolean("orient_locked", false)
                 currentIndex = savedInstanceState.getInt("saved_index", currentIndex)
                 currentRepeatMode = savedInstanceState.getString("saved_repeat", currentRepeatMode) ?: "off"
             }
 
             buildPlayerUI()
             setupGestures()
+            hideSystemUI()
 
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -294,7 +321,7 @@ class VideoPlayerActivity : Activity() {
             checkAndShowSwipeHint()
         } catch (t: Throwable) {
             recordCrash(this, t)
-            android.widget.Toast.makeText(this, "Could not open the player", android.widget.Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Could not open video player", Toast.LENGTH_SHORT).show()
             finish()
         }
     }
@@ -310,6 +337,25 @@ class VideoPlayerActivity : Activity() {
             parseIntentData()
             loadVideoAtCurrentIndex(animate = false, slideLeft = true)
         }
+    }
+
+    private fun configureFullscreenWindow() {
+        try {
+            window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+            window.statusBarColor = Color.TRANSPARENT
+            window.navigationBarColor = Color.TRANSPARENT
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val lp = window.attributes
+                lp.layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                window.attributes = lp
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                window.setDecorFitsSystemWindows(false)
+            }
+        } catch (_: Throwable) {}
     }
 
     private fun parseIntentData() {
@@ -345,7 +391,7 @@ class VideoPlayerActivity : Activity() {
         }
     }
 
-    private fun loadNativeSettings(applyInitialPlaybackDefaults: Boolean = false) {
+    private fun loadNativeSettings() {
         val prefs = getSharedPreferences(VideoDownloaderPlugin.PREFS_NAME, Context.MODE_PRIVATE)
         autoPlayNext = prefs.getBoolean("auto_play_next", true)
         currentRepeatMode = prefs.getString("repeat_mode", "off") ?: "off"
@@ -354,18 +400,7 @@ class VideoPlayerActivity : Activity() {
         autoPipEnabled = prefs.getBoolean("player_auto_pip", true)
         gesturesEnabled = prefs.getBoolean("player_brightness_volume_gestures", true)
         hideInRecentsEnabled = prefs.getBoolean("privacy_hide_recents", false)
-
-        if (applyInitialPlaybackDefaults) {
-            val defaultSpeed = prefs.getFloat("player_default_speed", 1.0f)
-            currentSpeedIndex = when {
-                defaultSpeed <= 0.6f -> 0
-                defaultSpeed <= 1.1f -> 1
-                defaultSpeed <= 1.6f -> 2
-                else -> 3
-            }
-            val defaultFit = prefs.getString("player_default_fit_mode", "fit") ?: "fit"
-            sessionFillMode = defaultFit.equals("fill", ignoreCase = true)
-        }
+        defaultSpeedFactor = prefs.getFloat("player_default_speed", 1.0f).coerceIn(0.5f, 2.0f)
     }
 
     private fun applyWindowFlagsFromSettings() {
@@ -396,29 +431,21 @@ class VideoPlayerActivity : Activity() {
             if (isFinishing || isDestroyed || !playerReady) return
             val vw = videoW
             val vh = videoH
-            if (vw <= 0 || vh <= 0) return
-
             val cw = rootContainer.width
             val ch = rootContainer.height
-            if (cw <= 0 || ch <= 0) return
+            if (vw <= 0 || vh <= 0 || cw <= 0 || ch <= 0) return
+
+            val videoAspect = vw.toFloat() / vh.toFloat()
+            val containerAspect = cw.toFloat() / ch.toFloat()
 
             val targetWidth: Int
             val targetHeight: Int
-
-            if (!sessionFillMode) {
-                targetWidth = FrameLayout.LayoutParams.MATCH_PARENT
-                targetHeight = FrameLayout.LayoutParams.MATCH_PARENT
+            if (videoAspect > containerAspect) {
+                targetWidth = cw
+                targetHeight = (cw / videoAspect).toInt().coerceAtLeast(1)
             } else {
-                val videoAspect = vw.toFloat() / vh.toFloat()
-                val containerAspect = cw.toFloat() / ch.toFloat()
-
-                if (videoAspect > containerAspect) {
-                    targetHeight = ch
-                    targetWidth = (ch * videoAspect).toInt()
-                } else {
-                    targetWidth = cw
-                    targetHeight = (cw / videoAspect).toInt()
-                }
+                targetHeight = ch
+                targetWidth = (ch * videoAspect).toInt().coerceAtLeast(1)
             }
 
             val curLp = videoView.layoutParams as? FrameLayout.LayoutParams
@@ -426,10 +453,9 @@ class VideoPlayerActivity : Activity() {
                 videoView.post {
                     try {
                         if (isFinishing || isDestroyed || !playerReady) return@post
-                        val lp = FrameLayout.LayoutParams(targetWidth, targetHeight).apply {
+                        videoView.layoutParams = FrameLayout.LayoutParams(targetWidth, targetHeight).apply {
                             this.gravity = Gravity.CENTER
                         }
-                        videoView.layoutParams = lp
                     } catch (t: Throwable) {
                         recordCrash(this, t)
                     }
@@ -445,48 +471,41 @@ class VideoPlayerActivity : Activity() {
             this.setBackgroundColor(Color.BLACK)
         }
         rootContainer.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
-            try {
-                if (!playerReady) return@addOnLayoutChangeListener
-                if (left != oldLeft || top != oldTop || right != oldRight || bottom != oldBottom) {
-                    applyVideoSizing()
-                }
-            } catch (t: Throwable) {
-                recordCrash(this, t)
+            if (!playerReady) return@addOnLayoutChangeListener
+            if (left != oldLeft || top != oldTop || right != oldRight || bottom != oldBottom) {
+                applyVideoSizing()
             }
         }
 
-        // 1. Video Container (VideoView + Thumbnail placeholder for smooth slide animations)
+        // 1. Video Container (VideoView + Thumbnail placeholder)
         videoContentContainer = FrameLayout(this).apply {
             this.clipChildren = true
             this.clipToPadding = true
-            val lp = FrameLayout.LayoutParams(
+            this.layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             ).apply {
                 this.gravity = Gravity.CENTER
             }
-            this.layoutParams = lp
         }
 
         videoView = VideoView(this).apply {
-            val lp = FrameLayout.LayoutParams(
+            this.layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             ).apply {
                 this.gravity = Gravity.CENTER
             }
-            this.layoutParams = lp
         }
         videoContentContainer.addView(videoView)
 
         thumbnailImageView = ImageView(this).apply {
-            val lp = FrameLayout.LayoutParams(
+            this.layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             ).apply {
                 this.gravity = Gravity.CENTER
             }
-            this.layoutParams = lp
             this.scaleType = ImageView.ScaleType.FIT_CENTER
             this.visibility = View.GONE
         }
@@ -494,273 +513,594 @@ class VideoPlayerActivity : Activity() {
 
         rootContainer.addView(videoContentContainer)
 
-        // 2. Gesture touch overlay
-        val touchOverlay = View(this).apply {
+        // 2. Buffering / Loading Spinner
+        loadingSpinner = ProgressBar(this).apply {
+            this.isIndeterminate = true
+            this.indeterminateTintList = ColorStateList.valueOf(Color.parseColor(ACCENT_HEX))
+            this.visibility = View.GONE
+            val size = dp(44)
+            this.layoutParams = FrameLayout.LayoutParams(size, size).apply {
+                this.gravity = Gravity.CENTER
+            }
+        }
+        rootContainer.addView(loadingSpinner)
+
+        // 3. Dedicated Touch & Gesture Surface (receives taps and swipes when not handled by visible HUD buttons)
+        touchOverlay = View(this).apply {
             this.layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
+            this.isClickable = true
+            this.isFocusable = false
         }
         rootContainer.addView(touchOverlay)
 
-        // 3. Gesture feedback indicators (ripples + center flash + title flash + swipe hint)
+        // 4. Gesture Visual Feedback Overlays (Double-tap -10s/+10s, center flash, brightness/volume HUD)
         buildGestureOverlays()
 
-        // 4. Modern HUD Overlay (Top bar + Bottom bar)
+        // 5. Fullscreen Controls HUD (Top bar + Center transport + Bottom seekbar)
         hudOverlay = FrameLayout(this).apply {
             this.layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
+            this.isClickable = false
+            this.isFocusable = false
         }
 
         buildTopBar()
+        buildCenterTransport()
         buildBottomBar()
+
+        // Respect notch / cutout and navigation gesture insets cleanly without resizing video
+        hudOverlay.setOnApplyWindowInsetsListener { _, insets ->
+            try {
+                val topInset: Int
+                val bottomInset: Int
+                val leftInset: Int
+                val rightInset: Int
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val sys = insets.getInsetsIgnoringVisibility(
+                        WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
+                    )
+                    topInset = sys.top
+                    bottomInset = sys.bottom
+                    leftInset = sys.left
+                    rightInset = sys.right
+                } else {
+                    @Suppress("DEPRECATION")
+                    topInset = insets.systemWindowInsetTop
+                    @Suppress("DEPRECATION")
+                    bottomInset = insets.systemWindowInsetBottom
+                    @Suppress("DEPRECATION")
+                    leftInset = insets.systemWindowInsetLeft
+                    @Suppress("DEPRECATION")
+                    rightInset = insets.systemWindowInsetRight
+                }
+
+                topBarLayout.setPadding(
+                    dp(12) + leftInset,
+                    dp(12) + topInset,
+                    dp(12) + rightInset,
+                    dp(20)
+                )
+                bottomBarLayout.setPadding(
+                    dp(16) + leftInset,
+                    dp(20),
+                    dp(16) + rightInset,
+                    dp(16) + bottomInset
+                )
+            } catch (_: Throwable) {}
+            insets
+        }
 
         rootContainer.addView(hudOverlay)
 
+        // 6. Error Fallback Overlay
         buildErrorOverlay()
         rootContainer.addView(errorOverlay)
 
         setContentView(rootContainer)
-
-        scheduleControlsAutoHide()
+        updatePlaylistControlsVisibility()
     }
 
-    private fun buildErrorOverlay() {
-        errorOverlay = LinearLayout(this).apply {
-            this.orientation = LinearLayout.VERTICAL
-            this.gravity = Gravity.CENTER
-            this.setPadding(dp(28), dp(28), dp(28), dp(28))
-            this.setBackgroundColor(Color.parseColor("#F2080B10"))
-            this.visibility = View.GONE
-            val lp = FrameLayout.LayoutParams(
+    private fun buildTopBar() {
+        topBarLayout = LinearLayout(this).apply {
+            this.orientation = LinearLayout.HORIZONTAL
+            this.gravity = Gravity.CENTER_VERTICAL
+            this.setPadding(dp(12), dp(16), dp(12), dp(20))
+            this.isClickable = true
+            this.background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(Color.parseColor("#BF000000"), Color.TRANSPARENT)
+            )
+            this.layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
+                FrameLayout.LayoutParams.WRAP_CONTENT
             ).apply {
-                this.gravity = Gravity.CENTER
+                this.gravity = Gravity.TOP
+            }
+        }
+
+        // Back button (clean crisp vector arrow)
+        val backBtn = ImageView(this).apply {
+            this.setImageDrawable(createBackArrowDrawable(Color.WHITE))
+            this.scaleType = ImageView.ScaleType.CENTER
+            this.contentDescription = "Back"
+            this.background = createCircleTapDrawable()
+            val lp = LinearLayout.LayoutParams(dp(44), dp(44)).apply {
+                this.rightMargin = dp(8)
             }
             this.layoutParams = lp
-        }
-
-        val errIcon = TextView(this).apply {
-            this.text = "⚠"
-            this.setTextColor(Color.parseColor("#EF4444"))
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 36f)
-            this.gravity = Gravity.CENTER
-        }
-        errorOverlay.addView(errIcon)
-
-        val errTitle = TextView(this).apply {
-            this.text = "CANNOT PLAY MEDIA"
-            this.setTextColor(Color.parseColor("#EF4444"))
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            this.typeface = Typeface.MONOSPACE
-            this.gravity = Gravity.CENTER
-            this.setPadding(dp(0), dp(10), dp(0), dp(8))
-        }
-        errorOverlay.addView(errTitle)
-
-        val errDesc = TextView(this).apply {
-            this.text = "Can't play this file. It may have been moved or deleted, or the app has no access to it"
-            this.setTextColor(Color.parseColor("#F1F5F9"))
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            this.typeface = Typeface.MONOSPACE
-            this.gravity = Gravity.CENTER
-            this.setPadding(dp(16), dp(0), dp(16), dp(24))
-        }
-        errorOverlay.addView(errDesc)
-
-        val backBtn = TextView(this).apply {
-            this.text = "‹ BACK TO LIBRARY"
-            this.setTextColor(Color.parseColor("#00F0FF"))
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            this.typeface = Typeface.MONOSPACE
-            this.gravity = Gravity.CENTER
-            this.setPadding(dp(20), dp(10), dp(20), dp(10))
-            this.background = createMechanicalButtonBackground(false)
             this.setOnClickListener {
                 finish()
             }
         }
-        errorOverlay.addView(backBtn)
+        topBarLayout.addView(backBtn)
+
+        // Video Title (clean sans-serif)
+        titleTextView = TextView(this).apply {
+            this.text = currentVideoTitle
+            this.setTextColor(Color.WHITE)
+            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            this.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            this.setSingleLine(true)
+            this.ellipsize = TextUtils.TruncateAt.END
+            this.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        topBarLayout.addView(titleTextView)
+
+        // Playlist Position text (shown ONLY when playlist.size > 1, unboxed)
+        playlistCounterTextView = TextView(this).apply {
+            this.text = "${currentIndex + 1} / ${playlist.size}"
+            this.setTextColor(Color.parseColor("#B3FFFFFF"))
+            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            this.typeface = Typeface.SANS_SERIF
+            this.fontFeatureSettings = "tnum"
+            this.gravity = Gravity.CENTER
+            this.visibility = if (playlist.size > 1) View.VISIBLE else View.GONE
+            this.layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                this.leftMargin = dp(10)
+            }
+        }
+        topBarLayout.addView(playlistCounterTextView)
+
+        // Favorite toggle icon (clean unboxed 44dp)
+        favoriteStarButton = ImageView(this).apply {
+            this.scaleType = ImageView.ScaleType.CENTER
+            this.contentDescription = "Favorite"
+            this.background = createCircleTapDrawable()
+            this.layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply {
+                this.leftMargin = dp(4)
+            }
+            this.setOnClickListener {
+                resetAutoHideTimer()
+                toggleCurrentFavorite()
+            }
+        }
+        updateFavoriteStarUI()
+        topBarLayout.addView(favoriteStarButton)
+
+        // Extract Audio icon button (clean unboxed 44dp)
+        audioExtractBtn = ImageView(this).apply {
+            this.setImageDrawable(createMusicNoteDrawable(Color.WHITE))
+            this.scaleType = ImageView.ScaleType.CENTER
+            this.contentDescription = "Extract audio"
+            this.background = createCircleTapDrawable()
+            this.layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+            this.setOnClickListener {
+                resetAutoHideTimer()
+                triggerAudioExtraction()
+            }
+        }
+        topBarLayout.addView(audioExtractBtn)
+
+        hudOverlay.addView(topBarLayout)
+    }
+
+    private fun buildCenterTransport() {
+        centerControlsRow = LinearLayout(this).apply {
+            this.orientation = LinearLayout.HORIZONTAL
+            this.gravity = Gravity.CENTER
+            this.layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                this.gravity = Gravity.CENTER
+            }
+        }
+
+        // Previous Button (shown ONLY when playlist.size > 1)
+        prevVideoBtn = ImageView(this).apply {
+            this.setImageDrawable(createSkipTrackDrawable(isNext = false, color = Color.WHITE))
+            this.scaleType = ImageView.ScaleType.CENTER
+            this.contentDescription = "Previous video"
+            this.background = GradientDrawable().apply {
+                this.shape = GradientDrawable.OVAL
+                this.setColor(Color.parseColor("#80000000"))
+            }
+            this.layoutParams = LinearLayout.LayoutParams(dp(48), dp(48)).apply {
+                this.rightMargin = dp(28)
+            }
+            this.setOnClickListener {
+                resetAutoHideTimer()
+                playPreviousVideo(userInitiated = true)
+            }
+        }
+        centerControlsRow.addView(prevVideoBtn)
+
+        // Center Play / Pause Button
+        playPauseButton = ImageView(this).apply {
+            this.setImageDrawable(createPauseDrawable(Color.WHITE))
+            this.scaleType = ImageView.ScaleType.CENTER
+            this.contentDescription = "Play or pause"
+            this.background = GradientDrawable().apply {
+                this.shape = GradientDrawable.OVAL
+                this.setColor(Color.parseColor("#99000000"))
+            }
+            this.layoutParams = LinearLayout.LayoutParams(dp(64), dp(64))
+            this.setOnClickListener {
+                if (!playerReady) return@setOnClickListener
+                togglePlayback(showCenterFlash = false)
+            }
+        }
+        centerControlsRow.addView(playPauseButton)
+
+        // Next Button (shown ONLY when playlist.size > 1)
+        nextVideoBtn = ImageView(this).apply {
+            this.setImageDrawable(createSkipTrackDrawable(isNext = true, color = Color.WHITE))
+            this.scaleType = ImageView.ScaleType.CENTER
+            this.contentDescription = "Next video"
+            this.background = GradientDrawable().apply {
+                this.shape = GradientDrawable.OVAL
+                this.setColor(Color.parseColor("#80000000"))
+            }
+            this.layoutParams = LinearLayout.LayoutParams(dp(48), dp(48)).apply {
+                this.leftMargin = dp(28)
+            }
+            this.setOnClickListener {
+                resetAutoHideTimer()
+                playNextVideo(userInitiated = true)
+            }
+        }
+        centerControlsRow.addView(nextVideoBtn)
+
+        hudOverlay.addView(centerControlsRow)
+    }
+
+    private fun updatePlaylistControlsVisibility() {
+        val hasPlaylist = playlist.size > 1
+        if (::prevVideoBtn.isInitialized) {
+            prevVideoBtn.visibility = if (hasPlaylist) View.VISIBLE else View.GONE
+        }
+        if (::nextVideoBtn.isInitialized) {
+            nextVideoBtn.visibility = if (hasPlaylist) View.VISIBLE else View.GONE
+        }
+        if (::playlistCounterTextView.isInitialized) {
+            playlistCounterTextView.visibility = if (hasPlaylist) View.VISIBLE else View.GONE
+            if (hasPlaylist) {
+                playlistCounterTextView.text = "${currentIndex + 1} / ${playlist.size}"
+            }
+        }
+    }
+
+    private fun buildBottomBar() {
+        bottomBarLayout = LinearLayout(this).apply {
+            this.orientation = LinearLayout.VERTICAL
+            this.setPadding(dp(16), dp(20), dp(16), dp(20))
+            this.isClickable = true
+            this.background = GradientDrawable(
+                GradientDrawable.Orientation.BOTTOM_TOP,
+                intArrayOf(Color.parseColor("#CC000000"), Color.TRANSPARENT)
+            )
+            this.layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                this.gravity = Gravity.BOTTOM
+            }
+        }
+
+        // Floating Scrub Timestamp Preview (only visible while dragging seekbar)
+        seekTooltipTextView = TextView(this).apply {
+            this.text = "00:00"
+            this.setTextColor(Color.WHITE)
+            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            this.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            this.fontFeatureSettings = "tnum"
+            this.gravity = Gravity.CENTER
+            this.setPadding(dp(12), dp(5), dp(12), dp(5))
+            this.background = GradientDrawable().apply {
+                this.shape = GradientDrawable.RECTANGLE
+                this.cornerRadius = dp(16).toFloat()
+                this.setColor(Color.parseColor("#DD181818"))
+            }
+            this.visibility = View.INVISIBLE
+            this.layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                this.gravity = Gravity.CENTER_HORIZONTAL
+                this.bottomMargin = dp(8)
+            }
+        }
+        bottomBarLayout.addView(seekTooltipTextView)
+
+        // Single Clean Seekbar Row: [Elapsed] [----o----] [Total]
+        val seekRow = LinearLayout(this).apply {
+            this.orientation = LinearLayout.HORIZONTAL
+            this.gravity = Gravity.CENTER_VERTICAL
+            this.layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(44)
+            )
+        }
+
+        currentTimeTextView = TextView(this).apply {
+            this.text = "00:00"
+            this.setTextColor(Color.WHITE)
+            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            this.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            this.fontFeatureSettings = "tnum"
+        }
+        seekRow.addView(currentTimeTextView)
+
+        // Smooth Track (#4DFFFFFF 3dp) + Active Progress (#FF5722 3dp) + 14dp Circular Orange Thumb
+        val trackBg = GradientDrawable().apply {
+            this.shape = GradientDrawable.RECTANGLE
+            this.cornerRadius = dp(2).toFloat()
+            this.setColor(Color.parseColor("#4DFFFFFF"))
+            this.setSize(-1, dp(3))
+        }
+
+        val progressFill = GradientDrawable().apply {
+            this.shape = GradientDrawable.RECTANGLE
+            this.cornerRadius = dp(2).toFloat()
+            this.setColor(Color.parseColor(ACCENT_HEX))
+            this.setSize(-1, dp(3))
+        }
+
+        val progressClip = ClipDrawable(
+            progressFill,
+            Gravity.START,
+            ClipDrawable.HORIZONTAL
+        )
+
+        val seekProgressDrawable = LayerDrawable(arrayOf(trackBg, progressClip)).apply {
+            this.setId(0, android.R.id.background)
+            this.setId(1, android.R.id.progress)
+        }
+
+        val seekThumb = GradientDrawable().apply {
+            this.shape = GradientDrawable.OVAL
+            this.setSize(dp(14), dp(14))
+            this.setColor(Color.parseColor(ACCENT_HEX))
+            this.setStroke(dp(2), Color.WHITE)
+        }
+
+        seekBar = SeekBar(this).apply {
+            this.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
+                this.leftMargin = dp(10)
+                this.rightMargin = dp(10)
+            }
+            this.progressDrawable = seekProgressDrawable
+            this.thumb = seekThumb
+            this.splitTrack = false
+            this.thumbOffset = dp(7)
+            this.isEnabled = false
+            this.setPadding(dp(7), 0, dp(7), 0)
+            this.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                    if (!playerReady) return
+                    if (fromUser) {
+                        val formatted = formatTime(progress)
+                        currentTimeTextView.text = formatted
+                        seekTooltipTextView.text = formatted
+                    }
+                }
+
+                override fun onStartTrackingTouch(sb: SeekBar?) {
+                    if (!playerReady) return
+                    isUserTrackingSeek = true
+                    seekTooltipTextView.visibility = View.VISIBLE
+                    mainHandler.removeCallbacks(hideControlsRunnable)
+                }
+
+                override fun onStopTrackingTouch(sb: SeekBar?) {
+                    isUserTrackingSeek = false
+                    seekTooltipTextView.visibility = View.INVISIBLE
+                    if (!playerReady) return
+                    sb?.let {
+                        try {
+                            videoView.seekTo(it.progress)
+                            currentTimeTextView.text = formatTime(it.progress)
+                        } catch (_: Throwable) {}
+                    }
+                    resetAutoHideTimer()
+                }
+            })
+        }
+        seekRow.addView(seekBar)
+
+        totalTimeTextView = TextView(this).apply {
+            this.text = "00:00"
+            this.setTextColor(Color.parseColor("#B3FFFFFF"))
+            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            this.typeface = Typeface.SANS_SERIF
+            this.fontFeatureSettings = "tnum"
+        }
+        seekRow.addView(totalTimeTextView)
+
+        bottomBarLayout.addView(seekRow)
+        hudOverlay.addView(bottomBarLayout)
     }
 
     private fun buildGestureOverlays() {
-        val pillBg = GradientDrawable().apply {
-            this.shape = GradientDrawable.RECTANGLE
-            this.cornerRadius = dp(20).toFloat()
-            this.setColor(Color.parseColor("#CC0B0E14"))
-            this.setStroke(dp(1), Color.parseColor("#00F0FF"))
-        }
-
-        // Left -10s ripple
-        leftRippleView = TextView(this).apply {
-            this.text = "⟲ -10s"
-            this.setTextColor(Color.parseColor("#00F0FF"))
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            this.typeface = Typeface.MONOSPACE
+        // Left double-tap rewind feedback (-10s)
+        leftSkipFeedback = LinearLayout(this).apply {
+            this.orientation = LinearLayout.VERTICAL
             this.gravity = Gravity.CENTER
-            this.setPadding(dp(18), dp(10), dp(18), dp(10))
-            this.background = pillBg
+            this.setPadding(dp(20), dp(14), dp(20), dp(14))
+            this.background = GradientDrawable().apply {
+                this.shape = GradientDrawable.RECTANGLE
+                this.cornerRadius = dp(24).toFloat()
+                this.setColor(Color.parseColor("#99000000"))
+            }
             this.visibility = View.GONE
-            val lp = FrameLayout.LayoutParams(
+            this.layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT
             ).apply {
                 this.gravity = Gravity.START or Gravity.CENTER_VERTICAL
                 this.leftMargin = dp(40)
             }
-            this.layoutParams = lp
         }
-        rootContainer.addView(leftRippleView)
-
-        // Right +10s ripple
-        val pillBgRight = GradientDrawable().apply {
-            this.shape = GradientDrawable.RECTANGLE
-            this.cornerRadius = dp(20).toFloat()
-            this.setColor(Color.parseColor("#CC0B0E14"))
-            this.setStroke(dp(1), Color.parseColor("#00F0FF"))
-        }
-        rightRippleView = TextView(this).apply {
-            this.text = "+10s ⟳"
-            this.setTextColor(Color.parseColor("#00F0FF"))
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            this.typeface = Typeface.MONOSPACE
+        leftSkipArrowView = TextView(this).apply {
+            this.text = "«"
+            this.setTextColor(Color.WHITE)
+            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
+            this.typeface = Typeface.DEFAULT_BOLD
             this.gravity = Gravity.CENTER
-            this.setPadding(dp(18), dp(10), dp(18), dp(10))
-            this.background = pillBgRight
+        }
+        leftSkipLabelView = TextView(this).apply {
+            this.text = "10 seconds"
+            this.setTextColor(Color.WHITE)
+            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            this.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            this.gravity = Gravity.CENTER
+        }
+        leftSkipFeedback.addView(leftSkipArrowView)
+        leftSkipFeedback.addView(leftSkipLabelView)
+        rootContainer.addView(leftSkipFeedback)
+
+        // Right double-tap forward feedback (+10s)
+        rightSkipFeedback = LinearLayout(this).apply {
+            this.orientation = LinearLayout.VERTICAL
+            this.gravity = Gravity.CENTER
+            this.setPadding(dp(20), dp(14), dp(20), dp(14))
+            this.background = GradientDrawable().apply {
+                this.shape = GradientDrawable.RECTANGLE
+                this.cornerRadius = dp(24).toFloat()
+                this.setColor(Color.parseColor("#99000000"))
+            }
             this.visibility = View.GONE
-            val lp = FrameLayout.LayoutParams(
+            this.layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT
             ).apply {
                 this.gravity = Gravity.END or Gravity.CENTER_VERTICAL
                 this.rightMargin = dp(40)
             }
-            this.layoutParams = lp
         }
-        rootContainer.addView(rightRippleView)
-
-        // Center flash indicator (play/pause tap feedback)
-        val centerBg = GradientDrawable().apply {
-            this.shape = GradientDrawable.OVAL
-            this.setColor(Color.parseColor("#B3000000"))
-            this.setStroke(dp(2), Color.parseColor("#00F0FF"))
-        }
-        centerFlashView = TextView(this).apply {
-            this.text = "❚❚"
-            this.setTextColor(Color.parseColor("#00F0FF"))
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 28f)
+        rightSkipArrowView = TextView(this).apply {
+            this.text = "»"
+            this.setTextColor(Color.WHITE)
+            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
             this.typeface = Typeface.DEFAULT_BOLD
             this.gravity = Gravity.CENTER
-            this.background = centerBg
+        }
+        rightSkipLabelView = TextView(this).apply {
+            this.text = "10 seconds"
+            this.setTextColor(Color.WHITE)
+            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            this.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            this.gravity = Gravity.CENTER
+        }
+        rightSkipFeedback.addView(rightSkipArrowView)
+        rightSkipFeedback.addView(rightSkipLabelView)
+        rootContainer.addView(rightSkipFeedback)
+
+        // Subtle Center Flash View (used if toggled via PiP or external event)
+        centerFlashView = ImageView(this).apply {
+            this.scaleType = ImageView.ScaleType.CENTER
+            this.background = GradientDrawable().apply {
+                this.shape = GradientDrawable.OVAL
+                this.setColor(Color.parseColor("#99000000"))
+            }
             this.visibility = View.GONE
             val size = dp(64)
-            val lp = FrameLayout.LayoutParams(size, size).apply {
+            this.layoutParams = FrameLayout.LayoutParams(size, size).apply {
                 this.gravity = Gravity.CENTER
             }
-            this.layoutParams = lp
         }
         rootContainer.addView(centerFlashView)
 
-        // Title Flash Banner (smooth HUD cue on video transition: "2 / 14 - <title>")
-        titleFlashBannerView = TextView(this).apply {
-            this.setTextColor(Color.parseColor("#00F0FF"))
+        // Clean Toast Banner (used for Favorites / Playlist status)
+        toastBannerView = TextView(this).apply {
+            this.setTextColor(Color.WHITE)
             this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            this.typeface = Typeface.MONOSPACE
+            this.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             this.gravity = Gravity.CENTER
             this.setPadding(dp(16), dp(8), dp(16), dp(8))
             this.background = GradientDrawable().apply {
                 this.shape = GradientDrawable.RECTANGLE
-                this.cornerRadius = dp(8).toFloat()
-                this.setColor(Color.parseColor("#E6080B10"))
-                this.setStroke(dp(1), Color.parseColor("#00F0FF"))
+                this.cornerRadius = dp(20).toFloat()
+                this.setColor(Color.parseColor("#DD181818"))
             }
             this.visibility = View.GONE
-            val lp = FrameLayout.LayoutParams(
+            this.layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT
             ).apply {
                 this.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
                 this.topMargin = dp(76)
             }
-            this.layoutParams = lp
         }
-        rootContainer.addView(titleFlashBannerView)
+        rootContainer.addView(toastBannerView)
 
-        // First-Time "SWIPE FOR NEXT" Onboarding Hint
+        // First-time Swipe Hint (only for multi-video playlists)
         swipeHintOverlay = LinearLayout(this).apply {
             this.orientation = LinearLayout.HORIZONTAL
             this.gravity = Gravity.CENTER_VERTICAL
-            this.setPadding(dp(14), dp(8), dp(14), dp(8))
+            this.setPadding(dp(16), dp(8), dp(16), dp(8))
             this.background = GradientDrawable().apply {
                 this.shape = GradientDrawable.RECTANGLE
                 this.cornerRadius = dp(20).toFloat()
-                this.setColor(Color.parseColor("#DD080B10"))
-                this.setStroke(dp(1), Color.parseColor("#38BDF8"))
+                this.setColor(Color.parseColor("#CC141414"))
             }
             this.visibility = View.GONE
-            val lp = FrameLayout.LayoutParams(
+            this.layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT
             ).apply {
                 this.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-                this.bottomMargin = dp(120)
+                this.bottomMargin = dp(86)
             }
-            this.layoutParams = lp
         }
-
-        val hintIcon = TextView(this).apply {
-            this.text = "⇄"
-            this.setTextColor(Color.parseColor("#00F0FF"))
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-            this.typeface = Typeface.DEFAULT_BOLD
-            val iconLp = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                this.rightMargin = dp(8)
-            }
-            this.layoutParams = iconLp
-        }
-        swipeHintOverlay.addView(hintIcon)
-
         val hintText = TextView(this).apply {
-            this.text = "SWIPE FOR NEXT // PREV"
+            this.text = "Swipe left or right for next video"
             this.setTextColor(Color.WHITE)
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            this.typeface = Typeface.MONOSPACE
-            this.layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
+            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            this.typeface = Typeface.SANS_SERIF
         }
         swipeHintOverlay.addView(hintText)
         rootContainer.addView(swipeHintOverlay)
 
-        // Robotic Gesture HUD for Brightness & Volume
+        // Brightness & Volume Gesture HUD
         gestureHudCard = LinearLayout(this).apply {
             this.orientation = LinearLayout.VERTICAL
             this.gravity = Gravity.CENTER
             this.setPadding(dp(16), dp(12), dp(16), dp(12))
             this.background = GradientDrawable().apply {
                 this.shape = GradientDrawable.RECTANGLE
-                this.cornerRadius = dp(8).toFloat()
-                this.setColor(Color.parseColor("#E60B0E14"))
-                this.setStroke(dp(1), Color.parseColor("#00F0FF"))
+                this.cornerRadius = dp(14).toFloat()
+                this.setColor(Color.parseColor("#CC141414"))
             }
             this.visibility = View.GONE
-            val lp = FrameLayout.LayoutParams(dp(110), dp(84)).apply {
+            this.layoutParams = FrameLayout.LayoutParams(dp(110), dp(82)).apply {
                 this.gravity = Gravity.CENTER
             }
-            this.layoutParams = lp
         }
 
         gestureHudIcon = TextView(this).apply {
             this.text = "☀"
-            this.setTextColor(Color.parseColor("#00F0FF"))
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+            this.setTextColor(Color.WHITE)
+            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
             this.gravity = Gravity.CENTER
         }
         gestureHudCard.addView(gestureHudIcon)
@@ -769,30 +1109,27 @@ class VideoPlayerActivity : Activity() {
             this.text = "100%"
             this.setTextColor(Color.WHITE)
             this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            this.typeface = Typeface.MONOSPACE
+            this.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            this.fontFeatureSettings = "tnum"
             this.gravity = Gravity.CENTER
-            this.setPadding(0, dp(4), 0, dp(4))
+            this.setPadding(0, dp(4), 0, dp(6))
         }
         gestureHudCard.addView(gestureHudValue)
 
         val progressTrack = FrameLayout(this).apply {
-            val lp = LinearLayout.LayoutParams(dp(72), dp(5)).apply {
-                this.topMargin = dp(2)
-            }
-            this.layoutParams = lp
+            this.layoutParams = LinearLayout.LayoutParams(dp(72), dp(4))
             this.background = GradientDrawable().apply {
                 this.shape = GradientDrawable.RECTANGLE
                 this.cornerRadius = dp(2).toFloat()
-                this.setColor(Color.parseColor("#16202E"))
+                this.setColor(Color.parseColor("#33FFFFFF"))
             }
         }
         gestureHudProgress = View(this).apply {
-            val lp = FrameLayout.LayoutParams(dp(72), dp(5))
-            this.layoutParams = lp
+            this.layoutParams = FrameLayout.LayoutParams(dp(72), dp(4))
             this.background = GradientDrawable().apply {
                 this.shape = GradientDrawable.RECTANGLE
                 this.cornerRadius = dp(2).toFloat()
-                this.setColor(Color.parseColor("#00F0FF"))
+                this.setColor(Color.parseColor(ACCENT_HEX))
             }
         }
         progressTrack.addView(gestureHudProgress)
@@ -801,70 +1138,91 @@ class VideoPlayerActivity : Activity() {
         rootContainer.addView(gestureHudCard)
     }
 
-    private fun showGestureHud(icon: String, percent: Int) {
-        mainHandler.removeCallbacks(hideGestureHudRunnable)
-        gestureHudIcon.text = icon
-        gestureHudValue.text = "$percent%"
-        val totalWidth = dp(72)
-        val fillWidth = (totalWidth * (percent.coerceIn(0, 100) / 100f)).toInt()
-        val lp = gestureHudProgress.layoutParams as FrameLayout.LayoutParams
-        lp.width = fillWidth
-        gestureHudProgress.layoutParams = lp
-
-        gestureHudCard.visibility = View.VISIBLE
-        gestureHudCard.alpha = 1f
-    }
-
-    private fun checkAndShowSwipeHint() {
-        val prefs = getSharedPreferences(PREFS_PLAYER_UI, Context.MODE_PRIVATE)
-        val shown = prefs.getBoolean(KEY_SWIPE_HINT_SHOWN, false)
-        if (!shown && playlist.size > 1) {
-            swipeHintOverlay.visibility = View.VISIBLE
-            swipeHintOverlay.alpha = 0f
-            swipeHintOverlay.animate().alpha(1f).setDuration(400).start()
-            mainHandler.postDelayed(hideSwipeHintRunnable, 4000)
+    private fun buildErrorOverlay() {
+        errorOverlay = LinearLayout(this).apply {
+            this.orientation = LinearLayout.VERTICAL
+            this.gravity = Gravity.CENTER
+            this.setPadding(dp(28), dp(28), dp(28), dp(28))
+            this.setBackgroundColor(Color.BLACK)
+            this.visibility = View.GONE
+            this.layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
         }
-    }
 
-    private fun dismissSwipeHint() {
-        mainHandler.removeCallbacks(hideSwipeHintRunnable)
-        if (swipeHintOverlay.visibility == View.VISIBLE) {
-            swipeHintOverlay.animate().alpha(0f).setDuration(300).withEndAction {
-                swipeHintOverlay.visibility = View.GONE
-            }.start()
-            getSharedPreferences(PREFS_PLAYER_UI, Context.MODE_PRIVATE)
-                .edit()
-                .apply {
-                    this.putBoolean(KEY_SWIPE_HINT_SHOWN, true)
-                    this.apply()
-                }
+        val errTitle = TextView(this).apply {
+            this.text = "Unable to play video"
+            this.setTextColor(Color.WHITE)
+            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+            this.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            this.gravity = Gravity.CENTER
+            this.setPadding(0, 0, 0, dp(8))
         }
+        errorOverlay.addView(errTitle)
+
+        val errDesc = TextView(this).apply {
+            this.text = "This file may have been moved, deleted, or cannot be read."
+            this.setTextColor(Color.parseColor("#9CA3AF"))
+            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            this.typeface = Typeface.SANS_SERIF
+            this.gravity = Gravity.CENTER
+            this.setPadding(dp(12), 0, dp(12), dp(24))
+        }
+        errorOverlay.addView(errDesc)
+
+        val backBtn = TextView(this).apply {
+            this.text = "Go back"
+            this.setTextColor(Color.WHITE)
+            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            this.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            this.gravity = Gravity.CENTER
+            this.setPadding(dp(24), dp(12), dp(24), dp(12))
+            this.background = GradientDrawable().apply {
+                this.shape = GradientDrawable.RECTANGLE
+                this.cornerRadius = dp(24).toFloat()
+                this.setColor(Color.parseColor(ACCENT_HEX))
+            }
+            this.setOnClickListener {
+                finish()
+            }
+        }
+        errorOverlay.addView(backBtn)
     }
 
     private fun setupGestures() {
         gestureDetector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: MotionEvent): Boolean = true
+
+            override fun onSingleTapUp(e: MotionEvent): Boolean {
+                val now = System.currentTimeMillis()
+                val width = touchOverlay.width.coerceAtLeast(1)
+                val side = if (e.x < width / 2f) -1 else 1
+                // Chain rapid consecutive taps within 650ms on the same side as extra +/-10s skips
+                if (now - lastDoubleTapSkipTime < 650L && side == lastDoubleTapSide && playerReady) {
+                    suppressNextSingleTapConfirmed = true
+                    performDoubleTapSkip(side)
+                    return true
+                }
+                suppressNextSingleTapConfirmed = false
+                return false
+            }
+
             override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                if (suppressNextSingleTapConfirmed) {
+                    suppressNextSingleTapConfirmed = false
+                    return true
+                }
                 toggleControls()
                 return true
             }
 
             override fun onDoubleTap(e: MotionEvent): Boolean {
                 if (!playerReady) return true
-                val screenWidth = rootContainer.width
-                val current = try { videoView.currentPosition } catch (_: Throwable) { 0 }
-                val total = try { videoView.duration } catch (_: Throwable) { 0 }
-                if (e.x < screenWidth / 2) {
-                    // Double tap left: skip back 10s
-                    val target = (current - 10000).coerceAtLeast(0)
-                    try { videoView.seekTo(target) } catch (_: Throwable) {}
-                    flashRippleIndicator(leftRippleView)
-                } else {
-                    // Double tap right: skip forward 10s
-                    val target = if (total > 0) (current + 10000).coerceAtMost(total) else current + 10000
-                    try { videoView.seekTo(target) } catch (_: Throwable) {}
-                    flashRippleIndicator(rightRippleView)
-                }
-                resetAutoHideTimer()
+                suppressNextSingleTapConfirmed = false
+                val width = touchOverlay.width.coerceAtLeast(1)
+                val side = if (e.x < width / 2f) -1 else 1
+                performDoubleTapSkip(side)
                 return true
             }
 
@@ -874,26 +1232,23 @@ class VideoPlayerActivity : Activity() {
                 velocityX: Float,
                 velocityY: Float
             ): Boolean {
-                if (e1 == null) return false
+                if (e1 == null || playlist.size <= 1) return false
                 val diffX = e2.x - e1.x
                 val diffY = e2.y - e1.y
-                if (Math.abs(diffX) > Math.abs(diffY) && Math.abs(diffX) > dp(50) && Math.abs(velocityX) > 350) {
+                if (Math.abs(diffX) > Math.abs(diffY) && Math.abs(diffX) > dp(56) && Math.abs(velocityX) > 350) {
                     dismissSwipeHint()
                     if (diffX < 0) {
-                        // Swiped Left -> Play Next Video
                         playNextVideo(userInitiated = true)
-                        return true
                     } else {
-                        // Swiped Right -> Play Previous Video
                         playPreviousVideo(userInitiated = true)
-                        return true
                     }
+                    return true
                 }
                 return false
             }
         })
 
-        rootContainer.setOnTouchListener { _, event ->
+        touchOverlay.setOnTouchListener { _, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     touchDownX = event.x
@@ -909,25 +1264,23 @@ class VideoPlayerActivity : Activity() {
                     val dx = event.x - touchDownX
                     val dy = event.y - touchDownY
 
-                    if (activeTouchMode == TouchMode.NONE) {
-                        if (Math.hypot(dx.toDouble(), dy.toDouble()) > touchSlop) {
-                            if (Math.abs(dy) > Math.abs(dx)) {
-                                if (gesturesEnabled) {
-                                    if (touchDownX < rootContainer.width / 2) {
-                                        activeTouchMode = TouchMode.VERTICAL_BRIGHTNESS
-                                    } else {
-                                        activeTouchMode = TouchMode.VERTICAL_VOLUME
-                                    }
+                    if (activeTouchMode == TouchMode.NONE && Math.hypot(dx.toDouble(), dy.toDouble()) > touchSlop) {
+                        if (Math.abs(dy) > Math.abs(dx)) {
+                            if (gesturesEnabled) {
+                                activeTouchMode = if (touchDownX < touchOverlay.width / 2f) {
+                                    TouchMode.VERTICAL_BRIGHTNESS
+                                } else {
+                                    TouchMode.VERTICAL_VOLUME
                                 }
-                            } else {
-                                activeTouchMode = TouchMode.HORIZONTAL_FLING
                             }
+                        } else {
+                            activeTouchMode = TouchMode.HORIZONTAL_FLING
                         }
                     }
 
                     when (activeTouchMode) {
                         TouchMode.VERTICAL_BRIGHTNESS -> {
-                            val height = rootContainer.height.toFloat().coerceAtLeast(1f)
+                            val height = touchOverlay.height.toFloat().coerceAtLeast(1f)
                             val deltaY = touchDownY - event.y
                             val newB = (initialBrightness + (deltaY / height)).coerceIn(0.01f, 1.0f)
                             val lp = window.attributes
@@ -937,7 +1290,7 @@ class VideoPlayerActivity : Activity() {
                             true
                         }
                         TouchMode.VERTICAL_VOLUME -> {
-                            val height = rootContainer.height.toFloat().coerceAtLeast(1f)
+                            val height = touchOverlay.height.toFloat().coerceAtLeast(1f)
                             val deltaY = touchDownY - event.y
                             val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
                             val stepChange = ((deltaY / height) * maxVol).toInt()
@@ -955,7 +1308,7 @@ class VideoPlayerActivity : Activity() {
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     if (activeTouchMode == TouchMode.VERTICAL_BRIGHTNESS || activeTouchMode == TouchMode.VERTICAL_VOLUME) {
                         mainHandler.removeCallbacks(hideGestureHudRunnable)
-                        mainHandler.postDelayed(hideGestureHudRunnable, 1200)
+                        mainHandler.postDelayed(hideGestureHudRunnable, 1000)
                     } else {
                         gestureDetector.onTouchEvent(event)
                     }
@@ -970,169 +1323,165 @@ class VideoPlayerActivity : Activity() {
         }
     }
 
-    private fun flashRippleIndicator(view: TextView) {
-        view.visibility = View.VISIBLE
-        val anim = AlphaAnimation(1f, 0f).apply {
-            this.duration = 600
-            this.fillAfter = false
+    private fun performDoubleTapSkip(side: Int) {
+        val now = System.currentTimeMillis()
+        if (side == lastDoubleTapSide && now - lastDoubleTapSkipTime < 800L) {
+            accumulatedSkipSeconds += 10
+        } else {
+            accumulatedSkipSeconds = 10
         }
-        view.startAnimation(anim)
-        mainHandler.postDelayed({ view.visibility = View.GONE }, 600)
-    }
+        lastDoubleTapSide = side
+        lastDoubleTapSkipTime = now
 
-    private fun flashCenterIcon(symbol: String) {
-        centerFlashView.text = symbol
-        centerFlashView.visibility = View.VISIBLE
-        val anim = AlphaAnimation(1f, 0f).apply {
-            this.duration = 500
-            this.fillAfter = false
+        val current = try { videoView.currentPosition } catch (_: Throwable) { 0 }
+        val total = try { videoView.duration } catch (_: Throwable) { 0 }
+
+        val target = if (side < 0) {
+            (current - 10000).coerceAtLeast(0)
+        } else {
+            if (total > 0) (current + 10000).coerceAtMost(total) else current + 10000
         }
-        centerFlashView.startAnimation(anim)
-        mainHandler.postDelayed({ centerFlashView.visibility = View.GONE }, 500)
-    }
 
-    private fun flashTitleBanner(text: String) {
-        mainHandler.removeCallbacks(hideTitleFlashRunnable)
-        titleFlashBannerView.text = text
-        titleFlashBannerView.visibility = View.VISIBLE
-        titleFlashBannerView.alpha = 1f
-        mainHandler.postDelayed(hideTitleFlashRunnable, 1800)
-    }
+        try {
+            videoView.seekTo(target)
+            if (total > 0) {
+                seekBar.max = total
+                seekBar.progress = target
+                currentTimeTextView.text = formatTime(target)
+            }
+        } catch (_: Throwable) {}
 
-    private fun buildTopBar() {
-        topBarLayout = LinearLayout(this).apply {
-            this.orientation = LinearLayout.HORIZONTAL
-            this.gravity = Gravity.CENTER_VERTICAL
-            this.setPadding(dp(16), dp(16), dp(16), dp(20))
-            this.background = GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(Color.parseColor("#E6080B10"), Color.TRANSPARENT)
+        if (side < 0) {
+            showSkipFeedback(
+                container = leftSkipFeedback,
+                arrowView = leftSkipArrowView,
+                labelView = leftSkipLabelView,
+                labelText = "-${accumulatedSkipSeconds}s",
+                shiftX = -dp(6).toFloat(),
+                hideRunnable = hideLeftSkipRunnable
             )
-            val lp = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                this.gravity = Gravity.TOP
-            }
-            this.layoutParams = lp
+            mainHandler.removeCallbacks(hideRightSkipRunnable)
+            rightSkipFeedback.visibility = View.GONE
+        } else {
+            showSkipFeedback(
+                container = rightSkipFeedback,
+                arrowView = rightSkipArrowView,
+                labelView = rightSkipLabelView,
+                labelText = "+${accumulatedSkipSeconds}s",
+                shiftX = dp(6).toFloat(),
+                hideRunnable = hideRightSkipRunnable
+            )
+            mainHandler.removeCallbacks(hideLeftSkipRunnable)
+            leftSkipFeedback.visibility = View.GONE
         }
 
-        // Back button
-        val backBtn = TextView(this).apply {
-            this.text = "‹ BACK"
-            this.setTextColor(Color.parseColor("#00F0FF"))
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            this.typeface = Typeface.MONOSPACE
-            this.gravity = Gravity.CENTER
-            this.minHeight = dp(44)
-            this.minWidth = dp(44)
-            this.setPadding(dp(12), dp(6), dp(12), dp(6))
-            this.background = createMechanicalButtonBackground(false)
-            this.setOnClickListener {
-                finish()
-            }
+        if (isControlsVisible) {
+            resetAutoHideTimer()
         }
-        topBarLayout.addView(backBtn)
+    }
 
-        // Status LED
-        val statusLed = View(this).apply {
-            val ledLp = LinearLayout.LayoutParams(dp(7), dp(7)).apply {
-                this.leftMargin = dp(12)
-                this.rightMargin = dp(8)
+    private fun showSkipFeedback(
+        container: LinearLayout,
+        arrowView: TextView,
+        labelView: TextView,
+        labelText: String,
+        shiftX: Float,
+        hideRunnable: Runnable
+    ) {
+        mainHandler.removeCallbacks(hideRunnable)
+        labelView.text = labelText
+        container.animate().cancel()
+        container.visibility = View.VISIBLE
+        container.alpha = 0.85f
+        container.scaleX = 0.92f
+        container.scaleY = 0.92f
+        container.animate()
+            .alpha(1f)
+            .scaleX(1f)
+            .scaleY(1f)
+            .setDuration(130)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
+
+        arrowView.animate().cancel()
+        arrowView.translationX = 0f
+        arrowView.animate()
+            .translationX(shiftX)
+            .setDuration(140)
+            .withEndAction {
+                arrowView.animate().translationX(0f).setDuration(140).start()
             }
-            this.layoutParams = ledLp
-            this.background = GradientDrawable().apply {
-                this.shape = GradientDrawable.OVAL
-                this.setColor(Color.parseColor("#00F0FF"))
-            }
+            .start()
+
+        mainHandler.postDelayed(hideRunnable, 650)
+    }
+
+    private fun flashCenterIcon(isPlayingNow: Boolean) {
+        centerFlashView.setImageDrawable(
+            if (isPlayingNow) createPauseDrawable(Color.WHITE) else createPlayDrawable(Color.WHITE)
+        )
+        centerFlashView.animate().cancel()
+        centerFlashView.visibility = View.VISIBLE
+        centerFlashView.alpha = 1f
+        centerFlashView.scaleX = 0.9f
+        centerFlashView.scaleY = 0.9f
+        centerFlashView.animate()
+            .alpha(0f)
+            .scaleX(1.1f)
+            .scaleY(1.1f)
+            .setDuration(420)
+            .withEndAction { centerFlashView.visibility = View.GONE }
+            .start()
+    }
+
+    private fun showToastBanner(text: String) {
+        mainHandler.removeCallbacks(hideToastBannerRunnable)
+        toastBannerView.text = text
+        toastBannerView.animate().cancel()
+        toastBannerView.visibility = View.VISIBLE
+        toastBannerView.alpha = 1f
+        mainHandler.postDelayed(hideToastBannerRunnable, 1600)
+    }
+
+    private fun showGestureHud(icon: String, percent: Int) {
+        mainHandler.removeCallbacks(hideGestureHudRunnable)
+        gestureHudIcon.text = icon
+        gestureHudValue.text = "$percent%"
+        val totalWidth = dp(72)
+        val fillWidth = (totalWidth * (percent.coerceIn(0, 100) / 100f)).toInt()
+        val lp = gestureHudProgress.layoutParams as FrameLayout.LayoutParams
+        lp.width = fillWidth
+        gestureHudProgress.layoutParams = lp
+
+        gestureHudCard.animate().cancel()
+        gestureHudCard.visibility = View.VISIBLE
+        gestureHudCard.alpha = 1f
+    }
+
+    private fun checkAndShowSwipeHint() {
+        val prefs = getSharedPreferences(PREFS_PLAYER_UI, Context.MODE_PRIVATE)
+        val shown = prefs.getBoolean(KEY_SWIPE_HINT_SHOWN, false)
+        if (!shown && playlist.size > 1) {
+            swipeHintOverlay.visibility = View.VISIBLE
+            swipeHintOverlay.alpha = 0f
+            swipeHintOverlay.animate().alpha(1f).setDuration(300).start()
+            mainHandler.postDelayed(hideSwipeHintRunnable, 3500)
         }
-        topBarLayout.addView(statusLed)
+    }
 
-        // Video Title
-        titleTextView = TextView(this).apply {
-            this.text = currentVideoTitle
-            this.setTextColor(Color.WHITE)
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            this.typeface = Typeface.DEFAULT_BOLD
-            this.setSingleLine(true)
-            this.ellipsize = android.text.TextUtils.TruncateAt.END
-            val titleLp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            this.layoutParams = titleLp
+    private fun dismissSwipeHint() {
+        mainHandler.removeCallbacks(hideSwipeHintRunnable)
+        if (swipeHintOverlay.visibility == View.VISIBLE) {
+            swipeHintOverlay.animate().alpha(0f).setDuration(250).withEndAction {
+                swipeHintOverlay.visibility = View.GONE
+            }.start()
+            getSharedPreferences(PREFS_PLAYER_UI, Context.MODE_PRIVATE)
+                .edit()
+                .apply {
+                    putBoolean(KEY_SWIPE_HINT_SHOWN, true)
+                    apply()
+                }
         }
-        topBarLayout.addView(titleTextView)
-
-        // Playlist Position Badge (e.g. "1 / 8")
-        playlistCounterTextView = TextView(this).apply {
-            this.text = if (playlist.isNotEmpty()) "${currentIndex + 1}/${playlist.size}" else "1/1"
-            this.setTextColor(Color.parseColor("#94A3B8"))
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            this.typeface = Typeface.MONOSPACE
-            this.gravity = Gravity.CENTER
-            this.minHeight = dp(44)
-            this.setPadding(dp(8), dp(4), dp(8), dp(4))
-            this.background = GradientDrawable().apply {
-                this.shape = GradientDrawable.RECTANGLE
-                this.cornerRadius = dp(4).toFloat()
-                this.setColor(Color.parseColor("#2200F0FF"))
-                this.setStroke(dp(1), Color.parseColor("#3300F0FF"))
-            }
-            val counterLp = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                this.leftMargin = dp(8)
-            }
-            this.layoutParams = counterLp
-        }
-        topBarLayout.addView(playlistCounterTextView)
-
-        // Favorite Star Button
-        favoriteStarButton = TextView(this).apply {
-            this.text = "★"
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-            this.gravity = Gravity.CENTER
-            this.minHeight = dp(44)
-            this.minWidth = dp(44)
-            this.setPadding(dp(8), dp(4), dp(8), dp(4))
-            val starLp = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                this.leftMargin = dp(8)
-            }
-            this.layoutParams = starLp
-            this.setOnClickListener {
-                toggleCurrentFavorite()
-            }
-        }
-        updateFavoriteStarUI()
-        topBarLayout.addView(favoriteStarButton)
-
-        // Audio Extractor Button ("M4A")
-        val audioExtractBtn = TextView(this).apply {
-            this.text = "M4A"
-            this.setTextColor(Color.parseColor("#00F0FF"))
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            this.typeface = Typeface.MONOSPACE
-            this.gravity = Gravity.CENTER
-            this.minHeight = dp(44)
-            this.setPadding(dp(8), dp(4), dp(8), dp(4))
-            this.background = createMechanicalButtonBackground(false)
-            val btnLp = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                this.leftMargin = dp(6)
-            }
-            this.layoutParams = btnLp
-            this.setOnClickListener {
-                resetAutoHideTimer()
-                triggerAudioExtraction()
-            }
-        }
-        topBarLayout.addView(audioExtractBtn)
-
-        hudOverlay.addView(topBarLayout)
     }
 
     private fun getCurrentMediaKey(): String {
@@ -1142,7 +1491,13 @@ class VideoPlayerActivity : Activity() {
         if (name.isBlank() || sz <= 0L) {
             try {
                 val uri = Uri.parse(current.uri)
-                contentResolver.query(uri, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.SIZE), null, null, null)?.use { cursor ->
+                contentResolver.query(
+                    uri,
+                    arrayOf(MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.SIZE),
+                    null,
+                    null,
+                    null
+                )?.use { cursor ->
                     if (cursor.moveToFirst()) {
                         val nIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
                         val sIdx = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
@@ -1160,21 +1515,12 @@ class VideoPlayerActivity : Activity() {
         if (!::favoriteStarButton.isInitialized) return
         val key = getCurrentMediaKey()
         val isFav = if (key.isNotBlank()) VideoDownloaderPlugin.isFavorite(this, key) else false
-        favoriteStarButton.apply {
-            this.text = if (isFav) "★" else "☆"
-            this.setTextColor(if (isFav) Color.parseColor("#F59E0B") else Color.parseColor("#94A3B8"))
-            this.background = GradientDrawable().apply {
-                this.shape = GradientDrawable.RECTANGLE
-                this.cornerRadius = dp(4).toFloat()
-                if (isFav) {
-                    this.setColor(Color.parseColor("#33F59E0B"))
-                    this.setStroke(dp(1), Color.parseColor("#F59E0B"))
-                } else {
-                    this.setColor(Color.parseColor("#1A1E293B"))
-                    this.setStroke(dp(1), Color.parseColor("#33475569"))
-                }
-            }
-        }
+        favoriteStarButton.setImageDrawable(
+            createStarDrawable(
+                filled = isFav,
+                color = if (isFav) Color.parseColor(ACCENT_HEX) else Color.WHITE
+            )
+        )
     }
 
     private fun toggleCurrentFavorite() {
@@ -1182,477 +1528,7 @@ class VideoPlayerActivity : Activity() {
         if (key.isBlank()) return
         val newState = VideoDownloaderPlugin.toggleFavorite(this, key)
         updateFavoriteStarUI()
-        flashTitleBanner(if (newState) "★ ADDED TO FAVORITES" else "☆ REMOVED FROM FAVORITES")
-    }
-
-    private fun buildBottomBar() {
-        bottomBarLayout = LinearLayout(this).apply {
-            this.orientation = LinearLayout.VERTICAL
-            this.setPadding(dp(12), dp(8), dp(12), dp(12))
-            this.background = GradientDrawable(
-                GradientDrawable.Orientation.BOTTOM_TOP,
-                intArrayOf(Color.parseColor("#F5080B10"), Color.TRANSPARENT)
-            )
-            val lp = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                this.gravity = Gravity.BOTTOM
-            }
-            this.layoutParams = lp
-        }
-
-        // Target time tooltip above seekbar
-        seekTooltipTextView = TextView(this).apply {
-            this.text = "00:00"
-            this.setTextColor(Color.parseColor("#00F0FF"))
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            this.typeface = Typeface.MONOSPACE
-            this.gravity = Gravity.CENTER
-            this.setPadding(dp(8), dp(3), dp(8), dp(3))
-            this.background = GradientDrawable().apply {
-                this.shape = GradientDrawable.RECTANGLE
-                this.cornerRadius = dp(4).toFloat()
-                this.setColor(Color.parseColor("#DD0B0E14"))
-                this.setStroke(dp(1), Color.parseColor("#00F0FF"))
-            }
-            this.visibility = View.INVISIBLE
-            val lp = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                this.gravity = Gravity.CENTER_HORIZONTAL
-                this.bottomMargin = dp(2)
-            }
-            this.layoutParams = lp
-        }
-        bottomBarLayout.addView(seekTooltipTextView)
-
-        // SeekBar Row
-        val seekRow = LinearLayout(this).apply {
-            this.orientation = LinearLayout.HORIZONTAL
-            this.gravity = Gravity.CENTER_VERTICAL
-            this.layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        }
-
-        currentTimeTextView = TextView(this).apply {
-            this.text = "00:00"
-            this.setTextColor(Color.parseColor("#00F0FF"))
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            this.typeface = Typeface.MONOSPACE
-        }
-        seekRow.addView(currentTimeTextView)
-
-        // Custom Seekbar Drawables: track = navy #16202E 6dp rounded; progress = cyan #00F0FF with soft glow; thumb = 18dp cyan circle with 6dp white core
-        val trackBg = GradientDrawable().apply {
-            this.shape = GradientDrawable.RECTANGLE
-            this.cornerRadius = dp(3).toFloat()
-            this.setColor(Color.parseColor("#16202E"))
-            this.setSize(-1, dp(6))
-        }
-
-        val progressGlow = GradientDrawable().apply {
-            this.shape = GradientDrawable.RECTANGLE
-            this.cornerRadius = dp(3).toFloat()
-            this.setColor(Color.parseColor("#00F0FF"))
-            this.setStroke(dp(1), Color.parseColor("#8000F0FF"))
-            this.setSize(-1, dp(6))
-        }
-
-        val progressClip = android.graphics.drawable.ClipDrawable(
-            progressGlow,
-            Gravity.START,
-            android.graphics.drawable.ClipDrawable.HORIZONTAL
-        )
-
-        val customProgressDrawable = LayerDrawable(arrayOf(trackBg, progressClip)).apply {
-            this.setId(0, android.R.id.background)
-            this.setId(1, android.R.id.progress)
-        }
-
-        val thumbOuter = GradientDrawable().apply {
-            this.shape = GradientDrawable.OVAL
-            this.setSize(dp(18), dp(18))
-            this.setColor(Color.parseColor("#00F0FF"))
-            this.setStroke(dp(2), Color.parseColor("#8000F0FF"))
-        }
-
-        val thumbInner = GradientDrawable().apply {
-            this.shape = GradientDrawable.OVAL
-            this.setSize(dp(6), dp(6))
-            this.setColor(Color.WHITE)
-        }
-
-        val customThumb = LayerDrawable(arrayOf(thumbOuter, thumbInner)).apply {
-            val inset = dp(6)
-            this.setLayerInset(1, inset, inset, inset, inset)
-        }
-
-        seekBar = SeekBar(this).apply {
-            val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                this.leftMargin = dp(8)
-                this.rightMargin = dp(8)
-            }
-            this.layoutParams = lp
-            this.progressDrawable = customProgressDrawable
-            this.thumb = customThumb
-            this.splitTrack = false
-            this.thumbOffset = dp(9)
-            this.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
-                    if (!playerReady) return
-                    if (fromUser) {
-                        val formatted = formatTime(progress)
-                        currentTimeTextView.text = formatted
-                        seekTooltipTextView.text = formatted
-                    }
-                }
-
-                override fun onStartTrackingTouch(sb: SeekBar?) {
-                    if (!playerReady) return
-                    isUserTrackingSeek = true
-                    seekTooltipTextView.visibility = View.VISIBLE
-                    resetAutoHideTimer()
-                }
-
-                override fun onStopTrackingTouch(sb: SeekBar?) {
-                    isUserTrackingSeek = false
-                    seekTooltipTextView.visibility = View.INVISIBLE
-                    if (!playerReady) return
-                    sb?.let {
-                        try { videoView.seekTo(it.progress) } catch (_: Throwable) {}
-                    }
-                    resetAutoHideTimer()
-                }
-            })
-        }
-        seekRow.addView(seekBar)
-
-        totalTimeTextView = TextView(this).apply {
-            this.text = "00:00"
-            this.setTextColor(Color.parseColor("#94A3B8"))
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            this.typeface = Typeface.MONOSPACE
-        }
-        seekRow.addView(totalTimeTextView)
-        bottomBarLayout.addView(seekRow)
-
-        // Row 1 (Transport): Previous (⏮), -10s, Play/Pause, +10s, Next (⏭)
-        val transportRow = LinearLayout(this).apply {
-            this.orientation = LinearLayout.HORIZONTAL
-            this.gravity = Gravity.CENTER_VERTICAL
-            val lp = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                this.topMargin = dp(8)
-            }
-            this.layoutParams = lp
-        }
-
-        // Previous Video Button (⏮)
-        prevVideoBtn = TextView(this).apply {
-            this.text = "⏮"
-            this.setTextColor(Color.parseColor("#00F0FF"))
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            this.typeface = Typeface.DEFAULT_BOLD
-            this.gravity = Gravity.CENTER
-            this.setSingleLine(true)
-            this.setPadding(dp(2), dp(2), dp(2), dp(2))
-            this.background = createMechanicalButtonBackground(false)
-            val lp = LinearLayout.LayoutParams(0, dp(44), 1f).apply {
-                this.rightMargin = dp(4)
-            }
-            this.layoutParams = lp
-            this.setOnClickListener {
-                resetAutoHideTimer()
-                playPreviousVideo(userInitiated = true)
-            }
-        }
-        transportRow.addView(prevVideoBtn)
-
-        // -10s button
-        skipBackwardButton = TextView(this).apply {
-            this.text = "-10s"
-            this.setTextColor(Color.parseColor("#38BDF8"))
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            this.typeface = Typeface.MONOSPACE
-            this.gravity = Gravity.CENTER
-            this.setSingleLine(true)
-            this.setPadding(dp(2), dp(2), dp(2), dp(2))
-            this.background = createMechanicalButtonBackground(false)
-            val lp = LinearLayout.LayoutParams(0, dp(44), 1f).apply {
-                this.rightMargin = dp(4)
-            }
-            this.layoutParams = lp
-            this.setOnClickListener {
-                resetAutoHideTimer()
-                if (!playerReady) return@setOnClickListener
-                val current = try { videoView.currentPosition } catch (_: Throwable) { 0 }
-                val target = (current - 10000).coerceAtLeast(0)
-                try { videoView.seekTo(target) } catch (_: Throwable) {}
-                flashRippleIndicator(leftRippleView)
-            }
-        }
-        transportRow.addView(skipBackwardButton)
-
-        // Play/Pause button
-        playPauseButton = TextView(this).apply {
-            this.text = "❚❚"
-            this.setTextColor(Color.parseColor("#00F0FF"))
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            this.typeface = Typeface.DEFAULT_BOLD
-            this.gravity = Gravity.CENTER
-            this.setSingleLine(true)
-            this.setPadding(dp(2), dp(2), dp(2), dp(2))
-            this.background = createMechanicalButtonBackground(false)
-            val lp = LinearLayout.LayoutParams(0, dp(44), 1f).apply {
-                this.rightMargin = dp(4)
-            }
-            this.layoutParams = lp
-            this.setOnClickListener {
-                resetAutoHideTimer()
-                if (!playerReady) return@setOnClickListener
-                togglePlayback()
-            }
-        }
-        transportRow.addView(playPauseButton)
-
-        // +10s button
-        skipForwardButton = TextView(this).apply {
-            this.text = "+10s"
-            this.setTextColor(Color.parseColor("#38BDF8"))
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            this.typeface = Typeface.MONOSPACE
-            this.gravity = Gravity.CENTER
-            this.setSingleLine(true)
-            this.setPadding(dp(2), dp(2), dp(2), dp(2))
-            this.background = createMechanicalButtonBackground(false)
-            val lp = LinearLayout.LayoutParams(0, dp(44), 1f).apply {
-                this.rightMargin = dp(4)
-            }
-            this.layoutParams = lp
-            this.setOnClickListener {
-                resetAutoHideTimer()
-                if (!playerReady) return@setOnClickListener
-                val current = try { videoView.currentPosition } catch (_: Throwable) { 0 }
-                val total = try { videoView.duration } catch (_: Throwable) { 0 }
-                val target = if (total > 0) (current + 10000).coerceAtMost(total) else current + 10000
-                try { videoView.seekTo(target) } catch (_: Throwable) {}
-                flashRippleIndicator(rightRippleView)
-            }
-        }
-        transportRow.addView(skipForwardButton)
-
-        // Next Video Button (⏭)
-        nextVideoBtn = TextView(this).apply {
-            this.text = "⏭"
-            this.setTextColor(Color.parseColor("#00F0FF"))
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            this.typeface = Typeface.DEFAULT_BOLD
-            this.gravity = Gravity.CENTER
-            this.setSingleLine(true)
-            this.setPadding(dp(2), dp(2), dp(2), dp(2))
-            this.background = createMechanicalButtonBackground(false)
-            val lp = LinearLayout.LayoutParams(0, dp(44), 1f).apply {
-                this.rightMargin = 0
-            }
-            this.layoutParams = lp
-            this.setOnClickListener {
-                resetAutoHideTimer()
-                playNextVideo(userInitiated = true)
-            }
-        }
-        transportRow.addView(nextVideoBtn)
-        bottomBarLayout.addView(transportRow)
-
-        // Row 2 (Options): FIT/FILL, Repeat, Speed, Rotate
-        val optionsRow = LinearLayout(this).apply {
-            this.orientation = LinearLayout.HORIZONTAL
-            this.gravity = Gravity.CENTER_VERTICAL
-            val lp = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                this.topMargin = dp(6)
-            }
-            this.layoutParams = lp
-        }
-
-        // FIT / FILL Button
-        fitFillButton = TextView(this).apply {
-            this.text = if (sessionFillMode) "FILL" else "FIT"
-            this.setTextColor(Color.parseColor("#00F0FF"))
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            this.typeface = Typeface.MONOSPACE
-            this.gravity = Gravity.CENTER
-            this.setSingleLine(true)
-            this.setPadding(dp(2), dp(2), dp(2), dp(2))
-            this.background = createMechanicalButtonBackground(sessionFillMode)
-            val lp = LinearLayout.LayoutParams(0, dp(44), 1f).apply {
-                this.rightMargin = dp(4)
-            }
-            this.layoutParams = lp
-            this.setOnClickListener {
-                resetAutoHideTimer()
-                sessionFillMode = !sessionFillMode
-                this.text = if (sessionFillMode) "FILL" else "FIT"
-                this.background = createMechanicalButtonBackground(sessionFillMode)
-                applyVideoSizing()
-                flashTitleBanner(if (sessionFillMode) "MODE: FILL (CENTER CROP)" else "MODE: FIT (ENTIRE PICTURE)")
-            }
-        }
-        optionsRow.addView(fitFillButton)
-
-        // Repeat button with LED (Cycles Repeat Off / One / All)
-        repeatButton = LinearLayout(this).apply {
-            this.orientation = LinearLayout.HORIZONTAL
-            this.gravity = Gravity.CENTER
-            this.setPadding(dp(2), dp(2), dp(2), dp(2))
-            this.background = createMechanicalButtonBackground(false)
-            val lp = LinearLayout.LayoutParams(0, dp(44), 1f).apply {
-                this.rightMargin = dp(4)
-            }
-            this.layoutParams = lp
-            this.setOnClickListener {
-                resetAutoHideTimer()
-                cycleRepeatMode()
-            }
-        }
-
-        repeatLedView = View(this).apply {
-            val ledLp = LinearLayout.LayoutParams(dp(6), dp(6)).apply {
-                this.rightMargin = dp(4)
-            }
-            this.layoutParams = ledLp
-            this.background = GradientDrawable().apply {
-                this.shape = GradientDrawable.OVAL
-                this.setColor(Color.parseColor("#64748B"))
-            }
-        }
-        repeatButton.addView(repeatLedView)
-
-        repeatLabelTextView = TextView(this).apply {
-            this.text = "OFF"
-            this.setTextColor(Color.parseColor("#94A3B8"))
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            this.typeface = Typeface.MONOSPACE
-            this.setSingleLine(true)
-            val textLp = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-            this.layoutParams = textLp
-        }
-        repeatButton.addView(repeatLabelTextView)
-        optionsRow.addView(repeatButton)
-        updateRepeatButtonUI()
-
-        // Speed button
-        speedButton = TextView(this).apply {
-            this.text = speedLabels[currentSpeedIndex]
-            this.setTextColor(Color.parseColor("#F59E0B"))
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            this.typeface = Typeface.MONOSPACE
-            this.gravity = Gravity.CENTER
-            this.setSingleLine(true)
-            this.setPadding(dp(2), dp(2), dp(2), dp(2))
-            this.background = createMechanicalButtonBackground(true)
-            val lp = LinearLayout.LayoutParams(0, dp(44), 1f).apply {
-                this.rightMargin = dp(4)
-            }
-            this.layoutParams = lp
-            this.setOnClickListener {
-                resetAutoHideTimer()
-                cyclePlaybackSpeed()
-            }
-        }
-        optionsRow.addView(speedButton)
-
-        // Rotate button
-        rotateButton = TextView(this).apply {
-            this.text = "ROT"
-            this.setTextColor(Color.parseColor("#00F0FF"))
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            this.typeface = Typeface.MONOSPACE
-            this.gravity = Gravity.CENTER
-            this.setSingleLine(true)
-            this.setPadding(dp(2), dp(2), dp(2), dp(2))
-            this.background = createMechanicalButtonBackground(false)
-            val lp = LinearLayout.LayoutParams(0, dp(44), 1f).apply {
-                this.rightMargin = dp(4)
-            }
-            this.layoutParams = lp
-            this.setOnClickListener {
-                resetAutoHideTimer()
-                toggleOrientation()
-            }
-        }
-        optionsRow.addView(rotateButton)
-
-        // PIP Button
-        val pipButton = TextView(this).apply {
-            this.text = "PIP"
-            this.setTextColor(Color.parseColor("#00F0FF"))
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            this.typeface = Typeface.MONOSPACE
-            this.gravity = Gravity.CENTER
-            this.setSingleLine(true)
-            this.setPadding(dp(2), dp(2), dp(2), dp(2))
-            this.background = createMechanicalButtonBackground(false)
-            val lp = LinearLayout.LayoutParams(0, dp(44), 1f).apply {
-                this.rightMargin = 0
-            }
-            this.layoutParams = lp
-            this.setOnClickListener {
-                resetAutoHideTimer()
-                enterPipMode()
-            }
-        }
-        optionsRow.addView(pipButton)
-
-        bottomBarLayout.addView(optionsRow)
-        hudOverlay.addView(bottomBarLayout)
-    }
-
-    private fun cycleRepeatMode() {
-        currentRepeatMode = when (currentRepeatMode) {
-            "off" -> "one"
-            "one" -> "all"
-            else -> "off"
-        }
-        updateRepeatButtonUI()
-
-        // Sync to native settings
-        getSharedPreferences(VideoDownloaderPlugin.PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .apply {
-                this.putString("repeat_mode", currentRepeatMode)
-                this.apply()
-            }
-    }
-
-    private fun updateRepeatButtonUI() {
-        when (currentRepeatMode) {
-            "one" -> {
-                repeatLabelTextView.text = "ONE"
-                repeatLabelTextView.setTextColor(Color.parseColor("#00F0FF"))
-                (repeatLedView.background as? GradientDrawable)?.setColor(Color.parseColor("#00F0FF"))
-            }
-            "all" -> {
-                repeatLabelTextView.text = "ALL"
-                repeatLabelTextView.setTextColor(Color.parseColor("#10B981"))
-                (repeatLedView.background as? GradientDrawable)?.setColor(Color.parseColor("#10B981"))
-            }
-            else -> {
-                repeatLabelTextView.text = "OFF"
-                repeatLabelTextView.setTextColor(Color.parseColor("#94A3B8"))
-                (repeatLedView.background as? GradientDrawable)?.setColor(Color.parseColor("#64748B"))
-            }
-        }
+        showToastBanner(if (newState) "Added to Favorites" else "Removed from Favorites")
     }
 
     private fun loadVideoAtCurrentIndex(animate: Boolean = false, slideLeft: Boolean = true) {
@@ -1663,32 +1539,20 @@ class VideoPlayerActivity : Activity() {
                 return
             }
 
-            // Guard index within valid bounds
             currentIndex = currentIndex.coerceIn(0, playlist.size - 1)
-
-            // Reset video sizing, ready state and previous playback
             playerReady = false
             videoW = 0
             videoH = 0
 
-            // 1. Before switching videos call stopPlayback() and reset state
-            try {
-                saveCurrentPlaybackPosition()
-            } catch (t: Throwable) {
-                recordCrash(this, t)
-            }
+            try { saveCurrentPlaybackPosition() } catch (t: Throwable) { recordCrash(this, t) }
+            try { videoView.stopPlayback() } catch (t: Throwable) { recordCrash(this, t) }
 
-            try {
-                videoView.stopPlayback()
-            } catch (t: Throwable) {
-                recordCrash(this, t)
-            }
-
-            // Reset progress and seekbar state
             try {
                 mainHandler.removeCallbacks(updateProgressRunnable)
+                seekBar.isEnabled = false
                 seekBar.progress = 0
                 currentTimeTextView.text = "00:00"
+                totalTimeTextView.text = "00:00"
             } catch (_: Throwable) {}
 
             val item = playlist[currentIndex]
@@ -1696,10 +1560,8 @@ class VideoPlayerActivity : Activity() {
             currentVideoTitle = item.title
 
             titleTextView.text = currentVideoTitle
-            playlistCounterTextView.text = "${currentIndex + 1}/${playlist.size}"
+            updatePlaylistControlsVisibility()
             updateFavoriteStarUI()
-
-            flashTitleBanner("${currentIndex + 1} / ${playlist.size} - $currentVideoTitle")
 
             if (animate) {
                 val width = rootContainer.width.toFloat().coerceAtLeast(600f)
@@ -1709,7 +1571,7 @@ class VideoPlayerActivity : Activity() {
                 videoContentContainer.animate()
                     .translationX(exitTranslation)
                     .alpha(0.3f)
-                    .setDuration(160)
+                    .setDuration(150)
                     .withEndAction {
                         try {
                             if (!isFinishing && !isDestroyed) {
@@ -1718,7 +1580,7 @@ class VideoPlayerActivity : Activity() {
                                 videoContentContainer.animate()
                                     .translationX(0f)
                                     .alpha(1f)
-                                    .setDuration(220)
+                                    .setDuration(200)
                                     .start()
                             }
                         } catch (t: Throwable) {
@@ -1740,17 +1602,13 @@ class VideoPlayerActivity : Activity() {
         try {
             if (isFinishing || isDestroyed) return
             errorOverlay.visibility = View.GONE
+            loadingSpinner.visibility = View.VISIBLE
 
             playerReady = false
             videoW = 0
             videoH = 0
 
-            // Reset video view safely
-            try {
-                videoView.stopPlayback()
-            } catch (_: Throwable) {}
-
-            // Show thumbnail placeholder while video loads (optional, catches all exceptions)
+            try { videoView.stopPlayback() } catch (_: Throwable) {}
             loadThumbnailIntoPlaceholder(item.uri)
 
             val parsedUri = Uri.parse(item.uri)
@@ -1761,12 +1619,14 @@ class VideoPlayerActivity : Activity() {
                     if (isFinishing || isDestroyed) return@setOnPreparedListener
                     consecutiveLoadFailures = 0
                     mediaPlayer = mp
+                    loadingSpinner.visibility = View.GONE
 
                     val w = try { mp.videoWidth } catch (_: Throwable) { 0 }
                     val h = try { mp.videoHeight } catch (_: Throwable) { 0 }
                     videoW = w
                     videoH = h
                     playerReady = true
+                    seekBar.isEnabled = true
 
                     mp.setOnVideoSizeChangedListener { _, newW, newH ->
                         try {
@@ -1780,7 +1640,30 @@ class VideoPlayerActivity : Activity() {
                         }
                     }
 
-                    applyPlaybackSpeed()
+                    mp.setOnInfoListener { _, what, _ ->
+                        when (what) {
+                            MediaPlayer.MEDIA_INFO_BUFFERING_START -> {
+                                loadingSpinner.visibility = View.VISIBLE
+                            }
+                            MediaPlayer.MEDIA_INFO_BUFFERING_END,
+                            MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START -> {
+                                loadingSpinner.visibility = View.GONE
+                            }
+                        }
+                        false
+                    }
+
+                    mp.setOnSeekCompleteListener {
+                        try {
+                            if (!isUserTrackingSeek && playerReady) {
+                                val pos = videoView.currentPosition
+                                seekBar.progress = pos
+                                currentTimeTextView.text = formatTime(pos)
+                            }
+                        } catch (_: Throwable) {}
+                    }
+
+                    applyDefaultPlaybackSpeed()
                     applyVideoSizing()
 
                     val duration = try { videoView.duration } catch (_: Throwable) { 0 }
@@ -1789,43 +1672,35 @@ class VideoPlayerActivity : Activity() {
                         totalTimeTextView.text = formatTime(duration)
                     }
 
-                    // Auto orientation from video aspect ratio if not manually locked
-                    if (videoW > 0 && videoH > 0 && !isOrientationLockedByUser) {
-                        if (videoW > videoH) {
-                            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                        } else {
-                            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                        }
-                    }
-
-                    // Restore saved playback position if enabled in Settings
-                    if (resumePlaybackEnabled) {
-                        val uriStr = item.uri
-                        if (uriStr.isNotBlank()) {
-                            val prefs = getSharedPreferences(PREFS_PLAYBACK, Context.MODE_PRIVATE)
-                            val savedPos = prefs.getInt(uriStr, 0)
-                            if (savedPos > 1000 && duration > 0 && savedPos < duration - 3000) {
-                                try { videoView.seekTo(savedPos) } catch (_: Throwable) {}
-                            }
+                    if (resumePlaybackEnabled && item.uri.isNotBlank()) {
+                        val prefs = getSharedPreferences(PREFS_PLAYBACK, Context.MODE_PRIVATE)
+                        val savedPos = prefs.getInt(item.uri, 0)
+                        if (savedPos > 1000 && duration > 0 && savedPos < duration - 3000) {
+                            try {
+                                videoView.seekTo(savedPos)
+                                seekBar.progress = savedPos
+                                currentTimeTextView.text = formatTime(savedPos)
+                            } catch (_: Throwable) {}
                         }
                     }
 
                     try {
                         videoView.start()
-                        playPauseButton.text = "❚❚"
+                        updatePlayPauseIcon(isPlaying = true)
                     } catch (_: Throwable) {}
 
-                    // Hide thumbnail placeholder once playback starts
                     try {
-                        thumbnailImageView.animate().alpha(0f).setDuration(250).withEndAction {
+                        thumbnailImageView.animate().alpha(0f).setDuration(220).withEndAction {
                             thumbnailImageView.visibility = View.GONE
                         }.start()
                     } catch (_: Throwable) {}
 
                     mainHandler.removeCallbacks(updateProgressRunnable)
                     mainHandler.post(updateProgressRunnable)
+                    scheduleControlsAutoHide()
                 } catch (t: Throwable) {
                     playerReady = false
+                    loadingSpinner.visibility = View.GONE
                     recordCrash(this, t)
                     handleLoadFailure(t)
                 }
@@ -1841,11 +1716,13 @@ class VideoPlayerActivity : Activity() {
 
             videoView.setOnErrorListener { _, what, extra ->
                 playerReady = false
+                loadingSpinner.visibility = View.GONE
                 recordCrash(this, RuntimeException("VideoView error what=$what extra=$extra on uri=${item.uri}"))
                 handleLoadFailure()
                 true
             }
         } catch (t: Throwable) {
+            loadingSpinner.visibility = View.GONE
             recordCrash(this, t)
             handleLoadFailure(t)
         }
@@ -1884,6 +1761,7 @@ class VideoPlayerActivity : Activity() {
         mainHandler.post {
             try {
                 if (isFinishing || isDestroyed) return@post
+                loadingSpinner.visibility = View.GONE
                 thumbnailImageView.visibility = View.GONE
                 errorOverlay.visibility = View.VISIBLE
                 showControls()
@@ -1919,16 +1797,12 @@ class VideoPlayerActivity : Activity() {
                     }
                 } else {
                     mainHandler.post {
-                        try {
-                            thumbnailImageView.setImageDrawable(null)
-                        } catch (_: Throwable) {}
+                        try { thumbnailImageView.setImageDrawable(null) } catch (_: Throwable) {}
                     }
                 }
             } catch (_: Throwable) {
                 mainHandler.post {
-                    try {
-                        thumbnailImageView.setImageDrawable(null)
-                    } catch (_: Throwable) {}
+                    try { thumbnailImageView.setImageDrawable(null) } catch (_: Throwable) {}
                 }
             }
         }.start()
@@ -1936,43 +1810,38 @@ class VideoPlayerActivity : Activity() {
 
     private fun handleVideoCompletion() {
         try {
-            // Clear saved position as video reached completion
             currentVideoUri?.toString()?.let { uriStr ->
                 if (uriStr.isNotBlank()) {
                     getSharedPreferences(PREFS_PLAYBACK, Context.MODE_PRIVATE)
                         .edit()
                         .apply {
-                            this.remove(uriStr)
-                            this.apply()
+                            remove(uriStr)
+                            apply()
                         }
                 }
             }
 
             when (currentRepeatMode) {
                 "one" -> {
-                    // Repeat single clip
                     if (playerReady) {
                         try { videoView.seekTo(0) } catch (_: Throwable) {}
                         try { videoView.start() } catch (_: Throwable) {}
-                        playPauseButton.text = "❚❚"
+                        updatePlayPauseIcon(isPlaying = true)
                     }
                 }
                 "all" -> {
                     if (currentIndex < playlist.size - 1) {
                         playNextVideo(userInitiated = false)
                     } else {
-                        // Loop back to first video in playlist
                         currentIndex = 0
                         loadVideoAtCurrentIndex(animate = true, slideLeft = true)
                     }
                 }
                 else -> {
-                    // Repeat Mode OFF: check autoPlayNext
                     if (autoPlayNext && currentIndex < playlist.size - 1) {
                         playNextVideo(userInitiated = false)
                     } else {
-                        // Stop and show replay button
-                        playPauseButton.text = "▶"
+                        updatePlayPauseIcon(isPlaying = false)
                         showControls()
                     }
                 }
@@ -1984,7 +1853,7 @@ class VideoPlayerActivity : Activity() {
 
     private fun playNextVideo(userInitiated: Boolean) {
         try {
-            if (playlist.isEmpty()) return
+            if (playlist.size <= 1) return
             if (currentIndex < playlist.size - 1) {
                 currentIndex++
                 loadVideoAtCurrentIndex(animate = true, slideLeft = true)
@@ -1992,9 +1861,7 @@ class VideoPlayerActivity : Activity() {
                 currentIndex = 0
                 loadVideoAtCurrentIndex(animate = true, slideLeft = true)
             } else {
-                // Reached end of playlist without repeat
                 showControls()
-                flashTitleBanner("END OF PLAYLIST")
             }
         } catch (t: Throwable) {
             recordCrash(this, t)
@@ -2004,7 +1871,7 @@ class VideoPlayerActivity : Activity() {
 
     private fun playPreviousVideo(userInitiated: Boolean) {
         try {
-            if (playlist.isEmpty()) return
+            if (playlist.size <= 1) return
             if (currentIndex > 0) {
                 currentIndex--
                 loadVideoAtCurrentIndex(animate = true, slideLeft = false)
@@ -2018,60 +1885,56 @@ class VideoPlayerActivity : Activity() {
         }
     }
 
-    private fun togglePlayback() {
+    private fun togglePlayback(showCenterFlash: Boolean = false) {
         if (!playerReady) return
         val isPlaying = try { videoView.isPlaying } catch (_: Throwable) { false }
         if (isPlaying) {
             try { videoView.pause() } catch (_: Throwable) {}
-            playPauseButton.text = "▶"
-            flashCenterIcon("▶")
+            updatePlayPauseIcon(isPlaying = false)
+            mainHandler.removeCallbacks(hideControlsRunnable)
+            if (!isControlsVisible) {
+                showControls()
+            }
+            if (showCenterFlash) flashCenterIcon(isPlayingNow = false)
         } else {
-            // If near completion, restart
             val total = try { videoView.duration } catch (_: Throwable) { 0 }
             val current = try { videoView.currentPosition } catch (_: Throwable) { 0 }
             if (total > 0 && current >= total - 500) {
                 try { videoView.seekTo(0) } catch (_: Throwable) {}
             }
             try { videoView.start() } catch (_: Throwable) {}
-            playPauseButton.text = "❚❚"
-            flashCenterIcon("❚❚")
+            updatePlayPauseIcon(isPlaying = true)
+            if (showCenterFlash) flashCenterIcon(isPlayingNow = true)
             scheduleControlsAutoHide()
         }
         updatePipActions()
     }
 
-    private fun cyclePlaybackSpeed() {
-        currentSpeedIndex = (currentSpeedIndex + 1) % speedOptions.size
-        speedButton.text = speedLabels[currentSpeedIndex]
-        applyPlaybackSpeed()
+    private fun updatePlayPauseIcon(isPlaying: Boolean) {
+        if (!::playPauseButton.isInitialized) return
+        playPauseButton.setImageDrawable(
+            if (isPlaying) createPauseDrawable(Color.WHITE) else createPlayDrawable(Color.WHITE)
+        )
     }
 
-    private fun applyPlaybackSpeed() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+    private fun applyDefaultPlaybackSpeed() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && defaultSpeedFactor != 1.0f) {
             try {
                 mediaPlayer?.let { mp ->
                     val params = mp.playbackParams
-                    params.speed = speedOptions[currentSpeedIndex]
+                    params.speed = defaultSpeedFactor
                     mp.playbackParams = params
                 }
-            } catch (e: Exception) {
-                e.printStackTrace()
-            }
-        }
-    }
-
-    private fun toggleOrientation() {
-        isOrientationLockedByUser = true
-        val current = resources.configuration.orientation
-        requestedOrientation = if (current == Configuration.ORIENTATION_LANDSCAPE) {
-            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-        } else {
-            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            } catch (_: Exception) {}
         }
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        rootContainer.post {
+            applyVideoSizing()
+            hudOverlay.requestApplyInsets()
+        }
     }
 
     private fun toggleControls() {
@@ -2084,48 +1947,60 @@ class VideoPlayerActivity : Activity() {
 
     private fun showControls() {
         isControlsVisible = true
+        hudOverlay.animate().cancel()
         hudOverlay.visibility = View.VISIBLE
-        showSystemUI()
+        hudOverlay.alpha = 0f
+        hudOverlay.animate()
+            .alpha(1f)
+            .setDuration(160)
+            .start()
         scheduleControlsAutoHide()
     }
 
     private fun hideControls() {
         val isPlaying = try { playerReady && videoView.isPlaying } catch (_: Throwable) { false }
-        if (!isPlaying) return
+        if (!isPlaying || isUserTrackingSeek) return
         isControlsVisible = false
-        hudOverlay.visibility = View.GONE
+        mainHandler.removeCallbacks(hideControlsRunnable)
+        hudOverlay.animate().cancel()
+        hudOverlay.animate()
+            .alpha(0f)
+            .setDuration(180)
+            .withEndAction {
+                if (!isControlsVisible) {
+                    hudOverlay.visibility = View.GONE
+                }
+            }
+            .start()
         hideSystemUI()
     }
 
-    private fun showSystemUI() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            window.insetsController?.show(android.view.WindowInsets.Type.systemBars())
-        } else {
-            @Suppress("DEPRECATION")
-            window.decorView.systemUiVisibility = (
-                View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-                or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-            )
-        }
+    private fun hideSystemUI() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                window.insetsController?.let { controller ->
+                    controller.hide(WindowInsets.Type.systemBars())
+                    controller.systemBarsBehavior =
+                        WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                window.decorView.systemUiVisibility = (
+                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                        or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                        or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                        or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                        or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        or View.SYSTEM_UI_FLAG_FULLSCREEN
+                    )
+            }
+        } catch (_: Throwable) {}
     }
 
-    private fun hideSystemUI() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            window.insetsController?.let { controller ->
-                controller.hide(android.view.WindowInsets.Type.systemBars())
-                controller.systemBarsBehavior = android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            }
-        } else {
-            @Suppress("DEPRECATION")
-            window.decorView.systemUiVisibility = (
-                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-                or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-                or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                or View.SYSTEM_UI_FLAG_FULLSCREEN
-            )
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            hideSystemUI()
         }
     }
 
@@ -2136,14 +2011,22 @@ class VideoPlayerActivity : Activity() {
 
     private fun scheduleControlsAutoHide() {
         mainHandler.removeCallbacks(hideControlsRunnable)
-        mainHandler.postDelayed(hideControlsRunnable, 3000)
+        val isPlaying = try { playerReady && videoView.isPlaying } catch (_: Throwable) { false }
+        if (isPlaying && !isUserTrackingSeek) {
+            mainHandler.postDelayed(hideControlsRunnable, CONTROLS_HIDE_DELAY_MS)
+        }
     }
 
     private fun formatTime(millis: Int): String {
         val totalSecs = (millis / 1000).coerceAtLeast(0)
-        val mins = totalSecs / 60
+        val hours = totalSecs / 3600
+        val mins = (totalSecs % 3600) / 60
         val secs = totalSecs % 60
-        return String.format(Locale.US, "%02d:%02d", mins, secs)
+        return if (hours > 0) {
+            String.format(Locale.US, "%d:%02d:%02d", hours, mins, secs)
+        } else {
+            String.format(Locale.US, "%02d:%02d", mins, secs)
+        }
     }
 
     private fun saveCurrentPlaybackPosition() {
@@ -2156,45 +2039,255 @@ class VideoPlayerActivity : Activity() {
                 val prefs = getSharedPreferences(PREFS_PLAYBACK, Context.MODE_PRIVATE)
                 prefs.edit().apply {
                     if (total > 0 && current < total - 2000 && current > 1000) {
-                        this.putInt(uriStr, current)
-                    } else if (current >= total - 2000) {
-                        this.remove(uriStr)
+                        putInt(uriStr, current)
+                    } else if (total > 0 && current >= total - 2000) {
+                        remove(uriStr)
                     }
-                    this.apply()
+                    apply()
                 }
             }
         } catch (_: Throwable) {}
     }
 
-    private fun createMechanicalButtonBackground(isAmber: Boolean): LayerDrawable {
-        val accentColor = if (isAmber) Color.parseColor("#F59E0B") else Color.parseColor("#00F0FF")
-        val baseColor = Color.parseColor("#141A24")
-
-        val border = GradientDrawable().apply {
-            this.shape = GradientDrawable.RECTANGLE
-            this.cornerRadius = dp(6).toFloat()
-            this.setStroke(dp(1), Color.parseColor("#27354A"))
-            this.setColor(baseColor)
-        }
-
-        val highlight = GradientDrawable().apply {
-            this.shape = GradientDrawable.RECTANGLE
-            this.cornerRadius = dp(6).toFloat()
-            this.setStroke(dp(1), accentColor)
-            this.setColor(Color.TRANSPARENT)
-        }
-
-        return LayerDrawable(arrayOf(border, highlight)).apply {
-            this.setLayerInset(1, 0, 0, 0, 0)
+    // ==================== VECTOR DRAWABLE HELPERS ====================
+    private fun createCircleTapDrawable(): GradientDrawable {
+        return GradientDrawable().apply {
+            this.shape = GradientDrawable.OVAL
+            this.setColor(Color.parseColor("#33000000"))
         }
     }
 
-    // ==================== PICTURE-IN-PICTURE (PIP) ====================
+    private fun createBackArrowDrawable(color: Int): Drawable {
+        val s = dp(24)
+        return object : Drawable() {
+            private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                this.color = color
+                this.style = Paint.Style.STROKE
+                this.strokeWidth = dp(2).toFloat()
+                this.strokeCap = Paint.Cap.ROUND
+                this.strokeJoin = Paint.Join.ROUND
+            }
+            override fun getIntrinsicWidth(): Int = s
+            override fun getIntrinsicHeight(): Int = s
+            override fun draw(canvas: Canvas) {
+                val cx = bounds.exactCenterX()
+                val cy = bounds.exactCenterY()
+                val d = dp(6).toFloat()
+                val path = Path().apply {
+                    moveTo(cx + d * 1.1f, cy)
+                    lineTo(cx - d, cy)
+                    moveTo(cx - d * 0.2f, cy - d * 0.85f)
+                    lineTo(cx - d, cy)
+                    lineTo(cx - d * 0.2f, cy + d * 0.85f)
+                }
+                canvas.drawPath(path, paint)
+            }
+            override fun setAlpha(alpha: Int) { paint.alpha = alpha }
+            override fun setColorFilter(colorFilter: ColorFilter?) { paint.colorFilter = colorFilter }
+            @Deprecated("Deprecated in Java")
+            override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+        }
+    }
+
+    private fun createPlayDrawable(color: Int): Drawable {
+        val s = dp(28)
+        return object : Drawable() {
+            private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                this.color = color
+                this.style = Paint.Style.FILL
+            }
+            override fun getIntrinsicWidth(): Int = s
+            override fun getIntrinsicHeight(): Int = s
+            override fun draw(canvas: Canvas) {
+                val cx = bounds.exactCenterX()
+                val cy = bounds.exactCenterY()
+                val r = dp(10).toFloat()
+                val path = Path().apply {
+                    moveTo(cx - r * 0.65f, cy - r)
+                    lineTo(cx + r * 0.95f, cy)
+                    lineTo(cx - r * 0.65f, cy + r)
+                    close()
+                }
+                canvas.drawPath(path, paint)
+            }
+            override fun setAlpha(alpha: Int) { paint.alpha = alpha }
+            override fun setColorFilter(colorFilter: ColorFilter?) { paint.colorFilter = colorFilter }
+            @Deprecated("Deprecated in Java")
+            override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+        }
+    }
+
+    private fun createPauseDrawable(color: Int): Drawable {
+        val s = dp(28)
+        return object : Drawable() {
+            private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                this.color = color
+                this.style = Paint.Style.FILL
+            }
+            override fun getIntrinsicWidth(): Int = s
+            override fun getIntrinsicHeight(): Int = s
+            override fun draw(canvas: Canvas) {
+                val cx = bounds.exactCenterX()
+                val cy = bounds.exactCenterY()
+                val barW = dp(4).toFloat()
+                val barH = dp(18).toFloat()
+                val gap = dp(5).toFloat()
+                val radius = dp(2).toFloat()
+                canvas.drawRoundRect(
+                    cx - gap / 2f - barW,
+                    cy - barH / 2f,
+                    cx - gap / 2f,
+                    cy + barH / 2f,
+                    radius,
+                    radius,
+                    paint
+                )
+                canvas.drawRoundRect(
+                    cx + gap / 2f,
+                    cy - barH / 2f,
+                    cx + gap / 2f + barW,
+                    cy + barH / 2f,
+                    radius,
+                    radius,
+                    paint
+                )
+            }
+            override fun setAlpha(alpha: Int) { paint.alpha = alpha }
+            override fun setColorFilter(colorFilter: ColorFilter?) { paint.colorFilter = colorFilter }
+            @Deprecated("Deprecated in Java")
+            override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+        }
+    }
+
+    private fun createSkipTrackDrawable(isNext: Boolean, color: Int): Drawable {
+        val s = dp(22)
+        return object : Drawable() {
+            private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                this.color = color
+                this.style = Paint.Style.FILL
+            }
+            override fun getIntrinsicWidth(): Int = s
+            override fun getIntrinsicHeight(): Int = s
+            override fun draw(canvas: Canvas) {
+                val cx = bounds.exactCenterX()
+                val cy = bounds.exactCenterY()
+                val h = dp(7).toFloat()
+                val barW = dp(3).toFloat()
+                if (isNext) {
+                    val tri = Path().apply {
+                        moveTo(cx - h, cy - h)
+                        lineTo(cx + h * 0.4f, cy)
+                        lineTo(cx - h, cy + h)
+                        close()
+                    }
+                    canvas.drawPath(tri, paint)
+                    canvas.drawRect(cx + h * 0.55f, cy - h, cx + h * 0.55f + barW, cy + h, paint)
+                } else {
+                    canvas.drawRect(cx - h * 0.55f - barW, cy - h, cx - h * 0.55f, cy + h, paint)
+                    val tri = Path().apply {
+                        moveTo(cx + h, cy - h)
+                        lineTo(cx - h * 0.4f, cy)
+                        lineTo(cx + h, cy + h)
+                        close()
+                    }
+                    canvas.drawPath(tri, paint)
+                }
+            }
+            override fun setAlpha(alpha: Int) { paint.alpha = alpha }
+            override fun setColorFilter(colorFilter: ColorFilter?) { paint.colorFilter = colorFilter }
+            @Deprecated("Deprecated in Java")
+            override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+        }
+    }
+
+    private fun createStarDrawable(filled: Boolean, color: Int): Drawable {
+        val s = dp(22)
+        return object : Drawable() {
+            private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                this.color = color
+                this.style = if (filled) Paint.Style.FILL else Paint.Style.STROKE
+                this.strokeWidth = dp(2).toFloat() * 0.85f
+                this.strokeJoin = Paint.Join.ROUND
+            }
+            override fun getIntrinsicWidth(): Int = s
+            override fun getIntrinsicHeight(): Int = s
+            override fun draw(canvas: Canvas) {
+                val cx = bounds.exactCenterX()
+                val cy = bounds.exactCenterY()
+                val outerR = dp(9).toFloat()
+                val innerR = dp(4).toFloat()
+                val path = Path()
+                for (i in 0 until 10) {
+                    val angle = Math.toRadians((-90 + i * 36).toDouble())
+                    val r = if (i % 2 == 0) outerR else innerR
+                    val px = (cx + r * Math.cos(angle)).toFloat()
+                    val py = (cy + r * Math.sin(angle)).toFloat()
+                    if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
+                }
+                path.close()
+                canvas.drawPath(path, paint)
+            }
+            override fun setAlpha(alpha: Int) { paint.alpha = alpha }
+            override fun setColorFilter(colorFilter: ColorFilter?) { paint.colorFilter = colorFilter }
+            @Deprecated("Deprecated in Java")
+            override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+        }
+    }
+
+    private fun createMusicNoteDrawable(color: Int): Drawable {
+        val s = dp(22)
+        return object : Drawable() {
+            private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                this.color = color
+                this.style = Paint.Style.FILL
+            }
+            private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                this.color = color
+                this.style = Paint.Style.STROKE
+                this.strokeWidth = dp(2).toFloat()
+                this.strokeCap = Paint.Cap.ROUND
+            }
+            override fun getIntrinsicWidth(): Int = s
+            override fun getIntrinsicHeight(): Int = s
+            override fun draw(canvas: Canvas) {
+                val cx = bounds.exactCenterX()
+                val cy = bounds.exactCenterY()
+                val noteX = cx - dp(2).toFloat()
+                val noteY = cy + dp(4).toFloat()
+                canvas.drawCircle(noteX, noteY, dp(3).toFloat(), fillPaint)
+                canvas.drawLine(
+                    noteX + dp(2).toFloat(),
+                    noteY,
+                    noteX + dp(2).toFloat(),
+                    cy - dp(7).toFloat(),
+                    strokePaint
+                )
+                canvas.drawLine(
+                    noteX + dp(2).toFloat(),
+                    cy - dp(7).toFloat(),
+                    cx + dp(6).toFloat(),
+                    cy - dp(5).toFloat(),
+                    strokePaint
+                )
+            }
+            override fun setAlpha(alpha: Int) {
+                fillPaint.alpha = alpha
+                strokePaint.alpha = alpha
+            }
+            override fun setColorFilter(colorFilter: ColorFilter?) {
+                fillPaint.colorFilter = colorFilter
+                strokePaint.colorFilter = colorFilter
+            }
+            @Deprecated("Deprecated in Java")
+            override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+        }
+    }
+
+    // ==================== PICTURE-IN-PICTURE (PRESERVED BACKGROUND INTEGRATION) ====================
     private fun getClampedAspectRatio(): Rational {
         val w = if (videoW > 0) videoW else 16
         val h = if (videoH > 0) videoH else 9
         val ratio = w.toDouble() / h.toDouble()
-        // Android PiP aspect ratio clamp range: 1:2.39 to 2.39:1
         return when {
             ratio < 0.41841 -> Rational(100, 239)
             ratio > 2.39000 -> Rational(239, 100)
@@ -2224,18 +2317,14 @@ class VideoPlayerActivity : Activity() {
     }
 
     private fun updatePipActions() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            if (isInPictureInPictureMode) {
-                buildPipParams()?.let { params ->
-                    try {
-                        setPictureInPictureParams(params)
-                    } catch (_: Throwable) {}
-                }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && isInPictureInPictureMode) {
+            buildPipParams()?.let { params ->
+                try { setPictureInPictureParams(params) } catch (_: Throwable) {}
             }
         }
     }
 
-    private fun enterPipMode() {
+    private fun enterPipModeIfAllowed() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             try {
                 val params = buildPipParams()
@@ -2244,11 +2333,7 @@ class VideoPlayerActivity : Activity() {
                 } else {
                     enterPictureInPictureMode()
                 }
-            } catch (t: Throwable) {
-                flashTitleBanner("PiP not supported on this device")
-            }
-        } else {
-            flashTitleBanner("PiP requires Android 8.0+")
+            } catch (_: Throwable) {}
         }
     }
 
@@ -2257,7 +2342,7 @@ class VideoPlayerActivity : Activity() {
         if (autoPipEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val isPlaying = try { playerReady && videoView.isPlaying } catch (_: Throwable) { false }
             if (isPlaying && !isInPictureInPictureMode) {
-                enterPipMode()
+                enterPipModeIfAllowed()
             }
         }
     }
@@ -2268,13 +2353,12 @@ class VideoPlayerActivity : Activity() {
             hudOverlay.visibility = View.GONE
             FloatingBubbleService.setOmniDropForeground(false)
         } else {
-            hudOverlay.visibility = View.VISIBLE
+            showControls()
             FloatingBubbleService.setOmniDropForeground(true)
-            resetAutoHideTimer()
         }
     }
 
-    // ==================== AUDIO EXTRACTION HUD ====================
+    // ==================== AUDIO EXTRACTION MODAL ====================
     private var audioExtractDialogOverlay: FrameLayout? = null
 
     private fun triggerAudioExtraction() {
@@ -2286,21 +2370,20 @@ class VideoPlayerActivity : Activity() {
         try {
             if (playerReady && videoView.isPlaying) {
                 videoView.pause()
-                playPauseButton.text = "▶"
+                updatePlayPauseIcon(isPlaying = false)
             }
         } catch (_: Throwable) {}
 
         audioExtractDialogOverlay?.let { try { rootContainer.removeView(it) } catch (_: Throwable) {} }
 
         val overlay = FrameLayout(this).apply {
-            this.setBackgroundColor(Color.parseColor("#D0000000"))
+            this.setBackgroundColor(Color.parseColor("#CC000000"))
             this.isClickable = true
             this.isFocusable = true
-            val lp = FrameLayout.LayoutParams(
+            this.layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
-            this.layoutParams = lp
         }
         audioExtractDialogOverlay = overlay
 
@@ -2309,11 +2392,10 @@ class VideoPlayerActivity : Activity() {
             this.setPadding(dp(20), dp(18), dp(20), dp(18))
             this.background = GradientDrawable().apply {
                 this.shape = GradientDrawable.RECTANGLE
-                this.cornerRadius = dp(12).toFloat()
-                this.setColor(Color.parseColor("#0F172A"))
-                this.setStroke(dp(1), Color.parseColor("#3300F0FF"))
+                this.cornerRadius = dp(16).toFloat()
+                this.setColor(Color.parseColor("#161616"))
             }
-            val cardLp = FrameLayout.LayoutParams(
+            this.layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT
             ).apply {
@@ -2321,33 +2403,30 @@ class VideoPlayerActivity : Activity() {
                 this.leftMargin = dp(24)
                 this.rightMargin = dp(24)
             }
-            this.layoutParams = cardLp
         }
 
         val titleTv = TextView(this).apply {
-            this.text = "EXTRACT AUDIO // .M4A"
+            this.text = "Extract audio"
             this.setTextColor(Color.WHITE)
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            this.typeface = Typeface.MONOSPACE
-            this.setTypeface(this.typeface, Typeface.BOLD)
+            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            this.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         }
         card.addView(titleTv)
 
         val subTitleTv = TextView(this).apply {
             this.text = currentItem.title
-            this.setTextColor(Color.parseColor("#94A3B8"))
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            this.typeface = Typeface.MONOSPACE
+            this.setTextColor(Color.parseColor("#9CA3AF"))
+            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            this.typeface = Typeface.SANS_SERIF
             this.setSingleLine(true)
-            this.ellipsize = android.text.TextUtils.TruncateAt.END
-            val lp = LinearLayout.LayoutParams(
+            this.ellipsize = TextUtils.TruncateAt.END
+            this.layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
                 this.topMargin = dp(4)
-                this.bottomMargin = dp(14)
+                this.bottomMargin = dp(16)
             }
-            this.layoutParams = lp
         }
         card.addView(subTitleTv)
 
@@ -2355,90 +2434,90 @@ class VideoPlayerActivity : Activity() {
             this.isIndeterminate = false
             this.max = 100
             this.progress = 0
-            val lp = LinearLayout.LayoutParams(
+            this.progressTintList = ColorStateList.valueOf(Color.parseColor(ACCENT_HEX))
+            this.progressBackgroundTintList = ColorStateList.valueOf(Color.parseColor("#33FFFFFF"))
+            this.layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 dp(6)
             ).apply {
-                this.bottomMargin = dp(8)
-            }
-            this.layoutParams = lp
-            this.progressDrawable = GradientDrawable().apply {
-                this.shape = GradientDrawable.RECTANGLE
-                this.cornerRadius = dp(3).toFloat()
-                this.setColor(Color.parseColor("#00F0FF"))
+                this.bottomMargin = dp(10)
             }
         }
         card.addView(progressBar)
 
         val statusTv = TextView(this).apply {
             this.text = "Extracting audio track (0%)..."
-            this.setTextColor(Color.parseColor("#38BDF8"))
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            this.typeface = Typeface.MONOSPACE
+            this.setTextColor(Color.parseColor("#D1D5DB"))
+            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            this.typeface = Typeface.SANS_SERIF
         }
         card.addView(statusTv)
 
         val buttonRow = LinearLayout(this).apply {
             this.orientation = LinearLayout.HORIZONTAL
             this.gravity = Gravity.END
-            val lp = LinearLayout.LayoutParams(
+            this.layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
                 this.topMargin = dp(16)
             }
-            this.layoutParams = lp
             this.visibility = View.GONE
         }
 
         val openBtn = TextView(this).apply {
-            this.text = "OPEN"
-            this.setTextColor(Color.parseColor("#00F0FF"))
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            this.typeface = Typeface.MONOSPACE
-            this.setPadding(dp(14), dp(8), dp(14), dp(8))
-            this.background = createMechanicalButtonBackground(true)
-            val lp = LinearLayout.LayoutParams(
+            this.text = "Open"
+            this.setTextColor(Color.WHITE)
+            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            this.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            this.setPadding(dp(16), dp(8), dp(16), dp(8))
+            this.background = GradientDrawable().apply {
+                this.shape = GradientDrawable.RECTANGLE
+                this.cornerRadius = dp(12).toFloat()
+                this.setColor(Color.parseColor(ACCENT_HEX))
+            }
+            this.layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
                 this.rightMargin = dp(8)
             }
-            this.layoutParams = lp
         }
 
         val shareBtn = TextView(this).apply {
-            this.text = "SHARE"
-            this.setTextColor(Color.parseColor("#38BDF8"))
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            this.typeface = Typeface.MONOSPACE
-            this.setPadding(dp(14), dp(8), dp(14), dp(8))
-            this.background = createMechanicalButtonBackground(false)
-            val lp = LinearLayout.LayoutParams(
+            this.text = "Share"
+            this.setTextColor(Color.WHITE)
+            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            this.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            this.setPadding(dp(16), dp(8), dp(16), dp(8))
+            this.background = GradientDrawable().apply {
+                this.shape = GradientDrawable.RECTANGLE
+                this.cornerRadius = dp(12).toFloat()
+                this.setColor(Color.parseColor("#2A2A2A"))
+            }
+            this.layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
                 this.rightMargin = dp(8)
             }
-            this.layoutParams = lp
         }
 
         val closeBtn = TextView(this).apply {
-            this.text = "CLOSE"
-            this.setTextColor(Color.parseColor("#94A3B8"))
-            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            this.typeface = Typeface.MONOSPACE
+            this.text = "Close"
+            this.setTextColor(Color.parseColor("#9CA3AF"))
+            this.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            this.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             this.setPadding(dp(14), dp(8), dp(14), dp(8))
-            this.background = createMechanicalButtonBackground(false)
             this.setOnClickListener {
                 try { rootContainer.removeView(overlay) } catch (_: Throwable) {}
                 audioExtractDialogOverlay = null
             }
         }
 
-        buttonRow.addView(openBtn)
-        buttonRow.addView(shareBtn)
         buttonRow.addView(closeBtn)
+        buttonRow.addView(shareBtn)
+        buttonRow.addView(openBtn)
         card.addView(buttonRow)
         overlay.addView(card)
         rootContainer.addView(overlay)
@@ -2457,26 +2536,26 @@ class VideoPlayerActivity : Activity() {
                 mainHandler.post {
                     progressBar.progress = 100
                     statusTv.text = "Saved to Music/OmniDrop ($fileName)"
-                    statusTv.setTextColor(Color.parseColor("#10B981"))
+                    statusTv.setTextColor(Color.parseColor("#34D399"))
                     buttonRow.visibility = View.VISIBLE
                     openBtn.setOnClickListener {
                         try {
                             val intent = Intent(Intent.ACTION_VIEW).apply {
-                                this.setDataAndType(outUri, "audio/*")
-                                this.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                                setDataAndType(outUri, "audio/*")
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
                             }
                             startActivity(intent)
-                        } catch (e: Exception) {
-                            flashTitleBanner("No audio player found to open file")
+                        } catch (_: Exception) {
+                            showToastBanner("No audio player found")
                         }
                     }
                     shareBtn.setOnClickListener {
                         try {
                             val intent = Intent(Intent.ACTION_SEND).apply {
-                                this.type = "audio/*"
-                                this.putExtra(Intent.EXTRA_STREAM, outUri)
-                                this.putExtra(Intent.EXTRA_SUBJECT, fileName)
-                                this.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                type = "audio/*"
+                                putExtra(Intent.EXTRA_STREAM, outUri)
+                                putExtra(Intent.EXTRA_SUBJECT, fileName)
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                             }
                             startActivity(Intent.createChooser(intent, "Share Audio"))
                         } catch (_: Exception) {}
@@ -2485,12 +2564,12 @@ class VideoPlayerActivity : Activity() {
             },
             onError = { errMsg ->
                 mainHandler.post {
-                    statusTv.text = "Extraction failed: $errMsg"
-                    statusTv.setTextColor(Color.parseColor("#F43F5E"))
+                    statusTv.text = "Could not extract audio: $errMsg"
+                    statusTv.setTextColor(Color.parseColor("#F87171"))
                     buttonRow.visibility = View.VISIBLE
                     openBtn.visibility = View.GONE
                     shareBtn.visibility = View.GONE
-                    closeBtn.text = "DISMISS"
+                    closeBtn.text = "Dismiss"
                 }
             }
         )
@@ -2505,14 +2584,14 @@ class VideoPlayerActivity : Activity() {
             val isPlaying = try { playerReady && videoView.isPlaying } catch (_: Throwable) { false }
             if (isPlaying) {
                 try { videoView.pause() } catch (_: Throwable) {}
-                playPauseButton.text = "▶"
+                updatePlayPauseIcon(isPlaying = false)
             }
         } else {
             FloatingBubbleService.setOmniDropForeground(false)
         }
         mainHandler.removeCallbacks(updateProgressRunnable)
         mainHandler.removeCallbacks(hideControlsRunnable)
-        mainHandler.removeCallbacks(hideTitleFlashRunnable)
+        mainHandler.removeCallbacks(hideToastBannerRunnable)
     }
 
     override fun onStop() {
@@ -2525,23 +2604,24 @@ class VideoPlayerActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        loadNativeSettings(applyInitialPlaybackDefaults = false)
+        loadNativeSettings()
         applyWindowFlagsFromSettings()
         val inPip = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) isInPictureInPictureMode else false
         if (!inPip) {
             FloatingBubbleService.setOmniDropForeground(true)
+            hideSystemUI()
             if (isControlsVisible) {
                 scheduleControlsAutoHide()
-            } else {
-                hideSystemUI()
+            }
+            if (playerReady && try { videoView.isPlaying } catch (_: Throwable) { false }) {
+                mainHandler.removeCallbacks(updateProgressRunnable)
+                mainHandler.post(updateProgressRunnable)
             }
         }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        outState.putInt("saved_speed", currentSpeedIndex)
-        outState.putBoolean("orient_locked", isOrientationLockedByUser)
         outState.putInt("saved_index", currentIndex)
         outState.putString("saved_repeat", currentRepeatMode)
     }

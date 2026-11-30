@@ -558,7 +558,7 @@ export const VideosScreen: React.FC<VideosScreenProps> = ({
           <div className="space-y-1">
             <h3 className="text-base font-bold text-white">Media permission required</h3>
             <p className="text-xs text-neutral-400">
-              Allow media access so J-TEC Downloader can display and play your saved videos.
+              Allow media access so OmniDrop can display and play your saved videos.
             </p>
           </div>
           <button type="button" onClick={handleRequestPermission} className="vis-btn w-full py-3 rounded-xl text-sm">

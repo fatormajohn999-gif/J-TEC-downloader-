@@ -412,7 +412,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
         setModalState({
           isOpen: true,
           title: 'Already Added',
-          message: 'The J-TEC quick tile is already in your Android Quick Settings.',
+          message: 'The OmniDrop Tab tile is already in your Android Quick Settings.',
           actionLabel: 'OK',
           onAction: () => setModalState((prev) => ({ ...prev, isOpen: false })),
         });
@@ -420,7 +420,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
         setModalState({
           isOpen: true,
           title: 'Add Quick Settings Tile',
-          message: 'Pull down your notification panel twice, tap Edit, and drag the J-TEC Downloader tile into your Quick Settings.',
+          message: 'Pull down your notification panel twice, tap Edit, and drag the OmniDrop Tab tile into your Quick Settings.',
           actionLabel: 'Got it',
           onAction: () => setModalState((prev) => ({ ...prev, isOpen: false })),
         });
@@ -429,7 +429,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
       setModalState({
         isOpen: true,
         title: 'Add Quick Settings Tile',
-        message: 'Pull down Quick Settings, tap Edit, and add the J-TEC Downloader tile.',
+        message: 'Pull down Quick Settings, tap Edit, and add the OmniDrop Tab tile.',
         actionLabel: 'OK',
         onAction: () => setModalState((prev) => ({ ...prev, isOpen: false })),
       });
@@ -722,7 +722,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                   }
                 )}
                 {renderToggle(
-                  'Hide inside J-TEC Downloader',
+                  'Hide inside OmniDrop',
                   'Only show the floating tab when browsing other apps',
                   floatingHideInsideApp,
                   () => {
@@ -1200,7 +1200,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
 
         {renderToggle(
           'Check for updates automatically',
-          'Notify you when a new version of J-TEC Downloader is available',
+          'Notify you when a new version of OmniDrop is available',
           autoCheckUpdates,
           () => {
             const next = !autoCheckUpdates;

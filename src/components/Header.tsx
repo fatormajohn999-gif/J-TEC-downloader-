@@ -17,16 +17,13 @@ export const Header: React.FC<HeaderProps> = ({
   return (
     <header className="sticky top-0 z-40 bg-black/95 backdrop-blur-md border-b border-white/[0.06] px-4 py-2.5">
       <div className="max-w-md mx-auto flex items-center justify-between gap-3">
-        {/* Clean VISHO-inspired Wordmark */}
+        {/* Clean Wordmark */}
         <div className="flex items-center gap-2 min-w-0">
           <span className="font-display text-xl font-extrabold tracking-tight text-white flex items-center whitespace-nowrap">
-            J-TEC
+            OmniDrop
             <span className="inline-flex items-center justify-center w-5 h-5 rounded-full bg-accent text-white text-[10px] ml-1.5">
               ▶
             </span>
-          </span>
-          <span className="text-xs font-medium text-neutral-400 truncate">
-            Downloader
           </span>
         </div>
 
@@ -84,7 +81,7 @@ export const Header: React.FC<HeaderProps> = ({
       {showIOSModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4 backdrop-blur-sm animate-fade-in">
           <div className="vis-surface w-full max-w-sm rounded-2xl p-6 shadow-2xl space-y-4">
-            <h3 className="text-base font-bold text-white">Install J-TEC Downloader</h3>
+            <h3 className="text-base font-bold text-white">Install OmniDrop</h3>
             <ol className="text-xs text-neutral-300 space-y-2 list-decimal list-inside bg-neutral-900 p-4 rounded-xl border border-white/[0.08]">
               <li>Tap the <strong className="text-white">Share</strong> button in Safari.</li>
               <li>Select <strong className="text-accent">Add to Home Screen</strong>.</li>

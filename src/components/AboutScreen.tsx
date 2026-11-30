@@ -261,7 +261,7 @@ export const AboutScreen: React.FC<AboutScreenProps> = ({
             <EmptyState
               icon={Sparkles}
               title="No release notes loaded"
-              message="Check for the latest J-TEC Downloader release notes."
+              message="Check for the latest OmniDrop release notes."
             />
             {onRefreshRelease && (
               <button
@@ -342,7 +342,7 @@ export const AboutScreen: React.FC<AboutScreenProps> = ({
             },
             {
               title: '2. Share directly from other apps',
-              body: 'Tap Share inside any supported social app and pick J-TEC Downloader to load and save the media right away.',
+              body: 'Tap Share inside any supported social app and pick OmniDrop to load and save the media right away.',
             },
             {
               title: '3. Floating quick-download button',
@@ -482,7 +482,7 @@ export const AboutScreen: React.FC<AboutScreenProps> = ({
           <div>
             <h4 className="font-bold text-white mb-1 text-sm">No Ads &amp; No Tracking</h4>
             <p>
-              J-TEC Downloader has no user accounts, no advertising networks, and no analytics trackers.
+              OmniDrop has no user accounts, no advertising networks, and no analytics trackers.
             </p>
           </div>
           <div>
@@ -627,7 +627,7 @@ export const AboutScreen: React.FC<AboutScreenProps> = ({
       >
         <div>
           <div className="text-sm font-medium text-white">App Version</div>
-          <div className="text-xs text-neutral-400 mt-0.5">J-TEC Downloader for Android</div>
+          <div className="text-xs text-neutral-400 mt-0.5">OmniDrop for Android</div>
         </div>
         <span className="text-xs font-semibold text-neutral-300 tabular-nums">
           v1.0.{appVersion.versionCode} ({appVersion.versionName})

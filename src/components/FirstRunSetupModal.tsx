@@ -118,7 +118,7 @@ export const FirstRunSetupModal: React.FC<FirstRunSetupModalProps> = ({
         <div className="flex items-center justify-between pb-3 border-b border-white/[0.08]">
           <div className="min-w-0">
             <h3 className="text-base font-bold text-white truncate">
-              Welcome to J-TEC Downloader
+              Welcome to OmniDrop
             </h3>
             <p className="text-xs text-neutral-400 tabular-nums">
               Step {step} of 3
@@ -218,7 +218,7 @@ export const FirstRunSetupModal: React.FC<FirstRunSetupModalProps> = ({
               </h4>
             </div>
             <p className="text-xs text-neutral-400 leading-relaxed">
-              Lets J-TEC Downloader organize, play, and manage videos and photos saved to your device gallery.
+              Lets OmniDrop organize, play, and manage videos and photos saved to your device gallery.
             </p>
 
             <div className="p-3.5 rounded-xl bg-[#1d1d1d] border border-white/[0.06] flex items-center justify-between gap-2">
@@ -264,7 +264,7 @@ export const FirstRunSetupModal: React.FC<FirstRunSetupModalProps> = ({
                   Battery optimization
                 </div>
                 <div className="text-[11px] text-neutral-400 mt-0.5">
-                  {checks.batteryUnrestricted ? 'Unrestricted' : 'Tap to set J-TEC Downloader to Unrestricted'}
+                  {checks.batteryUnrestricted ? 'Unrestricted' : 'Tap to set OmniDrop to Unrestricted'}
                 </div>
               </div>
               {checks.batteryUnrestricted ? (

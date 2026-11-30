@@ -52,7 +52,7 @@ export const BootSplash: React.FC<BootSplashProps> = ({
 
         <div className="text-center space-y-1">
           <div className="font-display text-xl font-extrabold tracking-tight text-white">
-            J-TEC Downloader
+            OmniDrop
           </div>
           <div className="text-xs text-neutral-400">
             Preparing your media library
