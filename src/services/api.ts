@@ -276,9 +276,20 @@ export async function resolveAuthoritativeServerConfig(
 
 export type DevAuthProbeErrorKind =
   | 'missing_config'
+  | 'timeout'
   | 'network_error'
   | 'http_error'
   | 'invalid_response';
+
+export type DevAuthFailureType =
+  | 'missing_config'
+  | 'timeout'
+  | 'network_error'
+  | 'http_404'
+  | 'missing_auth_routes'
+  | 'gateway_unavailable'
+  | 'invalid_json'
+  | 'http_error';
 
 export interface DevAuthStatusData {
   ready: boolean;
@@ -287,14 +298,30 @@ export interface DevAuthStatusData {
   persistenceMode?: string;
 }
 
+export interface ProbeAttemptDiagnostic {
+  endpoint: string;
+  httpStatus: number | null;
+  contentType: string | null;
+  elapsedMs: number;
+  isJson: boolean;
+  outcome: 'ok' | 'timeout' | 'network_error' | 'http_error' | 'invalid_json';
+}
+
 export interface SafeProbeDiagnostics {
   serverRole: 'primary' | 'backup';
-  healthStatus?: number;
-  devStatusStatus?: number;
+  endpoint: string;
+  healthStatus?: number | null;
+  healthContentType?: string | null;
+  healthElapsedMs?: number;
+  devStatusStatus?: number | null;
+  devStatusContentType?: string | null;
+  devStatusElapsedMs?: number;
   serviceLabel?: string;
   buildId?: string;
-  isJson: boolean;
+  isJson: boolean | null;
   devAuthMounted?: boolean;
+  failureType?: DevAuthFailureType;
+  probes: ProbeAttemptDiagnostic[];
 }
 
 export type DevAuthProbeResult =
@@ -302,16 +329,24 @@ export type DevAuthProbeResult =
       ok: true;
       baseUrl: string;
       role: 'primary' | 'backup';
+      authPrefix: '/api/dev' | '/dev';
       status: DevAuthStatusData;
       diagnostics: SafeProbeDiagnostics;
     }
   | {
       ok: false;
       kind: DevAuthProbeErrorKind;
+      failureType: DevAuthFailureType;
       httpStatus?: number;
       message: string;
       diagnostics?: SafeProbeDiagnostics;
     };
+
+function sanitizeContentType(raw: string | null | undefined): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const base = raw.split(';')[0].trim().toLowerCase();
+  return base || null;
+}
 
 export async function probeDevAuthStatus(
   settings: AppSettings,
@@ -326,7 +361,7 @@ export async function probeDevAuthStatus(
 ): Promise<DevAuthProbeResult> {
   const isNative = options?.isNative ?? Capacitor.isNativePlatform();
   const fetchFn = options?.fetchImpl ?? fetch;
-  const timeoutMs = options?.timeoutMs ?? 15000;
+  const timeoutMs = options?.timeoutMs ?? 45000;
   const rawCandidates =
     options?.candidates ??
     buildCandidateServers(settings, {
@@ -337,23 +372,87 @@ export async function probeDevAuthStatus(
   const targets: ServerTarget[] = rawCandidates.map((c) => ({
     role: c.role,
     baseUrl: c.baseUrl,
-    apiKey: (c as ServerTarget).apiKey || (c.role === 'backup' ? (settings.backupApiKey || '') : (settings.apiKey || '')),
+    apiKey:
+      (c as ServerTarget).apiKey ||
+      (c.role === 'backup' ? settings.backupApiKey || '' : settings.apiKey || ''),
   }));
 
   if (targets.length === 0) {
     return {
       ok: false,
       kind: 'missing_config',
+      failureType: 'missing_config',
       message: 'No backend server is configured on this device.',
     };
   }
 
   let lastFailure: {
     kind: Exclude<DevAuthProbeErrorKind, 'missing_config'>;
+    failureType: Exclude<DevAuthFailureType, 'missing_config'>;
     httpStatus?: number;
     message: string;
     diagnostics?: SafeProbeDiagnostics;
   } | null = null;
+
+  const readJsonSafely = async (
+    res: globalThis.Response
+  ): Promise<{ parsed: unknown; isJsonBody: boolean }> => {
+    try {
+      if (typeof res.text === 'function') {
+        const text = await res.text();
+        if (!text || !text.trim()) {
+          return { parsed: null, isJsonBody: false };
+        }
+        try {
+          return { parsed: JSON.parse(text), isJsonBody: true };
+        } catch {
+          return { parsed: null, isJsonBody: false };
+        }
+      }
+      const parsed = await res.json();
+      return { parsed, isJsonBody: true };
+    } catch {
+      return { parsed: null, isJsonBody: false };
+    }
+  };
+
+  const runTimedGet = async (
+    url: string,
+    endpointPath: '/health' | '/api/dev/status' | '/dev/status',
+    headers: Record<string, string>,
+    probeTimeoutMs: number
+  ): Promise<
+    | { ok: true; res: globalThis.Response; contentType: string | null; elapsedMs: number }
+    | { ok: false; isTimeout: boolean; isOffline: boolean; elapsedMs: number }
+  > => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), probeTimeoutMs);
+    const startMs = Date.now();
+    try {
+      const res = await fetchFn(url, {
+        method: 'GET',
+        headers,
+        credentials: isNative ? 'omit' : 'include',
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      const elapsedMs = Math.max(0, Date.now() - startMs);
+      const contentType = sanitizeContentType(res.headers?.get?.('content-type'));
+      return { ok: true, res, contentType, elapsedMs };
+    } catch (err) {
+      const elapsedMs = Math.max(0, Date.now() - startMs);
+      const isTimeout = (err as Error)?.name === 'AbortError' || controller.signal.aborted;
+      const isOffline =
+        typeof options?.online === 'boolean'
+          ? !options.online
+          : typeof navigator !== 'undefined' && typeof navigator.onLine === 'boolean'
+          ? !navigator.onLine
+          : false;
+      return { ok: false, isTimeout, isOffline, elapsedMs };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
 
   for (const target of targets) {
     const baseClean = target.baseUrl ? target.baseUrl.replace(/\/api\/*$/, '') : '';
@@ -366,126 +465,225 @@ export async function probeDevAuthStatus(
       headers['x-api-key'] = target.apiKey;
     }
 
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-
-    let healthStatus: number | undefined;
+    const probes: ProbeAttemptDiagnostic[] = [];
+    let healthStatus: number | null = null;
+    let healthContentType: string | null = null;
+    let healthElapsedMs: number | undefined;
     let serviceLabel: string | undefined;
     let buildId: string | undefined;
     let devAuthMounted: boolean | undefined;
 
-    // 1. Probe GET /health (purely diagnostic, do NOT reject reachable backend if service is missing or different)
-    try {
-      const healthRes = await fetchFn(healthUrl, {
-        method: 'GET',
-        headers,
-        credentials: isNative ? 'omit' : 'include',
-        cache: 'no-store',
-        signal: controller.signal,
-      });
-      healthStatus = healthRes.status;
-      try {
-        const healthJson = await healthRes.json();
-        if (healthJson && typeof healthJson === 'object') {
-          if (typeof healthJson.service === 'string' && healthJson.service.trim()) {
-            serviceLabel = healthJson.service.trim();
-          }
-          if (typeof healthJson.buildId === 'string' && healthJson.buildId.trim()) {
-            buildId = healthJson.buildId.trim();
-          } else if (typeof healthJson.version === 'string' && healthJson.version.trim()) {
-            buildId = healthJson.version.trim();
-          }
-          if (healthJson.devAuth && typeof healthJson.devAuth.mounted === 'boolean') {
-            devAuthMounted = healthJson.devAuth.mounted;
-          }
+    // 1. Probe GET /health with its own AbortController (purely diagnostic; never rejects by service label)
+    const healthAttempt = await runTimedGet(healthUrl, '/health', headers, timeoutMs);
+    healthElapsedMs = healthAttempt.elapsedMs;
+
+    if (healthAttempt.ok) {
+      healthStatus = healthAttempt.res.status;
+      healthContentType = healthAttempt.contentType;
+      const { parsed: healthJson, isJsonBody } = await readJsonSafely(healthAttempt.res);
+      if (healthJson && typeof healthJson === 'object') {
+        const obj = healthJson as Record<string, any>;
+        if (typeof obj.service === 'string' && obj.service.trim()) {
+          serviceLabel = obj.service.trim();
         }
-      } catch {
-        // Health response not JSON
+        if (typeof obj.buildId === 'string' && obj.buildId.trim()) {
+          buildId = obj.buildId.trim();
+        } else if (typeof obj.version === 'string' && obj.version.trim()) {
+          buildId = obj.version.trim();
+        }
+        if (obj.devAuth && typeof obj.devAuth.mounted === 'boolean') {
+          devAuthMounted = obj.devAuth.mounted;
+        }
       }
-    } catch {
-      // /health failed or timed out; continue to developer status probe
+      probes.push({
+        endpoint: '/health',
+        httpStatus: healthStatus,
+        contentType: healthContentType,
+        elapsedMs: healthAttempt.elapsedMs,
+        isJson: isJsonBody,
+        outcome: healthAttempt.res.ok ? 'ok' : 'http_error',
+      });
+    } else {
+      probes.push({
+        endpoint: '/health',
+        httpStatus: null,
+        contentType: null,
+        elapsedMs: healthAttempt.elapsedMs,
+        isJson: false,
+        outcome: healthAttempt.isTimeout ? 'timeout' : 'network_error',
+      });
+      if (healthAttempt.isOffline) {
+        lastFailure = {
+          kind: 'network_error',
+          failureType: 'network_error',
+          message: 'Device appears to be offline. Check your internet connection.',
+          diagnostics: {
+            serverRole: target.role,
+            endpoint: '/health',
+            healthStatus: null,
+            healthContentType: null,
+            healthElapsedMs: healthAttempt.elapsedMs,
+            isJson: null,
+            failureType: 'network_error',
+            probes,
+          },
+        };
+        break;
+      }
     }
 
-    // 2. Probe GET /api/dev/status against the exact same base URL
-    let res: globalThis.Response;
-    try {
-      res = await fetchFn(apiStatusUrl, {
-        method: 'GET',
-        headers,
-        credentials: isNative ? 'omit' : 'include',
-        cache: 'no-store',
-        signal: controller.signal,
+    // 2. Probe GET /api/dev/status with a fresh AbortController against the exact same base URL
+    const statusTimeoutMs =
+      !healthAttempt.ok && healthAttempt.isTimeout ? Math.min(timeoutMs, 15000) : timeoutMs;
+    let activeEndpoint: '/api/dev/status' | '/dev/status' = '/api/dev/status';
+    let statusAttempt = await runTimedGet(apiStatusUrl, '/api/dev/status', headers, statusTimeoutMs);
+
+    if (!statusAttempt.ok) {
+      probes.push({
+        endpoint: '/api/dev/status',
+        httpStatus: null,
+        contentType: null,
+        elapsedMs: statusAttempt.elapsedMs,
+        isJson: false,
+        outcome: statusAttempt.isTimeout ? 'timeout' : 'network_error',
       });
-
-      // If /api/dev/status returns 404, probe fallback /dev/status on the same target
-      if (res.status === 404) {
-        const fallbackRes = await fetchFn(devStatusUrl, {
-          method: 'GET',
-          headers,
-          credentials: isNative ? 'omit' : 'include',
-          cache: 'no-store',
-          signal: controller.signal,
-        });
-        if (fallbackRes.ok || fallbackRes.status !== 404) {
-          res = fallbackRes;
-        }
-      }
-    } catch (err) {
-      clearTimeout(timeoutId);
-      const isAbort = (err as Error)?.name === 'AbortError';
-      const isOffline =
-        typeof options?.online === 'boolean'
-          ? !options.online
-          : typeof navigator !== 'undefined' && typeof navigator.onLine === 'boolean'
-          ? !navigator.onLine
-          : false;
-
+      const failureType: Exclude<DevAuthFailureType, 'missing_config'> = statusAttempt.isOffline
+        ? 'network_error'
+        : statusAttempt.isTimeout
+        ? 'timeout'
+        : 'network_error';
       lastFailure = {
-        kind: 'network_error',
-        message: isOffline
+        kind: statusAttempt.isTimeout && !statusAttempt.isOffline ? 'timeout' : 'network_error',
+        failureType,
+        message: statusAttempt.isOffline
           ? 'Device appears to be offline. Check your internet connection.'
-          : isAbort
+          : statusAttempt.isTimeout
           ? 'Connection to the authentication server timed out.'
           : 'Could not reach the authentication server over the network.',
         diagnostics: {
           serverRole: target.role,
+          endpoint: '/api/dev/status',
           healthStatus,
-          isJson: false,
+          healthContentType,
+          healthElapsedMs,
+          devStatusStatus: null,
+          devStatusContentType: null,
+          devStatusElapsedMs: statusAttempt.elapsedMs,
           serviceLabel,
           buildId,
+          isJson: null,
           devAuthMounted,
+          failureType,
+          probes,
         },
       };
-      if (isOffline) {
+      if (statusAttempt.isOffline) {
         break;
       }
       continue;
     }
 
-    clearTimeout(timeoutId);
+    // If /api/dev/status returns 404, record it and probe fallback /dev/status on the same target
+    if (statusAttempt.res.status === 404) {
+      probes.push({
+        endpoint: '/api/dev/status',
+        httpStatus: 404,
+        contentType: statusAttempt.contentType,
+        elapsedMs: statusAttempt.elapsedMs,
+        isJson: Boolean(statusAttempt.contentType?.includes('json')),
+        outcome: 'http_error',
+      });
 
+      const fallbackAttempt = await runTimedGet(devStatusUrl, '/dev/status', headers, statusTimeoutMs);
+      if (fallbackAttempt.ok) {
+        if (fallbackAttempt.res.status !== 404) {
+          activeEndpoint = '/dev/status';
+          statusAttempt = fallbackAttempt;
+        } else {
+          probes.push({
+            endpoint: '/dev/status',
+            httpStatus: 404,
+            contentType: fallbackAttempt.contentType,
+            elapsedMs: fallbackAttempt.elapsedMs,
+            isJson: Boolean(fallbackAttempt.contentType?.includes('json')),
+            outcome: 'http_error',
+          });
+        }
+      } else {
+        probes.push({
+          endpoint: '/dev/status',
+          httpStatus: null,
+          contentType: null,
+          elapsedMs: fallbackAttempt.elapsedMs,
+          isJson: false,
+          outcome: fallbackAttempt.isTimeout ? 'timeout' : 'network_error',
+        });
+      }
+    }
+
+    const res = statusAttempt.res;
     const devStatusStatus = res.status;
-    const contentType = (res.headers.get('content-type') || '').toLowerCase();
-    const isJson = contentType.includes('application/json');
+    const devStatusContentType = statusAttempt.contentType;
+    const devStatusElapsedMs = statusAttempt.elapsedMs;
+    const { parsed, isJsonBody } = await readJsonSafely(res);
+    const isJson = isJsonBody || Boolean(devStatusContentType?.includes('json'));
 
-    const diagnostics: SafeProbeDiagnostics = {
+    if (!probes.some((p) => p.endpoint === activeEndpoint && p.httpStatus === devStatusStatus)) {
+      probes.push({
+        endpoint: activeEndpoint,
+        httpStatus: devStatusStatus,
+        contentType: devStatusContentType,
+        elapsedMs: devStatusElapsedMs,
+        isJson: isJsonBody,
+        outcome: res.ok
+          ? isJsonBody
+            ? 'ok'
+            : 'invalid_json'
+          : 'http_error',
+      });
+    }
+
+    const buildDiagnostics = (failureType?: DevAuthFailureType): SafeProbeDiagnostics => ({
       serverRole: target.role,
+      endpoint: activeEndpoint,
       healthStatus,
+      healthContentType,
+      healthElapsedMs,
       devStatusStatus,
+      devStatusContentType,
+      devStatusElapsedMs,
       serviceLabel,
       buildId,
-      isJson,
+      isJson: isJsonBody,
       devAuthMounted,
-    };
+      failureType,
+      probes,
+    });
 
-    // If 404 on status endpoint, report clearly that the deployed backend does not contain the expected route
     if (res.status === 404) {
+      const serverReachableViaHealth = healthStatus === 200 || devAuthMounted === false;
+      const failureType: DevAuthFailureType = serverReachableViaHealth
+        ? 'missing_auth_routes'
+        : 'http_404';
       lastFailure = {
         kind: 'http_error',
+        failureType,
         httpStatus: 404,
-        message:
-          'Developer authentication endpoint returned HTTP 404: the deployed backend does not contain the expected route (/api/dev/status). The server is running, but developer authentication routes are not registered on this deployment.',
-        diagnostics,
+        message: serverReachableViaHealth
+          ? 'Backend is reachable (/health returned HTTP 200), but it does not contain the expected route (/api/dev/status and /dev/status returned HTTP 404).'
+          : 'Developer authentication endpoint returned HTTP 404: the deployed backend does not contain the expected route (/api/dev/status).',
+        diagnostics: buildDiagnostics(failureType),
+      };
+      continue;
+    }
+
+    if (res.status === 502 || res.status === 503 || res.status === 504) {
+      lastFailure = {
+        kind: 'http_error',
+        failureType: 'gateway_unavailable',
+        httpStatus: res.status,
+        message: `Backend server returned HTTP ${res.status} (starting up or temporarily unavailable). Wait a moment and retry.`,
+        diagnostics: buildDiagnostics('gateway_unavailable'),
       };
       continue;
     }
@@ -493,26 +691,24 @@ export async function probeDevAuthStatus(
     if (!res.ok) {
       lastFailure = {
         kind: 'http_error',
+        failureType: 'http_error',
         httpStatus: res.status,
         message:
           res.status >= 500
-            ? `Authentication server is temporarily unavailable (HTTP ${res.status}).`
+            ? `Authentication server error (HTTP ${res.status}).`
             : `Authentication server rejected the status check (HTTP ${res.status}).`,
-        diagnostics,
+        diagnostics: buildDiagnostics('http_error'),
       };
       continue;
     }
 
-    let parsed: unknown;
-    try {
-      parsed = await res.json();
-      diagnostics.isJson = true;
-    } catch {
+    if (!isJsonBody || !isJson || (devStatusContentType && devStatusContentType.includes('text/html'))) {
       lastFailure = {
         kind: 'invalid_response',
+        failureType: 'invalid_json',
         httpStatus: res.status,
-        message: 'Server returned an unreadable non-JSON response.',
-        diagnostics,
+        message: `Server returned HTTP ${res.status} with non-JSON content (${devStatusContentType || 'unknown content-type'}).`,
+        diagnostics: buildDiagnostics('invalid_json'),
       };
       continue;
     }
@@ -524,9 +720,10 @@ export async function probeDevAuthStatus(
     ) {
       lastFailure = {
         kind: 'invalid_response',
+        failureType: 'invalid_json',
         httpStatus: res.status,
-        message: 'Server returned an unexpected authentication status format.',
-        diagnostics,
+        message: 'Server returned JSON with an unexpected authentication status format.',
+        diagnostics: buildDiagnostics('invalid_json'),
       };
       continue;
     }
@@ -535,14 +732,16 @@ export async function probeDevAuthStatus(
       ok: true,
       baseUrl: target.baseUrl,
       role: target.role,
+      authPrefix: activeEndpoint === '/dev/status' ? '/dev' : '/api/dev',
       status: parsed as DevAuthStatusData,
-      diagnostics,
+      diagnostics: buildDiagnostics(),
     };
   }
 
   return {
     ok: false,
     kind: lastFailure?.kind ?? 'network_error',
+    failureType: lastFailure?.failureType ?? 'network_error',
     httpStatus: lastFailure?.httpStatus,
     message: lastFailure?.message ?? 'Could not reach the authentication server.',
     diagnostics: lastFailure?.diagnostics,

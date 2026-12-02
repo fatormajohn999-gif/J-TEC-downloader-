@@ -773,7 +773,7 @@ export function createDevAuthController(options: DevAuthOptions = {}) {
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
       res.setHeader(
         'Access-Control-Allow-Headers',
-        'Content-Type, Authorization, X-Requested-With'
+        'Content-Type, Authorization, X-Requested-With, x-api-key'
       );
       res.setHeader('Access-Control-Max-Age', '600');
     }

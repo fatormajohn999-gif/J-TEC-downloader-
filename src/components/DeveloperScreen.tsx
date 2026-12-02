@@ -28,12 +28,14 @@ import {
   ServerTarget,
   buildCandidateServers,
   checkServerHealth,
+  DevAuthFailureType,
   DevAuthProbeErrorKind,
   getAuthServerCandidates,
   getSpeedTestHistory,
   getStickyActiveServer,
   getStickyActiveServerRemainingMs,
   performServerSpeedTest,
+  ProbeAttemptDiagnostic,
   probeDevAuthStatus,
   resolveAuthoritativeServerConfig,
   ResolvedAuthoritativeServerConfig,
@@ -138,6 +140,9 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
   const isNative = Capacitor.isNativePlatform();
   const nativeBearerRef = useRef<string | null>(null);
   const resolvedAuthBaseRef = useRef<string | null>(null);
+  const resolvedAuthRoleRef = useRef<'primary' | 'backup'>('primary');
+  const resolvedAuthPrefixRef = useRef<'/api/dev' | '/dev'>('/api/dev');
+  const lastProbeDiagRef = useRef<SafeProbeDiagnostics | null>(null);
   const effectiveSettingsRef = useRef<AppSettings>(settings);
   const effectiveTargetsRef = useRef<ServerTarget[] | null>(null);
   const effectiveStickyRef = useRef<'primary' | 'backup'>('primary');
@@ -186,7 +191,7 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
       if (resolvedAuthBaseRef.current !== null) {
         const matched = targets.find((c) => c.baseUrl === resolvedAuthBaseRef.current);
         orderedTargets.push(
-          matched ?? { role: 'primary', baseUrl: resolvedAuthBaseRef.current, apiKey: '' }
+          matched ?? { role: resolvedAuthRoleRef.current, baseUrl: resolvedAuthBaseRef.current, apiKey: '' }
         );
       }
       for (const c of targets) {
@@ -203,17 +208,33 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
 
       let lastErr: unknown = null;
       let lastRes: globalThis.Response | null = null;
+      const cleanRawEndpoint = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
+      const normalizedEndpoint =
+        resolvedAuthPrefixRef.current === '/dev'
+          ? cleanRawEndpoint.replace(/^\/api\/dev(?=\/|$)/, '/dev')
+          : cleanRawEndpoint;
 
       for (let i = 0; i < orderedTargets.length; i++) {
         const target = orderedTargets[i];
+        const controller = new AbortController();
+        const timeoutTimer = setTimeout(() => controller.abort(), 45000);
+        const onExternalAbort = () => controller.abort();
+        if (init.signal) {
+          if (init.signal.aborted) {
+            controller.abort();
+          } else {
+            init.signal.addEventListener('abort', onExternalAbort, { once: true });
+          }
+        }
+        const attemptStart = Date.now();
         try {
           const baseClean = target.baseUrl ? target.baseUrl.replace(/\/api\/*$/, '') : '';
-          const cleanEndpoint = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
-          const requestUrl = baseClean ? `${baseClean}${cleanEndpoint}` : cleanEndpoint;
+          const requestUrl = baseClean ? `${baseClean}${normalizedEndpoint}` : normalizedEndpoint;
           const res = await fetch(requestUrl, {
             ...init,
             headers: buildHeaders(target),
             credentials: isNative ? 'omit' : 'include',
+            signal: controller.signal,
           });
           // If current server returned 404/502/503/504 and a backup candidate exists, try next candidate
           if (
@@ -224,6 +245,7 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
             continue;
           }
           resolvedAuthBaseRef.current = target.baseUrl;
+          resolvedAuthRoleRef.current = target.role;
           if (
             target.role === 'backup' &&
             (effectiveSettingsRef.current.autoSwitchToBackup ?? true)
@@ -232,12 +254,27 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
           }
           return res;
         } catch (err) {
-          lastErr = err;
+          const isTimeout = (err as Error)?.name === 'AbortError' || controller.signal.aborted;
+          const elapsedMs = Math.max(0, Date.now() - attemptStart);
+          const safeErr = new Error(isTimeout ? 'TIMEOUT' : 'NETWORK_ERROR') as Error & {
+            isTimeout?: boolean;
+            elapsedMs?: number;
+            serverRole?: 'primary' | 'backup';
+            endpoint?: string;
+          };
+          safeErr.isTimeout = isTimeout;
+          safeErr.elapsedMs = elapsedMs;
+          safeErr.serverRole = target.role;
+          safeErr.endpoint = normalizedEndpoint;
+          lastErr = safeErr;
+        } finally {
+          clearTimeout(timeoutTimer);
+          init.signal?.removeEventListener('abort', onExternalAbort);
         }
       }
 
       if (lastRes) return lastRes;
-      throw lastErr || new Error('Network request failed');
+      throw lastErr || new Error('NETWORK_ERROR');
     },
     [isNative, resolveEffectiveSettings]
   );
@@ -248,6 +285,7 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
   const [authError, setAuthError] = useState<string | null>(null);
   const [authFailureInfo, setAuthFailureInfo] = useState<{
     kind: DevAuthProbeErrorKind;
+    failureType?: DevAuthFailureType;
     message: string;
     httpStatus?: number;
     diagnostics?: SafeProbeDiagnostics;
@@ -429,6 +467,7 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
         });
 
         if (!cancelled && probe.diagnostics) {
+          lastProbeDiagRef.current = probe.diagnostics;
           setSafeProbeDiagnostics(probe.diagnostics);
         }
 
@@ -436,6 +475,7 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
           if (!cancelled) {
             setAuthFailureInfo({
               kind: probe.kind,
+              failureType: probe.failureType,
               httpStatus: probe.httpStatus,
               message: probe.message,
               diagnostics: probe.diagnostics,
@@ -446,6 +486,8 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
         }
 
         resolvedAuthBaseRef.current = probe.baseUrl;
+        resolvedAuthRoleRef.current = probe.role;
+        resolvedAuthPrefixRef.current = probe.authPrefix;
         if (probe.role === 'backup' && (resolved.settings.autoSwitchToBackup ?? true)) {
           setStickyActiveServer('backup');
           if (!cancelled) setActiveServerRole('backup');
@@ -457,30 +499,76 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
         }
 
         // Check existing valid session (cookie on web or Keystore Bearer on Android)
-        const sRes = await devFetch('/api/dev/session');
+        const sessionEndpoint = `${probe.authPrefix}/session`;
+        const sessionStartMs = Date.now();
+        const sRes = await devFetch(sessionEndpoint);
+        const sessionElapsedMs = Math.max(0, Date.now() - sessionStartMs);
+        const rawCt = sRes.headers?.get?.('content-type') || '';
+        const sessionCt = rawCt ? rawCt.split(';')[0].trim().toLowerCase() : null;
+        const baseDiag = lastProbeDiagRef.current;
+
+        const buildSessionFailureDiag = (
+          failureType: DevAuthFailureType,
+          isJson: boolean,
+          outcome: ProbeAttemptDiagnostic['outcome']
+        ): SafeProbeDiagnostics => ({
+          serverRole: baseDiag?.serverRole ?? probe.role,
+          endpoint: sessionEndpoint,
+          healthStatus: baseDiag?.healthStatus ?? null,
+          healthContentType: baseDiag?.healthContentType ?? null,
+          healthElapsedMs: baseDiag?.healthElapsedMs,
+          devStatusStatus: baseDiag?.devStatusStatus ?? null,
+          devStatusContentType: baseDiag?.devStatusContentType ?? null,
+          devStatusElapsedMs: baseDiag?.devStatusElapsedMs,
+          serviceLabel: baseDiag?.serviceLabel,
+          buildId: baseDiag?.buildId,
+          devAuthMounted: baseDiag?.devAuthMounted,
+          isJson,
+          failureType,
+          probes: [
+            ...(baseDiag?.probes || []),
+            {
+              endpoint: sessionEndpoint,
+              httpStatus: sRes.status,
+              contentType: sessionCt,
+              elapsedMs: sessionElapsedMs,
+              isJson,
+              outcome,
+            },
+          ],
+        });
+
         if (sRes.ok) {
           let sData: any = null;
+          let parsedOk = false;
           try {
-            sData = await sRes.json();
+            const rawText = await sRes.text();
+            sData = rawText ? JSON.parse(rawText) : null;
+            parsedOk = sData !== null && typeof sData === 'object';
           } catch {
+            parsedOk = false;
+          }
+          if (!parsedOk) {
             if (!cancelled) {
               setAuthFailureInfo({
                 kind: 'invalid_response',
-                message: 'Server returned an invalid session verification response.',
+                failureType: 'invalid_json',
+                httpStatus: sRes.status,
+                message: `Session verification returned HTTP ${sRes.status} with non-JSON content (${sessionCt || 'unknown content-type'}).`,
+                diagnostics: buildSessionFailureDiag('invalid_json', false, 'invalid_json'),
               });
               setAuthStep('unavailable');
             }
             return;
           }
-          if (
-            !sData ||
-            typeof sData !== 'object' ||
-            typeof sData.authenticated !== 'boolean'
-          ) {
+          if (typeof sData.authenticated !== 'boolean') {
             if (!cancelled) {
               setAuthFailureInfo({
                 kind: 'invalid_response',
-                message: 'Server returned an unexpected session verification format.',
+                failureType: 'invalid_json',
+                httpStatus: sRes.status,
+                message: 'Server returned JSON with an unexpected session verification format.',
+                diagnostics: buildSessionFailureDiag('invalid_json', true, 'invalid_json'),
               });
               setAuthStep('unavailable');
             }
@@ -497,10 +585,22 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
           return;
         } else if (sRes.status !== 401) {
           if (!cancelled) {
+            const failureType: DevAuthFailureType =
+              sRes.status === 404
+                ? 'http_404'
+                : sRes.status === 502 || sRes.status === 504
+                ? 'gateway_unavailable'
+                : 'http_error';
             setAuthFailureInfo({
               kind: 'http_error',
+              failureType,
               httpStatus: sRes.status,
               message: `Session verification returned HTTP ${sRes.status}.`,
+              diagnostics: buildSessionFailureDiag(
+                failureType,
+                Boolean(sessionCt?.includes('json')),
+                'http_error'
+              ),
             });
             setAuthStep('unavailable');
           }
@@ -513,11 +613,52 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
         if (!cancelled) {
           setAuthStep('credentials');
         }
-      } catch {
+      } catch (err: any) {
         if (!cancelled) {
+          const isTimeout = Boolean(err?.isTimeout) || err?.message === 'TIMEOUT';
+          const isMissing = err?.message === 'MISSING_CONFIG';
+          const baseDiag = lastProbeDiagRef.current;
+          const failureType: DevAuthFailureType = isMissing
+            ? 'missing_config'
+            : isTimeout
+            ? 'timeout'
+            : 'network_error';
           setAuthFailureInfo({
-            kind: 'network_error',
-            message: 'Could not reach the authentication server over the network.',
+            kind: isMissing ? 'missing_config' : isTimeout ? 'timeout' : 'network_error',
+            failureType,
+            message: isMissing
+              ? 'No backend server is configured on this device.'
+              : isTimeout
+              ? 'Connection to the authentication server timed out.'
+              : 'Could not reach the authentication server over the network.',
+            diagnostics: isMissing
+              ? undefined
+              : {
+                  serverRole: err?.serverRole ?? baseDiag?.serverRole ?? resolvedAuthRoleRef.current,
+                  endpoint: err?.endpoint ?? `${resolvedAuthPrefixRef.current}/session`,
+                  healthStatus: baseDiag?.healthStatus ?? null,
+                  healthContentType: baseDiag?.healthContentType ?? null,
+                  healthElapsedMs: baseDiag?.healthElapsedMs,
+                  devStatusStatus: baseDiag?.devStatusStatus ?? null,
+                  devStatusContentType: baseDiag?.devStatusContentType ?? null,
+                  devStatusElapsedMs: baseDiag?.devStatusElapsedMs,
+                  serviceLabel: baseDiag?.serviceLabel,
+                  buildId: baseDiag?.buildId,
+                  devAuthMounted: baseDiag?.devAuthMounted,
+                  isJson: null,
+                  failureType,
+                  probes: [
+                    ...(baseDiag?.probes || []),
+                    {
+                      endpoint: err?.endpoint ?? `${resolvedAuthPrefixRef.current}/session`,
+                      httpStatus: null,
+                      contentType: null,
+                      elapsedMs: typeof err?.elapsedMs === 'number' ? err.elapsedMs : 0,
+                      isJson: false,
+                      outcome: isTimeout ? 'timeout' : 'network_error',
+                    },
+                  ],
+                },
           });
           setAuthStep('unavailable');
         }
@@ -649,6 +790,8 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
     } catch (err: any) {
       if (err?.message === 'MISSING_CONFIG') {
         setAuthError('No backend server is configured on this device.');
+      } else if (err?.isTimeout || err?.message === 'TIMEOUT') {
+        setAuthError('Connection to the authentication server timed out. Please retry.');
       } else {
         setAuthError('Could not connect to authentication server.');
       }
@@ -711,6 +854,8 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
     } catch (err: any) {
       if (err?.message === 'MISSING_CONFIG') {
         setAuthError('No backend server is configured on this device.');
+      } else if (err?.isTimeout || err?.message === 'TIMEOUT') {
+        setAuthError('Connection to the authentication server timed out. Please retry.');
       } else {
         setAuthError('Could not connect to authentication server.');
       }
@@ -790,6 +935,8 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
     } catch (err: any) {
       if (err?.message === 'MISSING_CONFIG') {
         setAuthError('No backend server is configured on this device.');
+      } else if (err?.isTimeout || err?.message === 'TIMEOUT') {
+        setAuthError('Connection to the authentication server timed out. Please retry.');
       } else {
         setAuthError('Could not connect to authentication server.');
       }
@@ -1045,12 +1192,20 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
                 </div>
                 <div>
                   <h3 className="text-base font-bold text-white">
-                    {authFailureInfo?.kind === 'missing_config'
+                    {authFailureInfo?.failureType === 'missing_config' || authFailureInfo?.kind === 'missing_config'
                       ? 'Backend Not Configured'
+                      : authFailureInfo?.failureType === 'timeout' || authFailureInfo?.kind === 'timeout'
+                      ? 'Authentication Server Timed Out'
+                      : authFailureInfo?.failureType === 'missing_auth_routes'
+                      ? 'Developer Auth Routes Not Found (HTTP 404)'
+                      : authFailureInfo?.failureType === 'gateway_unavailable'
+                      ? `Backend Temporarily Unavailable${authFailureInfo.httpStatus ? ` (HTTP ${authFailureInfo.httpStatus})` : ''}`
+                      : authFailureInfo?.failureType === 'http_404'
+                      ? 'Authentication Endpoint Not Found (HTTP 404)'
+                      : authFailureInfo?.failureType === 'invalid_json' || authFailureInfo?.kind === 'invalid_response'
+                      ? 'Invalid Non-JSON Server Response'
                       : authFailureInfo?.kind === 'http_error'
                       ? `Authentication Endpoint Error${authFailureInfo.httpStatus ? ` (HTTP ${authFailureInfo.httpStatus})` : ''}`
-                      : authFailureInfo?.kind === 'invalid_response'
-                      ? 'Invalid Server Response'
                       : 'Authentication Server Unreachable'}
                   </h3>
                   <p className="text-xs text-neutral-400 mt-0.5">
@@ -1069,22 +1224,26 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
                     <span>Target Server Role:</span>
                     <span className="text-neutral-200 capitalize">{authFailureInfo.diagnostics.serverRole} Server</span>
                   </div>
-                  {typeof authFailureInfo.diagnostics.healthStatus === 'number' && (
-                    <div className="flex justify-between text-neutral-400">
-                      <span>GET /health Status:</span>
-                      <span className={authFailureInfo.diagnostics.healthStatus === 200 ? 'text-emerald-400 font-semibold' : 'text-amber-400 font-semibold'}>
-                        HTTP {authFailureInfo.diagnostics.healthStatus}
-                      </span>
-                    </div>
-                  )}
-                  {typeof authFailureInfo.diagnostics.devStatusStatus === 'number' && (
-                    <div className="flex justify-between text-neutral-400">
-                      <span>GET /api/dev/status:</span>
-                      <span className={authFailureInfo.diagnostics.devStatusStatus === 200 ? 'text-emerald-400 font-semibold' : 'text-amber-400 font-semibold'}>
-                        HTTP {authFailureInfo.diagnostics.devStatusStatus}
-                      </span>
-                    </div>
-                  )}
+                  <div className="flex justify-between text-neutral-400">
+                    <span>Failure Type:</span>
+                    <span className="text-amber-300">
+                      {authFailureInfo.diagnostics.failureType === 'timeout'
+                        ? 'Network Timeout'
+                        : authFailureInfo.diagnostics.failureType === 'missing_auth_routes'
+                        ? 'Missing Auth Routes'
+                        : authFailureInfo.diagnostics.failureType === 'http_404'
+                        ? 'HTTP 404 Not Found'
+                        : authFailureInfo.diagnostics.failureType === 'gateway_unavailable'
+                        ? 'Gateway Unavailable (502/503)'
+                        : authFailureInfo.diagnostics.failureType === 'invalid_json'
+                        ? 'Invalid JSON Response'
+                        : authFailureInfo.diagnostics.failureType === 'http_error'
+                        ? 'HTTP Error'
+                        : authFailureInfo.diagnostics.failureType === 'missing_config'
+                        ? 'Missing Config'
+                        : 'Network Error'}
+                    </span>
+                  </div>
                   {authFailureInfo.diagnostics.serviceLabel && (
                     <div className="flex justify-between text-neutral-400">
                       <span>Service Label:</span>
@@ -1099,7 +1258,13 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
                   )}
                   <div className="flex justify-between text-neutral-400">
                     <span>Response Format:</span>
-                    <span className="text-neutral-200">{authFailureInfo.diagnostics.isJson ? 'JSON' : 'Non-JSON'}</span>
+                    <span className="text-neutral-200">
+                      {authFailureInfo.diagnostics.isJson === true
+                        ? 'JSON'
+                        : authFailureInfo.diagnostics.isJson === false
+                        ? 'Non-JSON'
+                        : 'No Response'}
+                    </span>
                   </div>
                   {typeof authFailureInfo.diagnostics.devAuthMounted === 'boolean' && (
                     <div className="flex justify-between text-neutral-400">
@@ -1107,6 +1272,41 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
                       <span className={authFailureInfo.diagnostics.devAuthMounted ? 'text-emerald-400' : 'text-amber-400'}>
                         {authFailureInfo.diagnostics.devAuthMounted ? 'Yes' : 'No'}
                       </span>
+                    </div>
+                  )}
+
+                  {Array.isArray(authFailureInfo.diagnostics.probes) && authFailureInfo.diagnostics.probes.length > 0 && (
+                    <div className="pt-2 mt-2 border-t border-neutral-800 space-y-1.5">
+                      <div className="text-[11px] font-sans font-semibold text-neutral-400 uppercase tracking-wider">
+                        Probe Attempts
+                      </div>
+                      {authFailureInfo.diagnostics.probes.map((probeItem, idx) => (
+                        <div
+                          key={`${probeItem.endpoint}-${idx}`}
+                          className="p-2 rounded-lg bg-black/40 border border-neutral-800/80 space-y-0.5 text-[11px]"
+                        >
+                          <div className="flex justify-between items-center">
+                            <span className="text-neutral-200 font-semibold">{probeItem.endpoint}</span>
+                            <span
+                              className={
+                                probeItem.outcome === 'ok'
+                                  ? 'text-emerald-400 font-semibold'
+                                  : 'text-amber-400 font-semibold'
+                              }
+                            >
+                              {typeof probeItem.httpStatus === 'number'
+                                ? `HTTP ${probeItem.httpStatus}`
+                                : probeItem.outcome === 'timeout'
+                                ? 'Timeout'
+                                : 'Network Error'}
+                            </span>
+                          </div>
+                          <div className="flex justify-between items-center text-neutral-500">
+                            <span>{probeItem.contentType || 'no content-type'}</span>
+                            <span>{probeItem.elapsedMs}ms</span>
+                          </div>
+                        </div>
+                      ))}
                     </div>
                   )}
                 </div>

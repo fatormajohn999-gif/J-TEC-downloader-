@@ -573,3 +573,228 @@ test('Health identity validation treats service label as diagnostic info and rec
   }
 });
 
+test('Timeout isolation: /health timing out does not abort /api/dev/status; slow /api/dev/status reports timeout without leaking secrets', async () => {
+  const secretKey = 'secret-api-key-timeout-999';
+  const slowHealthFastStatusSrv = await startCustomHttpServer((req, res) => {
+    if (req.url === '/health') {
+      // Hang longer than probe timeout so AbortController aborts /health
+      setTimeout(() => {
+        if (!res.writableEnded) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ status: 'ok' }));
+        }
+      }, 400);
+    } else if (req.url === '/api/dev/status') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ready: true, enrolled: false, authenticated: false }));
+    } else {
+      res.writeHead(404);
+      res.end();
+    }
+  });
+
+  const allSlowSrv = await startCustomHttpServer((_req, res) => {
+    setTimeout(() => {
+      if (!res.writableEnded) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ready: true }));
+      }
+    }, 400);
+  });
+
+  try {
+    // 1. /health times out at 80ms, but /api/dev/status gets a fresh AbortController and succeeds
+    const isolatedRes = await probeDevAuthStatus(
+      makeSettings({ backendUrl: slowHealthFastStatusSrv.baseUrl, apiKey: secretKey }),
+      { isNative: true, timeoutMs: 80, online: true }
+    );
+    assert.equal(isolatedRes.ok, true, 'Timed-out /health must not abort /api/dev/status');
+    if (isolatedRes.ok) {
+      assert.equal(isolatedRes.authPrefix, '/api/dev');
+      assert.equal(isolatedRes.status.ready, true);
+      assert.equal(isolatedRes.diagnostics.probes.length, 2);
+      assert.equal(isolatedRes.diagnostics.probes[0].endpoint, '/health');
+      assert.equal(isolatedRes.diagnostics.probes[0].outcome, 'timeout');
+      assert.equal(isolatedRes.diagnostics.probes[0].httpStatus, null);
+      assert.equal(isolatedRes.diagnostics.probes[1].endpoint, '/api/dev/status');
+      assert.equal(isolatedRes.diagnostics.probes[1].outcome, 'ok');
+      assert.equal(isolatedRes.diagnostics.probes[1].httpStatus, 200);
+    }
+
+    // 2. Both /health and /api/dev/status time out -> classified as timeout with isJson: null
+    const timeoutRes = await probeDevAuthStatus(
+      makeSettings({ backendUrl: allSlowSrv.baseUrl, apiKey: secretKey }),
+      { isNative: true, timeoutMs: 60, online: true }
+    );
+    assert.equal(timeoutRes.ok, false);
+    if (!timeoutRes.ok) {
+      assert.equal(timeoutRes.kind, 'timeout');
+      assert.equal(timeoutRes.failureType, 'timeout');
+      assert.ok(timeoutRes.diagnostics);
+      assert.equal(timeoutRes.diagnostics.isJson, null);
+      assert.equal(timeoutRes.diagnostics.failureType, 'timeout');
+      assert.equal(timeoutRes.diagnostics.probes.length, 2);
+      for (const p of timeoutRes.diagnostics.probes) {
+        assert.equal(p.outcome, 'timeout');
+        assert.equal(p.httpStatus, null);
+        assert.equal(p.contentType, null);
+        assert.equal(typeof p.elapsedMs, 'number');
+        assert.ok(p.elapsedMs >= 0);
+      }
+      const serialized = JSON.stringify(timeoutRes);
+      assert.equal(serialized.includes(allSlowSrv.baseUrl), false);
+      assert.equal(serialized.includes('127.0.0.1'), false);
+      assert.equal(serialized.includes(secretKey), false);
+    }
+  } finally {
+    await slowHealthFastStatusSrv.close();
+    await allSlowSrv.close();
+  }
+});
+
+test('Failure classification distinguishes HTTP 502/503 gateway_unavailable, HTTP 404 vs missing_auth_routes, /dev fallback, and invalid JSON/HTML', async () => {
+  const secretKey = 'secret-gateway-key-777';
+
+  const srv502 = await startCustomHttpServer((req, res) => {
+    res.writeHead(502, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end('<html><body>502 Bad Gateway</body></html>');
+  });
+  const srv503 = await startCustomHttpServer((req, res) => {
+    res.writeHead(503, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'Service starting up' }));
+  });
+  const srvAll404 = await startCustomHttpServer((_req, res) => {
+    res.writeHead(404, { 'Content-Type': 'text/plain' });
+    res.end('Not Found');
+  });
+  const srvHealth200MissingAuth = await startCustomHttpServer((req, res) => {
+    if (req.url === '/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 'ok', service: 'omnidrop-downloader' }));
+    } else {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ detail: 'Not Found' }));
+    }
+  });
+  const srvDevFallback = await startCustomHttpServer((req, res) => {
+    if (req.url === '/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 'ok' }));
+    } else if (req.url === '/dev/status') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ready: true, enrolled: false, authenticated: false }));
+    } else {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Not Found' }));
+    }
+  });
+  const srvMalformedJson = await startCustomHttpServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end('{not-valid-json');
+  });
+
+  try {
+    for (const [label, srv, expectedStatus] of [
+      ['502', srv502, 502],
+      ['503', srv503, 503],
+    ] as const) {
+      const r = await probeDevAuthStatus(
+        makeSettings({ backendUrl: srv.baseUrl, apiKey: secretKey }),
+        { isNative: true }
+      );
+      assert.equal(r.ok, false, `Expected failure for HTTP ${label}`);
+      if (!r.ok) {
+        assert.equal(r.kind, 'http_error');
+        assert.equal(r.failureType, 'gateway_unavailable');
+        assert.equal(r.httpStatus, expectedStatus);
+        assert.ok(r.diagnostics);
+        assert.equal(r.diagnostics.failureType, 'gateway_unavailable');
+        assert.equal(r.diagnostics.devStatusStatus, expectedStatus);
+        assert.equal(typeof r.diagnostics.devStatusElapsedMs, 'number');
+        assert.equal(JSON.stringify(r).includes(srv.baseUrl), false);
+        assert.equal(JSON.stringify(r).includes(secretKey), false);
+      }
+    }
+
+    // All endpoints 404 -> http_404
+    const all404Res = await probeDevAuthStatus(
+      makeSettings({ backendUrl: srvAll404.baseUrl }),
+      { isNative: true }
+    );
+    assert.equal(all404Res.ok, false);
+    if (!all404Res.ok) {
+      assert.equal(all404Res.failureType, 'http_404');
+      assert.equal(all404Res.httpStatus, 404);
+      assert.equal(all404Res.diagnostics?.probes.some((p) => p.endpoint === '/api/dev/status' && p.httpStatus === 404), true);
+      assert.equal(all404Res.diagnostics?.probes.some((p) => p.endpoint === '/dev/status' && p.httpStatus === 404), true);
+    }
+
+    // /health 200 but /api/dev/status & /dev/status 404 -> missing_auth_routes
+    const missingAuthRes = await probeDevAuthStatus(
+      makeSettings({ backendUrl: srvHealth200MissingAuth.baseUrl }),
+      { isNative: true }
+    );
+    assert.equal(missingAuthRes.ok, false);
+    if (!missingAuthRes.ok) {
+      assert.equal(missingAuthRes.failureType, 'missing_auth_routes');
+      assert.equal(missingAuthRes.httpStatus, 404);
+      assert.equal(missingAuthRes.diagnostics?.healthStatus, 200);
+      assert.equal(missingAuthRes.diagnostics?.devStatusStatus, 404);
+    }
+
+    // /dev/status succeeds when /api/dev/status returns 404 -> resolves authPrefix '/dev'
+    const devFallbackRes = await probeDevAuthStatus(
+      makeSettings({ backendUrl: srvDevFallback.baseUrl }),
+      { isNative: true }
+    );
+    assert.equal(devFallbackRes.ok, true);
+    if (devFallbackRes.ok) {
+      assert.equal(devFallbackRes.authPrefix, '/dev');
+      assert.equal(devFallbackRes.diagnostics.endpoint, '/dev/status');
+    }
+
+    // Malformed JSON body -> invalid_json
+    const malformedRes = await probeDevAuthStatus(
+      makeSettings({ backendUrl: srvMalformedJson.baseUrl }),
+      { isNative: true }
+    );
+    assert.equal(malformedRes.ok, false);
+    if (!malformedRes.ok) {
+      assert.equal(malformedRes.kind, 'invalid_response');
+      assert.equal(malformedRes.failureType, 'invalid_json');
+      assert.equal(malformedRes.diagnostics?.isJson, false);
+      assert.equal(malformedRes.diagnostics?.devStatusContentType, 'application/json');
+    }
+  } finally {
+    await srv502.close();
+    await srv503.close();
+    await srvAll404.close();
+    await srvHealth200MissingAuth.close();
+    await srvDevFallback.close();
+    await srvMalformedJson.close();
+  }
+});
+
+test('CORS preflight permits x-api-key header for Developer authentication requests', async () => {
+  const dir = makeTempStateDir();
+  const srv = await startAuthServer({ env: makeValidEnv(), stateDir: dir });
+
+  try {
+    const preflight = await fetch(`${srv.baseUrl}/api/dev/status`, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: 'https://localhost',
+        'Access-Control-Request-Method': 'GET',
+        'Access-Control-Request-Headers': 'Content-Type, Authorization, X-Requested-With, x-api-key',
+      },
+    });
+    assert.equal(preflight.status, 204);
+    const allowHeaders = (preflight.headers.get('access-control-allow-headers') || '').toLowerCase();
+    assert.equal(allowHeaders.includes('x-api-key'), true);
+  } finally {
+    await srv.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
