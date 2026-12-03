@@ -263,7 +263,7 @@ function validateDevAuthConfig(env = process.env, explicitStateDir) {
       }
     }
   }
-  const rawStateDir = (explicitStateDir || env.DEV_STATE_DIR || "").trim();
+  const rawStateDir = (explicitStateDir || env.DEV_AUTH_STATE_DIR || env.DEV_STATE_DIR || "").trim();
   const hasCustomStateDir = Boolean(rawStateDir);
   const stateDir = rawStateDir ? path.resolve(rawStateDir) : path.resolve(process.cwd(), ".omnidrop-dev-state");
   return {

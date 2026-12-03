@@ -50,7 +50,7 @@ test('Production Express bundle serves /health, /api/health, /api/dev/status (no
 
   const secretSession = crypto.randomBytes(48).toString('hex');
   const secretTotpKey = crypto.randomBytes(32).toString('hex');
-  const secretPasswordHash = 'scrypt$salt$supersecretpasswordhashvalue';
+  const secretPasswordHash = `scrypt$${'a'.repeat(32)}$${'b'.repeat(128)}`;
 
   const child = spawn('node', [bundlePath], {
     cwd: ROOT,
@@ -120,9 +120,10 @@ test('Production Express bundle serves /health, /api/health, /api/dev/status (no
     assert.equal(devStatusRes.status, 200, '/api/dev/status must return 200 in production, never 404');
     const devStatus = await devStatusRes.json();
     assert.equal(typeof devStatus.ready, 'boolean');
+    assert.equal(devStatus.ready, true);
     assert.equal(typeof devStatus.enrolled, 'boolean');
     assert.equal(typeof devStatus.authenticated, 'boolean');
-    assert.equal(typeof devStatus.persistenceMode, 'string');
+    assert.equal(devStatus.persistenceMode, 'persistent_disk');
 
     const speedRes = await fetch(`${baseUrl}/speedtest?size=1024`);
     assert.equal(speedRes.status, 200);
@@ -161,15 +162,52 @@ test('Deployment config builds and launches root Express server instead of Pytho
   assert.match(dockerfile, /CMD \["npm", "start"\]/);
 
   const renderYaml = fs.readFileSync(path.join(ROOT, 'render.yaml'), 'utf8');
+  assert.match(renderYaml, /plan:\s*starter/);
   assert.match(renderYaml, /dockerfilePath:\s*\.\/Dockerfile/);
   assert.match(renderYaml, /dockerContext:\s*\./);
   assert.match(renderYaml, /healthCheckPath:\s*\/health/);
+  assert.match(renderYaml, /disk:\s*\n\s+name:\s*omnidrop-dev-auth\s*\n\s+mountPath:\s*\/var\/data\s*\n\s+sizeGB:\s*1/);
+  assert.match(renderYaml, /- key:\s*DEV_AUTH_STATE_DIR\s*\n\s+value:\s*\/var\/data\/omnidrop-dev-auth/);
 
   const deployPagesYml = fs.readFileSync(path.join(ROOT, '.github/workflows/deploy-pages.yml'), 'utf8');
   assert.match(deployPagesYml, /jobs:\s*\n\s*build:/);
   assert.match(deployPagesYml, /upload-pages-artifact@v3/);
   assert.match(deployPagesYml, /deploy:\s*\n\s*needs:\s*build/);
   assert.match(deployPagesYml, /deploy-pages@v4/);
+});
+
+test('server/devAuth.ts resolves DEV_AUTH_STATE_DIR consistently with DEV_STATE_DIR fallback', async () => {
+  const { validateDevAuthConfig } = await import('../server/devAuth');
+  const baseEnv: NodeJS.ProcessEnv = {
+    NODE_ENV: 'production',
+    DEV_OWNER_EMAIL: 'fatormajohn999@gmail.com',
+    DEV_OWNER_PASSWORD_HASH: 'scrypt$' + '0'.repeat(32) + '$' + 'a'.repeat(128),
+    DEV_TOTP_ENCRYPTION_KEY: crypto.randomBytes(32).toString('hex'),
+    DEV_SESSION_SECRET: crypto.randomBytes(48).toString('hex'),
+  };
+
+  const withRenderVar = validateDevAuthConfig({
+    ...baseEnv,
+    DEV_AUTH_STATE_DIR: '/var/data/omnidrop-dev-auth',
+  });
+  assert.equal(withRenderVar.ready, true);
+  assert.equal(withRenderVar.hasCustomStateDir, true);
+  assert.equal(withRenderVar.stateDir, path.resolve('/var/data/omnidrop-dev-auth'));
+
+  const withLegacyVar = validateDevAuthConfig({
+    ...baseEnv,
+    DEV_STATE_DIR: '/var/data/legacy-dev-auth',
+  });
+  assert.equal(withLegacyVar.ready, true);
+  assert.equal(withLegacyVar.hasCustomStateDir, true);
+  assert.equal(withLegacyVar.stateDir, path.resolve('/var/data/legacy-dev-auth'));
+
+  const withBothVars = validateDevAuthConfig({
+    ...baseEnv,
+    DEV_AUTH_STATE_DIR: '/var/data/omnidrop-dev-auth',
+    DEV_STATE_DIR: '/var/data/legacy-dev-auth',
+  });
+  assert.equal(withBothVars.stateDir, path.resolve('/var/data/omnidrop-dev-auth'));
 });
 
 test('Videos three-dot menu renders via portal and exposes Save to phone, Convert to audio, Favorites, and bulk delete safety notice', () => {
