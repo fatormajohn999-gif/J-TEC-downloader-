@@ -9,6 +9,8 @@ import android.os.Build
 import android.provider.Settings
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
+import android.util.Log
+import android.widget.Toast
 
 /**
  * Quick Settings Tile for toggling the OmniDrop Floating Edge Tab.
@@ -17,6 +19,7 @@ import android.service.quicksettings.TileService
 class QuickTileService : TileService() {
 
     companion object {
+        private const val TAG = "OmniDropTile"
         const val PREFS_NAME = "omnidrop_native_prefs"
         const val PREF_BUBBLE_ENABLED = "floating_bubble_enabled"
 
@@ -37,7 +40,7 @@ class QuickTileService : TileService() {
     private fun updateTileState() {
         val tile = qsTile ?: return
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val isTabActive = (FloatingBubbleService.instance != null) && prefs.getBoolean(PREF_BUBBLE_ENABLED, false)
+        val isTabActive = FloatingBubbleService.isHealthyRunning() && prefs.getBoolean(PREF_BUBBLE_ENABLED, false)
         tile.label = "OmniDrop Tab"
         tile.icon = Icon.createWithResource(this, android.R.drawable.stat_sys_download)
         tile.state = if (isTabActive) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
@@ -79,15 +82,33 @@ class QuickTileService : TileService() {
 
         // 2. Toggle Tab state via FloatingBubbleService.syncService
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val isTabActive = (FloatingBubbleService.instance != null) && prefs.getBoolean(PREF_BUBBLE_ENABLED, false)
+        val isTabActive = FloatingBubbleService.isHealthyRunning() && prefs.getBoolean(PREF_BUBBLE_ENABLED, false)
         val newState = !isTabActive
 
         prefs.edit().apply {
             this.putBoolean(PREF_BUBBLE_ENABLED, newState)
-            this.apply()
+            this.commit()
         }
 
-        FloatingBubbleService.syncService(this)
+        val syncRes = FloatingBubbleService.syncService(this)
+        if (newState && !syncRes.started) {
+            Log.e(TAG, syncRes.errorMessage ?: "QuickTileService failed to start FloatingBubbleService")
+            prefs.edit().apply {
+                this.putBoolean(PREF_BUBBLE_ENABLED, false)
+                this.commit()
+            }
+            tile.state = Tile.STATE_INACTIVE
+            tile.updateTile()
+            try {
+                val toastText = if (syncRes.startNotAllowed) {
+                    "Open OmniDrop to start Floating Tab"
+                } else {
+                    syncRes.errorMessage ?: "Could not start OmniDrop Floating Tab"
+                }
+                Toast.makeText(this, toastText, Toast.LENGTH_SHORT).show()
+            } catch (_: Throwable) {}
+            return
+        }
 
         tile.state = if (newState) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         tile.updateTile()

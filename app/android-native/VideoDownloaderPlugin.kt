@@ -172,7 +172,7 @@ class VideoDownloaderPlugin : Plugin() {
         )
 
         fun normalizeBaseServerUrl(rawUrl: String?): String {
-            val trimmed = rawUrl?.trim()?.removeSuffix("/") ?: ""
+            val trimmed = rawUrl?.trim()?.replace(Regex("/+$"), "") ?: ""
             if (trimmed.isBlank()) return ""
             return if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
                 trimmed
@@ -2977,7 +2977,13 @@ class VideoDownloaderPlugin : Plugin() {
             keepBackupAwake
         )
 
-        FloatingBubbleService.syncService(context)
+        val syncRes = FloatingBubbleService.syncService(context)
+        if (!syncRes.started && prefs.getBoolean("floating_bubble_enabled", false)) {
+            android.util.Log.w(
+                "OmniDropPlugin",
+                syncRes.errorMessage ?: "FloatingBubbleService did not start during saveNativeSettings"
+            )
+        }
 
         val result = JSObject().apply {
             this.put("saved", true)
@@ -3037,9 +3043,25 @@ class VideoDownloaderPlugin : Plugin() {
             val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             prefs.edit().apply {
                 this.putBoolean("floating_bubble_enabled", true)
-                this.apply()
+                this.commit()
             }
-            FloatingBubbleService.syncService(ctx)
+            val syncRes = FloatingBubbleService.syncService(ctx)
+            if (!syncRes.started) {
+                prefs.edit().apply {
+                    this.putBoolean("floating_bubble_enabled", false)
+                    this.commit()
+                }
+                if (syncRes.needsOverlayPermission) {
+                    val res = JSObject().apply {
+                        this.put("status", "no_permission")
+                        this.put("needPermission", true)
+                    }
+                    call.resolve(res)
+                } else {
+                    call.reject(syncRes.errorMessage ?: "Failed to start Edge Tab foreground service.")
+                }
+                return
+            }
 
             val res = JSObject().apply {
                 this.put("status", "running")
@@ -3047,6 +3069,9 @@ class VideoDownloaderPlugin : Plugin() {
             }
             call.resolve(res)
         } catch (e: Exception) {
+            val detail = FloatingBubbleService.formatThrowableDiagnostic("VideoDownloaderPlugin.startBubble", e)
+            android.util.Log.e("OmniDropPlugin", detail, e)
+            FloatingBubbleService.recordStartupDiagnostic(ctx, "VideoDownloaderPlugin.startBubble", detail, e)
             call.reject("Failed to start Edge Tab service: ${e.message ?: "Unknown error"}")
         }
     }
@@ -3054,9 +3079,13 @@ class VideoDownloaderPlugin : Plugin() {
     @PluginMethod
     fun isBubbleRunning(call: PluginCall) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val isRunning = (FloatingBubbleService.instance != null) && prefs.getBoolean("floating_bubble_enabled", false)
+        val isRunning = FloatingBubbleService.isHealthyRunning() && prefs.getBoolean("floating_bubble_enabled", false)
+        val lastError = prefs.getString(FloatingBubbleService.PREF_LAST_FLOATING_ERROR, "") ?: ""
         val res = JSObject().apply {
             this.put("running", isRunning)
+            if (!isRunning && lastError.isNotBlank()) {
+                this.put("lastError", lastError)
+            }
         }
         call.resolve(res)
     }
@@ -4742,7 +4771,8 @@ class VideoDownloaderPlugin : Plugin() {
             true
         }
 
-        val floatingServiceRunning = (FloatingBubbleService.instance != null) && prefs.getBoolean("floating_bubble_enabled", false)
+        val floatingServiceRunning = FloatingBubbleService.isHealthyRunning() && prefs.getBoolean("floating_bubble_enabled", false)
+        val lastFloatingError = prefs.getString(FloatingBubbleService.PREF_LAST_FLOATING_ERROR, "") ?: ""
 
         val ret = JSObject().apply {
             this.put("overlayGranted", overlayGranted)
@@ -4751,6 +4781,9 @@ class VideoDownloaderPlugin : Plugin() {
             this.put("installUpdatesGranted", installUpdatesGranted)
             this.put("batteryUnrestricted", batteryUnrestricted)
             this.put("floatingServiceRunning", floatingServiceRunning)
+            if (lastFloatingError.isNotBlank()) {
+                this.put("floatingServiceLastError", lastFloatingError)
+            }
         }
         call.resolve(ret)
     }
@@ -5280,6 +5313,248 @@ class VideoDownloaderPlugin : Plugin() {
                 this.put("candidates", JSArray())
             })
         }
+    }
+
+    @PluginMethod
+    fun nativeDevRequest(call: PluginCall) {
+        val rawEndpoint = call.getString("endpoint")?.trim() ?: ""
+        val cleanEndpoint = if (rawEndpoint.startsWith("/")) rawEndpoint else "/$rawEndpoint"
+        if (cleanEndpoint.isBlank() ||
+            cleanEndpoint.contains("://") ||
+            cleanEndpoint.contains("..") ||
+            cleanEndpoint.contains('\n') ||
+            cleanEndpoint.contains('\r')
+        ) {
+            call.reject("Invalid Developer endpoint")
+            return
+        }
+        val isAllowedEndpoint =
+            cleanEndpoint == "/health" ||
+            cleanEndpoint == "/api/health" ||
+            cleanEndpoint == "/api/dev" ||
+            cleanEndpoint.startsWith("/api/dev/") ||
+            cleanEndpoint == "/dev" ||
+            cleanEndpoint.startsWith("/dev/")
+        if (!isAllowedEndpoint) {
+            call.reject("Unsupported Developer endpoint")
+            return
+        }
+
+        val method = (call.getString("method") ?: "GET").trim().uppercase(Locale.US)
+        if (method != "GET" && method != "POST" && method != "HEAD") {
+            call.reject("Unsupported HTTP method")
+            return
+        }
+        val bodyStr = if (call.data.has("body") && !call.data.isNull("body")) {
+            call.getString("body")
+        } else {
+            null
+        }
+        val timeoutMs = (call.getInt("timeoutMs", 45000) ?: 45000).coerceIn(1000, 120000)
+        val allowFailover = call.getBoolean("allowFailover", true) ?: true
+        val preferredRole = call.getString("preferredRole")?.trim()?.lowercase(Locale.US)
+        val preferredBaseUrl = call.getString("preferredBaseUrl")
+            ?.let { normalizeBaseServerUrl(it) }
+            ?.replace(Regex("/api/*$"), "")
+            ?: ""
+        val targetRoleOnly = call.getString("targetRole")?.trim()?.lowercase(Locale.US)
+
+        val failoverStatusSet = HashSet<Int>()
+        val failoverArr = call.getArray("failoverStatuses")
+        if (failoverArr != null) {
+            for (i in 0 until failoverArr.length()) {
+                val st = failoverArr.optInt(i, -1)
+                if (st > 0) failoverStatusSet.add(st)
+            }
+        } else if (allowFailover) {
+            failoverStatusSet.addAll(listOf(404, 502, 503, 504))
+        }
+
+        val safeCallerHeaders = HashMap<String, String>()
+        val callerHeadersObj = call.getObject("headers")
+        if (callerHeadersObj != null) {
+            val keys = callerHeadersObj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                // Never let JavaScript override native x-api-key from buildCandidateServers(context)
+                if (k.equals("x-api-key", ignoreCase = true)) continue
+                val v = callerHeadersObj.optString(k, "")
+                if (v.isNotBlank()) {
+                    safeCallerHeaders[k] = v
+                }
+            }
+        }
+
+        val ctx = context.applicationContext ?: context
+        Thread {
+            try {
+                val baseCandidates = buildCandidateServers(ctx)
+                val orderedTargets = ArrayList<ServerEndpoint>()
+
+                if (!targetRoleOnly.isNullOrBlank()) {
+                    for (c in baseCandidates) {
+                        if (c.role == targetRoleOnly) {
+                            orderedTargets.add(c)
+                        }
+                    }
+                } else {
+                    if (preferredBaseUrl.isNotBlank() || !preferredRole.isNullOrBlank()) {
+                        val matched = baseCandidates.firstOrNull { c ->
+                            val cNoApi = c.baseUrl.replace(Regex("/api/*$"), "")
+                            (preferredBaseUrl.isNotBlank() && cNoApi == preferredBaseUrl) ||
+                                (!preferredRole.isNullOrBlank() && c.role == preferredRole)
+                        }
+                        if (matched != null) {
+                            orderedTargets.add(matched)
+                        }
+                    }
+                    for (c in baseCandidates) {
+                        if (!orderedTargets.any { it.role == c.role && it.baseUrl == c.baseUrl }) {
+                            orderedTargets.add(c)
+                        }
+                    }
+                }
+
+                if (orderedTargets.isEmpty()) {
+                    val res = JSObject().apply {
+                        this.put("ok", false)
+                        this.put("missingConfig", true)
+                        this.put("status", JSONObject.NULL)
+                        this.put("contentType", JSONObject.NULL)
+                        this.put("body", "")
+                        this.put("elapsedMs", 0)
+                        this.put("isTimeout", false)
+                        this.put("isOffline", false)
+                        this.put("serverRole", "primary")
+                        this.put("baseUrl", "")
+                    }
+                    call.resolve(res)
+                    return@Thread
+                }
+
+                val maxAttempts = if (allowFailover) orderedTargets.size else 1
+                var lastHttpResp: HttpResponseData? = null
+                var lastHttpTarget: ServerEndpoint? = null
+                var lastNetResp: HttpResponseData? = null
+                var lastNetTarget: ServerEndpoint? = null
+
+                for (idx in 0 until maxAttempts) {
+                    val server = orderedTargets[idx]
+                    val hasNext = idx < maxAttempts - 1
+                    val baseClean = server.baseUrl.replace(Regex("/api/*$"), "")
+                    val fullUrl = "$baseClean$cleanEndpoint"
+
+                    val reqHeaders = HashMap<String, String>(safeCallerHeaders)
+                    if (!reqHeaders.keys.any { it.equals("Accept", ignoreCase = true) }) {
+                        reqHeaders["Accept"] = "application/json"
+                    }
+                    if (server.apiKey.isNotBlank()) {
+                        reqHeaders["x-api-key"] = server.apiKey
+                    }
+
+                    val resp = httpRequest(
+                        context = ctx,
+                        method = method,
+                        url = fullUrl,
+                        headers = reqHeaders,
+                        body = bodyStr,
+                        connectTimeoutMs = timeoutMs,
+                        readTimeoutMs = timeoutMs,
+                        streamBody = false
+                    )
+
+                    if (resp.isNoInternet) {
+                        val res = JSObject().apply {
+                            this.put("ok", false)
+                            this.put("missingConfig", false)
+                            this.put("status", JSONObject.NULL)
+                            this.put("contentType", JSONObject.NULL)
+                            this.put("body", "")
+                            this.put("elapsedMs", resp.elapsedMs)
+                            this.put("isTimeout", false)
+                            this.put("isOffline", true)
+                            this.put("serverRole", server.role)
+                            this.put("baseUrl", server.baseUrl)
+                        }
+                        call.resolve(res)
+                        return@Thread
+                    }
+
+                    if (resp.statusCode <= 0) {
+                        lastNetResp = resp
+                        lastNetTarget = server
+                        if (hasNext) continue
+                        break
+                    }
+
+                    lastHttpResp = resp
+                    lastHttpTarget = server
+
+                    if (hasNext && failoverStatusSet.contains(resp.statusCode)) {
+                        continue
+                    }
+
+                    if (allowFailover && resp.statusCode in 200..299 && server.role == "backup") {
+                        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                        if (prefs.getBoolean(PREF_AUTO_SWITCH_BACKUP, true)) {
+                            setStickyActiveRole(ctx, "backup")
+                        }
+                    }
+
+                    val ctRaw = resp.contentType?.split(";")?.firstOrNull()?.trim()?.lowercase(Locale.US)
+                    val res = JSObject().apply {
+                        this.put("ok", true)
+                        this.put("missingConfig", false)
+                        this.put("status", resp.statusCode)
+                        this.put("contentType", ctRaw ?: JSONObject.NULL)
+                        this.put("body", resp.bodyText())
+                        this.put("elapsedMs", resp.elapsedMs)
+                        this.put("isTimeout", false)
+                        this.put("isOffline", false)
+                        this.put("serverRole", server.role)
+                        this.put("baseUrl", server.baseUrl)
+                    }
+                    call.resolve(res)
+                    return@Thread
+                }
+
+                if (lastHttpResp != null && lastHttpTarget != null) {
+                    val ctRaw = lastHttpResp.contentType?.split(";")?.firstOrNull()?.trim()?.lowercase(Locale.US)
+                    val res = JSObject().apply {
+                        this.put("ok", true)
+                        this.put("missingConfig", false)
+                        this.put("status", lastHttpResp.statusCode)
+                        this.put("contentType", ctRaw ?: JSONObject.NULL)
+                        this.put("body", lastHttpResp.bodyText())
+                        this.put("elapsedMs", lastHttpResp.elapsedMs)
+                        this.put("isTimeout", false)
+                        this.put("isOffline", false)
+                        this.put("serverRole", lastHttpTarget.role)
+                        this.put("baseUrl", lastHttpTarget.baseUrl)
+                    }
+                    call.resolve(res)
+                    return@Thread
+                }
+
+                val finalTarget = lastNetTarget ?: orderedTargets[0]
+                val finalNet = lastNetResp
+                val res = JSObject().apply {
+                    this.put("ok", false)
+                    this.put("missingConfig", false)
+                    this.put("status", JSONObject.NULL)
+                    this.put("contentType", JSONObject.NULL)
+                    this.put("body", "")
+                    this.put("elapsedMs", finalNet?.elapsedMs ?: 0L)
+                    this.put("isTimeout", finalNet?.isTimeout ?: false)
+                    this.put("isOffline", finalNet?.isNoInternet ?: false)
+                    this.put("serverRole", finalTarget.role)
+                    this.put("baseUrl", finalTarget.baseUrl)
+                }
+                call.resolve(res)
+            } catch (t: Throwable) {
+                call.reject("Native Developer request failed: ${t.javaClass.simpleName}")
+            }
+        }.start()
     }
 
     @PluginMethod

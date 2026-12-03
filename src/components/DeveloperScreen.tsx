@@ -25,12 +25,10 @@ import { Capacitor } from '@capacitor/core';
 import { AppSettings, ServerHealthProbe, SpeedTestResult } from '../types';
 import {
   AuthServerCandidate,
-  ServerTarget,
-  buildCandidateServers,
   checkServerHealth,
   DevAuthFailureType,
   DevAuthProbeErrorKind,
-  getAuthServerCandidates,
+  executeDevApiRequest,
   getSpeedTestHistory,
   getStickyActiveServer,
   getStickyActiveServerRemainingMs,
@@ -144,137 +142,36 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
   const resolvedAuthPrefixRef = useRef<'/api/dev' | '/dev'>('/api/dev');
   const lastProbeDiagRef = useRef<SafeProbeDiagnostics | null>(null);
   const effectiveSettingsRef = useRef<AppSettings>(settings);
-  const effectiveTargetsRef = useRef<ServerTarget[] | null>(null);
+  const effectiveTargetsRef = useRef<AuthServerCandidate[] | null>(null);
   const effectiveStickyRef = useRef<'primary' | 'backup'>('primary');
 
   const resolveEffectiveSettings = useCallback(async (): Promise<ResolvedAuthoritativeServerConfig> => {
     const resolved = await resolveAuthoritativeServerConfig(settings, { isNative });
     effectiveSettingsRef.current = resolved.settings;
-    effectiveTargetsRef.current = buildCandidateServers(resolved.settings, {
-      isNative,
-      stickyActive: resolved.stickyActive,
-    });
+    effectiveTargetsRef.current = resolved.candidates;
     effectiveStickyRef.current = resolved.stickyActive;
     return resolved;
   }, [isNative, settings]);
 
   const devFetch = useCallback(
     async (endpoint: string, init: RequestInit = {}) => {
-      const method = (init.method || 'GET').toUpperCase();
-      const buildHeaders = (target: ServerTarget) => {
-        const headers = new Headers(init.headers || {});
-        if (method !== 'GET' && method !== 'HEAD') {
-          headers.set('X-Requested-With', 'OmniDrop');
-        }
-        if (init.body && !headers.has('Content-Type')) {
-          headers.set('Content-Type', 'application/json');
-        }
-        if (isNative && nativeBearerRef.current) {
-          headers.set('Authorization', `Bearer ${nativeBearerRef.current}`);
-        }
-        if (target.apiKey && !headers.has('x-api-key')) {
-          headers.set('x-api-key', target.apiKey);
-        }
-        return headers;
-      };
-
       if (effectiveTargetsRef.current === null) {
         await resolveEffectiveSettings();
       }
-
-      const targets =
-        effectiveTargetsRef.current && effectiveTargetsRef.current.length > 0
-          ? effectiveTargetsRef.current
-          : buildCandidateServers(effectiveSettingsRef.current);
-
-      const orderedTargets: ServerTarget[] = [];
-      if (resolvedAuthBaseRef.current !== null) {
-        const matched = targets.find((c) => c.baseUrl === resolvedAuthBaseRef.current);
-        orderedTargets.push(
-          matched ?? { role: resolvedAuthRoleRef.current, baseUrl: resolvedAuthBaseRef.current, apiKey: '' }
-        );
-      }
-      for (const c of targets) {
-        if (!orderedTargets.some((item) => item.baseUrl === c.baseUrl)) {
-          orderedTargets.push(c);
-        }
-      }
-      if (orderedTargets.length === 0 && !isNative) {
-        orderedTargets.push({ role: 'primary', baseUrl: '', apiKey: '' });
-      }
-      if (orderedTargets.length === 0) {
-        throw new Error('MISSING_CONFIG');
-      }
-
-      let lastErr: unknown = null;
-      let lastRes: globalThis.Response | null = null;
-      const cleanRawEndpoint = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
-      const normalizedEndpoint =
-        resolvedAuthPrefixRef.current === '/dev'
-          ? cleanRawEndpoint.replace(/^\/api\/dev(?=\/|$)/, '/dev')
-          : cleanRawEndpoint;
-
-      for (let i = 0; i < orderedTargets.length; i++) {
-        const target = orderedTargets[i];
-        const controller = new AbortController();
-        const timeoutTimer = setTimeout(() => controller.abort(), 45000);
-        const onExternalAbort = () => controller.abort();
-        if (init.signal) {
-          if (init.signal.aborted) {
-            controller.abort();
-          } else {
-            init.signal.addEventListener('abort', onExternalAbort, { once: true });
-          }
-        }
-        const attemptStart = Date.now();
-        try {
-          const baseClean = target.baseUrl ? target.baseUrl.replace(/\/api\/*$/, '') : '';
-          const requestUrl = baseClean ? `${baseClean}${normalizedEndpoint}` : normalizedEndpoint;
-          const res = await fetch(requestUrl, {
-            ...init,
-            headers: buildHeaders(target),
-            credentials: isNative ? 'omit' : 'include',
-            signal: controller.signal,
-          });
-          // If current server returned 404/502/503/504 and a backup candidate exists, try next candidate
-          if (
-            (res.status === 404 || res.status === 502 || res.status === 503 || res.status === 504) &&
-            i < orderedTargets.length - 1
-          ) {
-            lastRes = res;
-            continue;
-          }
-          resolvedAuthBaseRef.current = target.baseUrl;
-          resolvedAuthRoleRef.current = target.role;
-          if (
-            target.role === 'backup' &&
-            (effectiveSettingsRef.current.autoSwitchToBackup ?? true)
-          ) {
-            setStickyActiveServer('backup');
-          }
-          return res;
-        } catch (err) {
-          const isTimeout = (err as Error)?.name === 'AbortError' || controller.signal.aborted;
-          const elapsedMs = Math.max(0, Date.now() - attemptStart);
-          const safeErr = new Error(isTimeout ? 'TIMEOUT' : 'NETWORK_ERROR') as Error & {
-            isTimeout?: boolean;
-            elapsedMs?: number;
-            serverRole?: 'primary' | 'backup';
-            endpoint?: string;
-          };
-          safeErr.isTimeout = isTimeout;
-          safeErr.elapsedMs = elapsedMs;
-          safeErr.serverRole = target.role;
-          safeErr.endpoint = normalizedEndpoint;
-          lastErr = safeErr;
-        } finally {
-          clearTimeout(timeoutTimer);
-          init.signal?.removeEventListener('abort', onExternalAbort);
-        }
-      }
-
-      if (lastRes) return lastRes;
-      throw lastErr || new Error('NETWORK_ERROR');
+      return executeDevApiRequest(endpoint, init, {
+        isNative,
+        settings: effectiveSettingsRef.current,
+        targets: effectiveTargetsRef.current ?? undefined,
+        stickyActive: effectiveStickyRef.current,
+        resolvedBaseUrl: resolvedAuthBaseRef.current,
+        resolvedRole: resolvedAuthRoleRef.current,
+        authPrefix: resolvedAuthPrefixRef.current,
+        bearerToken: nativeBearerRef.current,
+        onResolvedTarget: (role, baseUrl) => {
+          resolvedAuthBaseRef.current = baseUrl;
+          resolvedAuthRoleRef.current = role;
+        },
+      });
     },
     [isNative, resolveEffectiveSettings]
   );

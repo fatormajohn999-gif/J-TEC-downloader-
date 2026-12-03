@@ -192,6 +192,30 @@ export interface VideoDownloaderPlugin {
     activeServer: 'primary' | 'backup';
     candidates?: Array<{ role: 'primary' | 'backup'; baseUrl: string }>;
   }>;
+  nativeDevRequest(options: {
+    endpoint: string;
+    method?: 'GET' | 'POST' | 'HEAD';
+    headers?: Record<string, string>;
+    body?: string;
+    timeoutMs?: number;
+    allowFailover?: boolean;
+    preferredRole?: 'primary' | 'backup';
+    preferredBaseUrl?: string;
+    targetRole?: 'primary' | 'backup';
+    failoverStatuses?: number[];
+  }): Promise<{
+    ok: boolean;
+    missingConfig?: boolean;
+    unsupportedWeb?: boolean;
+    status: number | null;
+    contentType: string | null;
+    body: string;
+    elapsedMs: number;
+    isTimeout: boolean;
+    isOffline: boolean;
+    serverRole: 'primary' | 'backup';
+    baseUrl: string;
+  }>;
   addListener(
     eventName: 'onUrlReceived',
     listenerFunc: (data: { url: string }) => void
@@ -703,6 +727,21 @@ const VideoDownloaderWeb: VideoDownloaderPlugin = {
         activeServer: 'primary',
       };
     }
+  },
+  async nativeDevRequest() {
+    return {
+      ok: false,
+      missingConfig: false,
+      unsupportedWeb: true,
+      status: null,
+      contentType: null,
+      body: '',
+      elapsedMs: 0,
+      isTimeout: false,
+      isOffline: false,
+      serverRole: 'primary' as const,
+      baseUrl: '',
+    };
   },
   async addListener() {
     return {

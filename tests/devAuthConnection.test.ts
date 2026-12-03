@@ -13,10 +13,15 @@ import {
   hashPasswordScrypt,
 } from '../server/devAuth';
 import {
+  checkServerHealth,
+  executeDevApiRequest,
   getAuthBaseUrl,
   getAuthServerCandidates,
   probeDevAuthStatus,
   resolveAuthoritativeServerConfig,
+  type NativeDevRequestOptions,
+  type NativeDevRequestResult,
+  type NativeServerConfigSnapshot,
 } from '../src/services/api';
 import type { AppSettings } from '../src/types';
 
@@ -784,7 +789,7 @@ test('CORS preflight permits x-api-key header for Developer authentication reque
       method: 'OPTIONS',
       headers: {
         Origin: 'https://localhost',
-        'Access-Control-Request-Method': 'GET',
+        'Access-Control-Request-Method': 'POST',
         'Access-Control-Request-Headers': 'Content-Type, Authorization, X-Requested-With, x-api-key',
       },
     });
@@ -795,6 +800,528 @@ test('CORS preflight permits x-api-key header for Developer authentication reque
     await srv.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+interface SimulatedNativePrefs {
+  backendUrl: string;
+  apiKey: string;
+  backupBackendUrl: string;
+  backupApiKey: string;
+  autoSwitchToBackup: boolean;
+  activeServer: 'primary' | 'backup';
+}
+
+function createSimulatedNativeBridge(prefs: SimulatedNativePrefs) {
+  const buildNativeCandidates = () => {
+    const norm = (raw: string) => {
+      const trimmed = raw.trim().replace(/\/+$/, '');
+      if (!trimmed) return '';
+      return trimmed.startsWith('http://') || trimmed.startsWith('https://')
+        ? trimmed
+        : `https://${trimmed}`;
+    };
+    const pUrl = norm(prefs.backendUrl);
+    const bUrl = norm(prefs.backupBackendUrl);
+    const pEp = pUrl ? { role: 'primary' as const, baseUrl: pUrl, apiKey: prefs.apiKey.trim() } : null;
+    const bEp =
+      prefs.autoSwitchToBackup && bUrl && bUrl !== pUrl
+        ? { role: 'backup' as const, baseUrl: bUrl, apiKey: prefs.backupApiKey.trim() }
+        : null;
+    if (pEp && bEp) {
+      return prefs.activeServer === 'backup' ? [bEp, pEp] : [pEp, bEp];
+    }
+    if (pEp) return [pEp];
+    if (bEp) return [bEp];
+    return [];
+  };
+
+  const getNativeServerConfigFn = async (): Promise<NativeServerConfigSnapshot> => {
+    const candidates = buildNativeCandidates();
+    return {
+      backendUrl: prefs.backendUrl.trim().replace(/\/+$/, ''),
+      backupBackendUrl: prefs.backupBackendUrl.trim().replace(/\/+$/, ''),
+      autoSwitchToBackup: prefs.autoSwitchToBackup,
+      activeServer: prefs.activeServer,
+      candidates: candidates.map((c) => ({ role: c.role, baseUrl: c.baseUrl })),
+    };
+  };
+
+  const observedCallerXApiKeyHeaders: string[] = [];
+
+  const nativeDevRequestFn = async (opts: NativeDevRequestOptions): Promise<NativeDevRequestResult> => {
+    if (opts.headers) {
+      for (const [k, v] of Object.entries(opts.headers)) {
+        if (k.toLowerCase() === 'x-api-key') {
+          observedCallerXApiKeyHeaders.push(v);
+        }
+      }
+    }
+
+    const baseCandidates = buildNativeCandidates();
+    let orderedTargets = [...baseCandidates];
+    if (opts.targetRole) {
+      orderedTargets = baseCandidates.filter((c) => c.role === opts.targetRole);
+    } else if (opts.preferredBaseUrl || opts.preferredRole) {
+      const matched = baseCandidates.find(
+        (c) =>
+          (opts.preferredBaseUrl && c.baseUrl === opts.preferredBaseUrl) ||
+          (opts.preferredRole && c.role === opts.preferredRole)
+      );
+      if (matched) {
+        orderedTargets = [matched, ...baseCandidates.filter((c) => c !== matched)];
+      }
+    }
+
+    if (orderedTargets.length === 0) {
+      return {
+        ok: false,
+        missingConfig: true,
+        status: null,
+        contentType: null,
+        body: '',
+        elapsedMs: 0,
+        isTimeout: false,
+        isOffline: false,
+        serverRole: 'primary',
+        baseUrl: '',
+      };
+    }
+
+    const allowFailover = opts.allowFailover ?? true;
+    const maxAttempts = allowFailover ? orderedTargets.length : 1;
+    const failoverSet = new Set(opts.failoverStatuses ?? (allowFailover ? [404, 502, 503, 504] : []));
+    const cleanEndpoint = opts.endpoint.startsWith('/') ? opts.endpoint : `/${opts.endpoint}`;
+
+    let lastHttp: { res: NativeDevRequestResult } | null = null;
+    let lastNet: NativeDevRequestResult | null = null;
+
+    for (let i = 0; i < maxAttempts; i++) {
+      const server = orderedTargets[i];
+      const hasNext = i < maxAttempts - 1;
+      const reqHeaders: Record<string, string> = {};
+      if (opts.headers) {
+        for (const [k, v] of Object.entries(opts.headers)) {
+          if (k.toLowerCase() !== 'x-api-key') {
+            reqHeaders[k] = v;
+          }
+        }
+      }
+      // Inject authoritative per-server native API key
+      if (server.apiKey) {
+        reqHeaders['x-api-key'] = server.apiKey;
+      }
+
+      const t0 = Date.now();
+      try {
+        const res = await fetch(`${server.baseUrl.replace(/\/api\/*$/, '')}${cleanEndpoint}`, {
+          method: opts.method || 'GET',
+          headers: reqHeaders,
+          body: opts.body,
+        });
+        const body = await res.text();
+        const ctRaw = res.headers.get('content-type');
+        const ct = ctRaw ? ctRaw.split(';')[0].trim().toLowerCase() : null;
+        const result: NativeDevRequestResult = {
+          ok: true,
+          missingConfig: false,
+          status: res.status,
+          contentType: ct,
+          body,
+          elapsedMs: Math.max(1, Date.now() - t0),
+          isTimeout: false,
+          isOffline: false,
+          serverRole: server.role,
+          baseUrl: server.baseUrl,
+        };
+        lastHttp = { res: result };
+        if (hasNext && failoverSet.has(res.status)) {
+          continue;
+        }
+        if (allowFailover && res.status >= 200 && res.status < 300 && server.role === 'backup' && prefs.autoSwitchToBackup) {
+          prefs.activeServer = 'backup';
+        }
+        return result;
+      } catch {
+        lastNet = {
+          ok: false,
+          missingConfig: false,
+          status: null,
+          contentType: null,
+          body: '',
+          elapsedMs: Math.max(1, Date.now() - t0),
+          isTimeout: false,
+          isOffline: false,
+          serverRole: server.role,
+          baseUrl: server.baseUrl,
+        };
+      }
+    }
+
+    if (lastHttp) return lastHttp.res;
+    return lastNet!;
+  };
+
+  return {
+    getNativeServerConfigFn,
+    nativeDevRequestFn,
+    observedCallerXApiKeyHeaders,
+  };
+}
+
+async function startKeyProtectedAuthServer(options: {
+  requiredApiKey: string;
+  env: NodeJS.ProcessEnv;
+  stateDir: string;
+  forceErrorStatus?: () => number | null;
+}) {
+  const controller = createDevAuthController({
+    env: options.env,
+    stateDir: options.stateDir,
+    ytdlpBinPath: 'yt-dlp',
+  });
+  const seenKeys: Array<string | undefined> = [];
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use((req, res, next) => {
+    const forced = options.forceErrorStatus?.() ?? null;
+    if (forced) {
+      res.status(forced).json({ error: `Simulated HTTP ${forced}` });
+      return;
+    }
+    const provided = req.headers['x-api-key'];
+    const keyStr = typeof provided === 'string' ? provided : undefined;
+    seenKeys.push(keyStr);
+    if (keyStr !== options.requiredApiKey) {
+      res.status(401).json({ error: 'Invalid API key' });
+      return;
+    }
+    next();
+  });
+  app.get('/health', (_req, res) => {
+    res.json({ status: 'ok', service: 'omnidrop-backend', devAuth: { mounted: true } });
+  });
+  app.use('/api/dev', express.json({ limit: '64kb' }), controller.router);
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+  return {
+    baseUrl: `http://127.0.0.1:${addr.port}`,
+    seenKeys,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
+test('Android Developer API uses native primary/backup target and matching x-api-key even with stale frontend settings and never leaks keys to JS', async () => {
+  const dirPrimary = makeTempStateDir();
+  const dirBackup = makeTempStateDir();
+  const primarySecretKey = 'native-primary-secret-key-AAA111';
+  const backupSecretKey = 'native-backup-secret-key-BBB222';
+  const staleFrontendKey = 'stale-wrong-frontend-key-999';
+
+  const primarySrv = await startKeyProtectedAuthServer({
+    requiredApiKey: primarySecretKey,
+    env: makeValidEnv(),
+    stateDir: dirPrimary,
+  });
+  const backupSrv = await startKeyProtectedAuthServer({
+    requiredApiKey: backupSecretKey,
+    env: makeValidEnv(),
+    stateDir: dirBackup,
+  });
+
+  let staleHits = 0;
+  const staleSrv = await startCustomHttpServer((_req, res) => {
+    staleHits += 1;
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'Stale frontend server' }));
+  });
+
+  try {
+    const nativePrefs: SimulatedNativePrefs = {
+      backendUrl: `${primarySrv.baseUrl}///`,
+      apiKey: primarySecretKey,
+      backupBackendUrl: `${backupSrv.baseUrl}/`,
+      backupApiKey: backupSecretKey,
+      autoSwitchToBackup: true,
+      activeServer: 'primary',
+    };
+    const bridge = createSimulatedNativeBridge(nativePrefs);
+
+    // Frontend localStorage had completely stale URLs and stale API keys (or empty keys stripped by App.tsx)
+    const staleSettings = makeSettings({
+      backendUrl: staleSrv.baseUrl,
+      apiKey: staleFrontendKey,
+      backupBackendUrl: staleSrv.baseUrl,
+      backupApiKey: staleFrontendKey,
+      autoSwitchToBackup: false,
+    });
+
+    const resolved = await resolveAuthoritativeServerConfig(staleSettings, {
+      isNative: true,
+      getNativeServerConfigFn: bridge.getNativeServerConfigFn,
+    });
+
+    assert.equal(resolved.source, 'native');
+    assert.equal(resolved.settings.apiKey, '');
+    assert.equal(resolved.settings.backupApiKey, '');
+    assert.deepEqual(resolved.candidates, [
+      { role: 'primary', baseUrl: primarySrv.baseUrl },
+      { role: 'backup', baseUrl: backupSrv.baseUrl },
+    ]);
+    assert.equal(JSON.stringify(resolved).includes(primarySecretKey), false);
+    assert.equal(JSON.stringify(resolved).includes(backupSecretKey), false);
+
+    // Probe /health and /api/dev/status through native bridge
+    const probe = await probeDevAuthStatus(resolved.settings, {
+      isNative: true,
+      stickyActive: resolved.stickyActive,
+      candidates: resolved.candidates,
+      nativeDevRequestFn: bridge.nativeDevRequestFn,
+    });
+    assert.equal(probe.ok, true);
+    assert.equal(staleHits, 0);
+    assert.equal(bridge.observedCallerXApiKeyHeaders.length, 0);
+    assert.equal(JSON.stringify(probe).includes(primarySecretKey), false);
+    assert.equal(JSON.stringify(probe).includes(backupSecretKey), false);
+    assert.equal(primarySrv.seenKeys.every((k) => k === primarySecretKey), true);
+    assert.ok(primarySrv.seenKeys.length >= 2);
+    if (!probe.ok) return;
+
+    assert.equal(probe.role, 'primary');
+    assert.equal(probe.baseUrl, primarySrv.baseUrl);
+    assert.equal(probe.status.ready, true);
+
+    // Health check helper also uses native bridge + native x-api-key
+    const healthRes = await checkServerHealth(staleSettings, {
+      nativeDevRequestFn: bridge.nativeDevRequestFn,
+    });
+    assert.equal(healthRes.ok, true);
+    assert.equal(healthRes.serverRole, 'primary');
+
+    // Complete password + TOTP + Bearer session flow through executeDevApiRequest + native bridge
+    let activeRole: 'primary' | 'backup' = probe.role;
+    let activeBaseUrl = probe.baseUrl;
+    const callDev = (endpoint: string, init: RequestInit = {}, bearerToken: string | null = null) =>
+      executeDevApiRequest(endpoint, init, {
+        isNative: true,
+        settings: resolved.settings,
+        targets: resolved.candidates,
+        stickyActive: resolved.stickyActive,
+        resolvedBaseUrl: activeBaseUrl,
+        resolvedRole: activeRole,
+        authPrefix: probe.authPrefix,
+        bearerToken,
+        nativeDevRequestFn: bridge.nativeDevRequestFn,
+        onResolvedTarget: (role, baseUrl) => {
+          activeRole = role;
+          activeBaseUrl = baseUrl;
+        },
+      });
+
+    const loginRes = await callDev('/api/dev/login', {
+      method: 'POST',
+      headers: { 'x-api-key': staleFrontendKey },
+      body: JSON.stringify({ email: ALLOWED_OWNER_EMAIL, password: 'OwnerPass!2026' }),
+    });
+    assert.equal(loginRes.status, 200);
+    const loginData = await loginRes.json();
+    assert.equal(loginData.step, 'enroll_totp');
+
+    const step = Math.floor(Date.now() / 1000 / 30);
+    const enrollRes = await callDev('/api/dev/totp/enroll', {
+      method: 'POST',
+      body: JSON.stringify({
+        pendingToken: loginData.pendingToken,
+        code: generateTotpCodeForStep(loginData.manualKey, step),
+        clientPlatform: 'android',
+      }),
+    });
+    assert.equal(enrollRes.status, 200);
+    const enrollData = await enrollRes.json();
+    assert.equal(enrollData.authenticated, true);
+    assert.ok(enrollData.token);
+
+    const sessionRes = await callDev('/api/dev/session', {}, enrollData.token);
+    assert.equal(sessionRes.status, 200);
+    const sessionData = await sessionRes.json();
+    assert.equal(sessionData.authenticated, true);
+
+    const diagRes = await callDev('/api/dev/diagnostics', {}, enrollData.token);
+    assert.equal(diagRes.status, 200);
+    const diagData = await diagRes.json();
+    assert.equal(diagData.session.email, ALLOWED_OWNER_EMAIL);
+
+    // JS must never have sent x-api-key across the native bridge
+    assert.equal(bridge.observedCallerXApiKeyHeaders.length, 0);
+    assert.equal(staleHits, 0);
+    assert.equal(primarySrv.seenKeys.every((k) => k === primarySecretKey), true);
+  } finally {
+    await staleSrv.close();
+    await primarySrv.close();
+    await backupSrv.close();
+    fs.rmSync(dirPrimary, { recursive: true, force: true });
+    fs.rmSync(dirBackup, { recursive: true, force: true });
+  }
+});
+
+test('Android Developer API fails over to backup with backup x-api-key and honors sticky-backup ordering', async () => {
+  const dirPrimary = makeTempStateDir();
+  const dirBackup = makeTempStateDir();
+  const primarySecretKey = 'primary-only-key-111';
+  const backupSecretKey = 'backup-only-key-222';
+  let primaryStatusOverride: number | null = 502;
+  let backupStatusOverride: number | null = null;
+
+  const primarySrv = await startKeyProtectedAuthServer({
+    requiredApiKey: primarySecretKey,
+    env: makeValidEnv(),
+    stateDir: dirPrimary,
+    forceErrorStatus: () => primaryStatusOverride,
+  });
+  const backupSrv = await startKeyProtectedAuthServer({
+    requiredApiKey: backupSecretKey,
+    env: makeValidEnv(),
+    stateDir: dirBackup,
+    forceErrorStatus: () => backupStatusOverride,
+  });
+
+  try {
+    const nativePrefs: SimulatedNativePrefs = {
+      backendUrl: primarySrv.baseUrl,
+      apiKey: primarySecretKey,
+      backupBackendUrl: backupSrv.baseUrl,
+      backupApiKey: backupSecretKey,
+      autoSwitchToBackup: true,
+      activeServer: 'primary',
+    };
+    const bridge = createSimulatedNativeBridge(nativePrefs);
+
+    // Stale JS settings have swapped/wrong keys and empty URLs
+    const staleSettings = makeSettings({
+      apiKey: 'wrong-key',
+      backupApiKey: 'also-wrong-key',
+    });
+
+    const resolved1 = await resolveAuthoritativeServerConfig(staleSettings, {
+      isNative: true,
+      getNativeServerConfigFn: bridge.getNativeServerConfigFn,
+    });
+    assert.deepEqual(resolved1.candidates, [
+      { role: 'primary', baseUrl: primarySrv.baseUrl },
+      { role: 'backup', baseUrl: backupSrv.baseUrl },
+    ]);
+
+    // Primary returns 502 -> probeDevAuthStatus fails over to backup using backupSecretKey
+    const probe1 = await probeDevAuthStatus(resolved1.settings, {
+      isNative: true,
+      stickyActive: resolved1.stickyActive,
+      candidates: resolved1.candidates,
+      nativeDevRequestFn: bridge.nativeDevRequestFn,
+    });
+    assert.equal(probe1.ok, true);
+    if (!probe1.ok) return;
+    assert.equal(probe1.role, 'backup');
+    assert.equal(probe1.baseUrl, backupSrv.baseUrl);
+    assert.equal(backupSrv.seenKeys.every((k) => k === backupSecretKey), true);
+
+    // executeDevApiRequest targeting primary fails over to backup, injects backupSecretKey, and sets sticky activeServer='backup'
+    let resolvedRole: 'primary' | 'backup' = 'primary';
+    let resolvedBaseUrl: string | null = primarySrv.baseUrl;
+    const loginRes = await executeDevApiRequest(
+      '/api/dev/login',
+      {
+        method: 'POST',
+        body: JSON.stringify({ email: ALLOWED_OWNER_EMAIL, password: 'OwnerPass!2026' }),
+      },
+      {
+        isNative: true,
+        settings: resolved1.settings,
+        targets: resolved1.candidates,
+        stickyActive: resolved1.stickyActive,
+        resolvedBaseUrl,
+        resolvedRole,
+        authPrefix: '/api/dev',
+        nativeDevRequestFn: bridge.nativeDevRequestFn,
+        onResolvedTarget: (role, baseUrl) => {
+          resolvedRole = role;
+          resolvedBaseUrl = baseUrl;
+        },
+      }
+    );
+    assert.equal(loginRes.status, 200);
+    assert.equal(resolvedRole, 'backup');
+    assert.equal(resolvedBaseUrl, backupSrv.baseUrl);
+    assert.equal(nativePrefs.activeServer, 'backup');
+    assert.equal(backupSrv.seenKeys.every((k) => k === backupSecretKey), true);
+
+    // On next open while primary is healthy again, sticky-backup still orders [backup, primary] first
+    primaryStatusOverride = null;
+    const resolvedSticky = await resolveAuthoritativeServerConfig(staleSettings, {
+      isNative: true,
+      getNativeServerConfigFn: bridge.getNativeServerConfigFn,
+    });
+    assert.equal(resolvedSticky.stickyActive, 'backup');
+    assert.deepEqual(resolvedSticky.candidates, [
+      { role: 'backup', baseUrl: backupSrv.baseUrl },
+      { role: 'primary', baseUrl: primarySrv.baseUrl },
+    ]);
+
+    const probeSticky = await probeDevAuthStatus(resolvedSticky.settings, {
+      isNative: true,
+      stickyActive: resolvedSticky.stickyActive,
+      candidates: resolvedSticky.candidates,
+      nativeDevRequestFn: bridge.nativeDevRequestFn,
+    });
+    assert.equal(probeSticky.ok, true);
+    if (probeSticky.ok) {
+      assert.equal(probeSticky.role, 'backup');
+    }
+
+    // Now if backup goes down (503) while sticky, failover hits primary using primarySecretKey!
+    backupStatusOverride = 503;
+    const probeFallbackToPrimary = await probeDevAuthStatus(resolvedSticky.settings, {
+      isNative: true,
+      stickyActive: resolvedSticky.stickyActive,
+      candidates: resolvedSticky.candidates,
+      nativeDevRequestFn: bridge.nativeDevRequestFn,
+    });
+    assert.equal(probeFallbackToPrimary.ok, true);
+    if (probeFallbackToPrimary.ok) {
+      assert.equal(probeFallbackToPrimary.role, 'primary');
+      assert.equal(probeFallbackToPrimary.baseUrl, primarySrv.baseUrl);
+    }
+    assert.equal(primarySrv.seenKeys.every((k) => k === primarySecretKey), true);
+  } finally {
+    await primarySrv.close();
+    await backupSrv.close();
+    fs.rmSync(dirPrimary, { recursive: true, force: true });
+    fs.rmSync(dirBackup, { recursive: true, force: true });
+  }
+});
+
+test('Android VideoDownloaderPlugin.kt keeps native API keys private and routes Developer requests via buildCandidateServers(context)', () => {
+  const ktPath = path.join(process.cwd(), 'app', 'android-native', 'VideoDownloaderPlugin.kt');
+  const ktSource = fs.readFileSync(ktPath, 'utf-8');
+
+  const getCfgMatch = ktSource.match(/fun getNativeServerConfig\([\s\S]*?\n    \}/);
+  assert.ok(getCfgMatch, 'getNativeServerConfig method must exist');
+  const getCfgBody = getCfgMatch[0];
+  assert.equal(getCfgBody.includes('buildCandidateServers(context)'), true);
+  assert.equal(getCfgBody.includes('apiKey'), false, 'getNativeServerConfig must never return apiKey');
+  assert.equal(getCfgBody.includes('backupApiKey'), false, 'getNativeServerConfig must never return backupApiKey');
+  assert.equal(getCfgBody.includes('api_key'), false, 'getNativeServerConfig must never read/return raw api_key');
+
+  const devReqMatch = ktSource.match(/fun nativeDevRequest\([\s\S]*?\n    \}/);
+  assert.ok(devReqMatch, 'nativeDevRequest method must exist');
+  const devReqBody = devReqMatch[0];
+  assert.equal(devReqBody.includes('buildCandidateServers(ctx)'), true);
+  assert.equal(devReqBody.includes('k.equals("x-api-key", ignoreCase = true)'), true);
+  assert.equal(devReqBody.includes('reqHeaders["x-api-key"] = server.apiKey'), true);
+  assert.equal(devReqBody.includes('setStickyActiveRole(ctx, "backup")'), true);
+  assert.equal(devReqBody.includes('isAllowedEndpoint'), true);
+  // Ensure JS result object in nativeDevRequest never puts server.apiKey
+  assert.equal(devReqBody.includes('this.put("apiKey"'), false);
+  assert.equal(devReqBody.includes('this.put("x-api-key"'), false);
 });
 
 

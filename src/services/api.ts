@@ -249,6 +249,10 @@ export async function resolveAuthoritativeServerConfig(
           backendUrl: nativePrimary,
           backupBackendUrl: nativeBackup,
           autoSwitchToBackup: nativeAutoSwitch,
+          // Never preserve potentially stale/empty frontend API keys when native prefs are authoritative;
+          // native x-api-key values remain in Kotlin buildCandidateServers(context).
+          apiKey: '',
+          backupApiKey: '',
         };
         const candidates =
           cleanedNativeCandidates.length > 0
@@ -342,10 +346,67 @@ export type DevAuthProbeResult =
       diagnostics?: SafeProbeDiagnostics;
     };
 
+export interface NativeDevRequestOptions {
+  endpoint: string;
+  method?: 'GET' | 'POST' | 'HEAD';
+  headers?: Record<string, string>;
+  body?: string;
+  timeoutMs?: number;
+  allowFailover?: boolean;
+  preferredRole?: 'primary' | 'backup';
+  preferredBaseUrl?: string;
+  targetRole?: 'primary' | 'backup';
+  failoverStatuses?: number[];
+}
+
+export interface NativeDevRequestResult {
+  ok: boolean;
+  missingConfig?: boolean;
+  unsupportedWeb?: boolean;
+  status: number | null;
+  contentType: string | null;
+  body: string;
+  elapsedMs: number;
+  isTimeout: boolean;
+  isOffline: boolean;
+  serverRole: 'primary' | 'backup';
+  baseUrl: string;
+}
+
+export type NativeDevRequestFn = (
+  options: NativeDevRequestOptions
+) => Promise<NativeDevRequestResult>;
+
 function sanitizeContentType(raw: string | null | undefined): string | null {
   if (!raw || typeof raw !== 'string') return null;
   const base = raw.split(';')[0].trim().toLowerCase();
   return base || null;
+}
+
+function parseJsonBodySafely(text: string): { parsed: unknown; isJsonBody: boolean } {
+  if (!text || !text.trim()) {
+    return { parsed: null, isJsonBody: false };
+  }
+  try {
+    return { parsed: JSON.parse(text), isJsonBody: true };
+  } catch {
+    return { parsed: null, isJsonBody: false };
+  }
+}
+
+function toWebResponse(nativeRes: NativeDevRequestResult): globalThis.Response {
+  const status = typeof nativeRes.status === 'number' && nativeRes.status >= 200 && nativeRes.status <= 599
+    ? nativeRes.status
+    : 500;
+  const headers = new Headers();
+  if (nativeRes.contentType) {
+    headers.set('content-type', nativeRes.contentType);
+  }
+  const isNullBodyStatus = status === 204 || status === 205 || status === 304;
+  return new Response(isNullBodyStatus ? null : (nativeRes.body ?? ''), {
+    status,
+    headers,
+  });
 }
 
 export async function probeDevAuthStatus(
@@ -355,6 +416,8 @@ export async function probeDevAuthStatus(
     stickyActive?: 'primary' | 'backup';
     candidates?: Array<ServerTarget | AuthServerCandidate>;
     fetchImpl?: typeof fetch;
+    nativeDevRequestFn?: NativeDevRequestFn;
+    getNativeServerConfigFn?: () => Promise<NativeServerConfigSnapshot | null>;
     timeoutMs?: number;
     online?: boolean;
   }
@@ -362,20 +425,52 @@ export async function probeDevAuthStatus(
   const isNative = options?.isNative ?? Capacitor.isNativePlatform();
   const fetchFn = options?.fetchImpl ?? fetch;
   const timeoutMs = options?.timeoutMs ?? 45000;
-  const rawCandidates =
-    options?.candidates ??
-    buildCandidateServers(settings, {
-      isNative,
-      stickyActive: options?.stickyActive,
-    });
+  const shouldUseNativeBridge =
+    Boolean(options?.nativeDevRequestFn) ||
+    (Capacitor.isNativePlatform() && isNative && !options?.fetchImpl);
+  const nativeRequestFn: NativeDevRequestFn =
+    options?.nativeDevRequestFn ?? ((opts) => VideoDownloader.nativeDevRequest(opts));
 
-  const targets: ServerTarget[] = rawCandidates.map((c) => ({
+  let rawCandidates = options?.candidates;
+  if (!rawCandidates) {
+    if (shouldUseNativeBridge && (Capacitor.isNativePlatform() || options?.getNativeServerConfigFn)) {
+      const resolved = await resolveAuthoritativeServerConfig(settings, {
+        isNative: true,
+        stickyActive: options?.stickyActive,
+        getNativeServerConfigFn: options?.getNativeServerConfigFn,
+      });
+      rawCandidates = resolved.candidates;
+    } else if (!shouldUseNativeBridge) {
+      rawCandidates = buildCandidateServers(settings, {
+        isNative,
+        stickyActive: options?.stickyActive,
+      });
+    } else {
+      rawCandidates = [];
+    }
+  }
+
+  type ProbeTargetEntry = {
+    role: 'primary' | 'backup';
+    baseUrl: string;
+    apiKey: string;
+    explicitTargetRole: boolean;
+  };
+
+  let targets: ProbeTargetEntry[] = rawCandidates.map((c) => ({
     role: c.role,
     baseUrl: c.baseUrl,
-    apiKey:
-      (c as ServerTarget).apiKey ||
-      (c.role === 'backup' ? settings.backupApiKey || '' : settings.apiKey || ''),
+    apiKey: shouldUseNativeBridge
+      ? ''
+      : (c as ServerTarget).apiKey ||
+        (c.role === 'backup' ? settings.backupApiKey || '' : settings.apiKey || ''),
+    explicitTargetRole: true,
   }));
+
+  if (targets.length === 0 && shouldUseNativeBridge && options?.nativeDevRequestFn && !options?.candidates && !options?.getNativeServerConfigFn) {
+    // Direct native bridge test without pre-resolved candidates: delegate directly to native buildCandidateServers(context)
+    targets = [{ role: 'primary', baseUrl: '', apiKey: '', explicitTargetRole: false }];
+  }
 
   if (targets.length === 0) {
     return {
@@ -400,14 +495,7 @@ export async function probeDevAuthStatus(
     try {
       if (typeof res.text === 'function') {
         const text = await res.text();
-        if (!text || !text.trim()) {
-          return { parsed: null, isJsonBody: false };
-        }
-        try {
-          return { parsed: JSON.parse(text), isJsonBody: true };
-        } catch {
-          return { parsed: null, isJsonBody: false };
-        }
+        return parseJsonBodySafely(text);
       }
       const parsed = await res.json();
       return { parsed, isJsonBody: true };
@@ -416,15 +504,78 @@ export async function probeDevAuthStatus(
     }
   };
 
+  type TimedGetResult =
+    | {
+        ok: true;
+        status: number;
+        resOk: boolean;
+        contentType: string | null;
+        elapsedMs: number;
+        serverRole?: 'primary' | 'backup';
+        baseUrl?: string;
+        readJson: () => Promise<{ parsed: unknown; isJsonBody: boolean }>;
+      }
+    | {
+        ok: false;
+        missingConfig?: boolean;
+        isTimeout: boolean;
+        isOffline: boolean;
+        elapsedMs: number;
+        serverRole?: 'primary' | 'backup';
+        baseUrl?: string;
+      };
+
   const runTimedGet = async (
-    url: string,
+    target: ProbeTargetEntry,
+    baseClean: string,
     endpointPath: '/health' | '/api/dev/status' | '/dev/status',
     headers: Record<string, string>,
     probeTimeoutMs: number
-  ): Promise<
-    | { ok: true; res: globalThis.Response; contentType: string | null; elapsedMs: number }
-    | { ok: false; isTimeout: boolean; isOffline: boolean; elapsedMs: number }
-  > => {
+  ): Promise<TimedGetResult> => {
+    if (shouldUseNativeBridge) {
+      const nativeRes = await nativeRequestFn({
+        endpoint: endpointPath,
+        method: 'GET',
+        timeoutMs: probeTimeoutMs,
+        allowFailover: false,
+        targetRole: target.explicitTargetRole ? target.role : undefined,
+      });
+      if (nativeRes.missingConfig) {
+        return {
+          ok: false,
+          missingConfig: true,
+          isTimeout: false,
+          isOffline: false,
+          elapsedMs: nativeRes.elapsedMs,
+          serverRole: nativeRes.serverRole,
+          baseUrl: nativeRes.baseUrl,
+        };
+      }
+      if (!nativeRes.ok || nativeRes.status === null) {
+        return {
+          ok: false,
+          isTimeout: nativeRes.isTimeout,
+          isOffline: nativeRes.isOffline,
+          elapsedMs: nativeRes.elapsedMs,
+          serverRole: nativeRes.serverRole,
+          baseUrl: nativeRes.baseUrl,
+        };
+      }
+      const status = nativeRes.status;
+      const bodyText = nativeRes.body ?? '';
+      return {
+        ok: true,
+        status,
+        resOk: status >= 200 && status < 300,
+        contentType: sanitizeContentType(nativeRes.contentType),
+        elapsedMs: nativeRes.elapsedMs,
+        serverRole: nativeRes.serverRole,
+        baseUrl: nativeRes.baseUrl,
+        readJson: async () => parseJsonBodySafely(bodyText),
+      };
+    }
+
+    const url = baseClean ? `${baseClean}${endpointPath}` : endpointPath;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), probeTimeoutMs);
     const startMs = Date.now();
@@ -438,7 +589,14 @@ export async function probeDevAuthStatus(
       });
       const elapsedMs = Math.max(0, Date.now() - startMs);
       const contentType = sanitizeContentType(res.headers?.get?.('content-type'));
-      return { ok: true, res, contentType, elapsedMs };
+      return {
+        ok: true,
+        status: res.status,
+        resOk: res.ok,
+        contentType,
+        elapsedMs,
+        readJson: () => readJsonSafely(res),
+      };
     } catch (err) {
       const elapsedMs = Math.max(0, Date.now() - startMs);
       const isTimeout = (err as Error)?.name === 'AbortError' || controller.signal.aborted;
@@ -456,12 +614,8 @@ export async function probeDevAuthStatus(
 
   for (const target of targets) {
     const baseClean = target.baseUrl ? target.baseUrl.replace(/\/api\/*$/, '') : '';
-    const healthUrl = baseClean ? `${baseClean}/health` : '/health';
-    const apiStatusUrl = baseClean ? `${baseClean}/api/dev/status` : '/api/dev/status';
-    const devStatusUrl = baseClean ? `${baseClean}/dev/status` : '/dev/status';
-
     const headers: Record<string, string> = {};
-    if (target.apiKey) {
+    if (!shouldUseNativeBridge && target.apiKey) {
       headers['x-api-key'] = target.apiKey;
     }
 
@@ -473,14 +627,23 @@ export async function probeDevAuthStatus(
     let buildId: string | undefined;
     let devAuthMounted: boolean | undefined;
 
-    // 1. Probe GET /health with its own AbortController (purely diagnostic; never rejects by service label)
-    const healthAttempt = await runTimedGet(healthUrl, '/health', headers, timeoutMs);
+    // 1. Probe GET /health with its own timeout/AbortController (purely diagnostic; never rejects by service label)
+    const healthAttempt = await runTimedGet(target, baseClean, '/health', headers, timeoutMs);
+    if (!healthAttempt.ok && healthAttempt.missingConfig) {
+      return {
+        ok: false,
+        kind: 'missing_config',
+        failureType: 'missing_config',
+        message: 'No backend server is configured on this device.',
+      };
+    }
+    const effectiveRole = healthAttempt.serverRole ?? target.role;
     healthElapsedMs = healthAttempt.elapsedMs;
 
     if (healthAttempt.ok) {
-      healthStatus = healthAttempt.res.status;
+      healthStatus = healthAttempt.status;
       healthContentType = healthAttempt.contentType;
-      const { parsed: healthJson, isJsonBody } = await readJsonSafely(healthAttempt.res);
+      const { parsed: healthJson, isJsonBody } = await healthAttempt.readJson();
       if (healthJson && typeof healthJson === 'object') {
         const obj = healthJson as Record<string, any>;
         if (typeof obj.service === 'string' && obj.service.trim()) {
@@ -501,7 +664,7 @@ export async function probeDevAuthStatus(
         contentType: healthContentType,
         elapsedMs: healthAttempt.elapsedMs,
         isJson: isJsonBody,
-        outcome: healthAttempt.res.ok ? 'ok' : 'http_error',
+        outcome: healthAttempt.resOk ? 'ok' : 'http_error',
       });
     } else {
       probes.push({
@@ -518,7 +681,7 @@ export async function probeDevAuthStatus(
           failureType: 'network_error',
           message: 'Device appears to be offline. Check your internet connection.',
           diagnostics: {
-            serverRole: target.role,
+            serverRole: effectiveRole,
             endpoint: '/health',
             healthStatus: null,
             healthContentType: null,
@@ -536,9 +699,19 @@ export async function probeDevAuthStatus(
     const statusTimeoutMs =
       !healthAttempt.ok && healthAttempt.isTimeout ? Math.min(timeoutMs, 15000) : timeoutMs;
     let activeEndpoint: '/api/dev/status' | '/dev/status' = '/api/dev/status';
-    let statusAttempt = await runTimedGet(apiStatusUrl, '/api/dev/status', headers, statusTimeoutMs);
+    let statusAttempt = await runTimedGet(target, baseClean, '/api/dev/status', headers, statusTimeoutMs);
+
+    if (!statusAttempt.ok && statusAttempt.missingConfig) {
+      return {
+        ok: false,
+        kind: 'missing_config',
+        failureType: 'missing_config',
+        message: 'No backend server is configured on this device.',
+      };
+    }
 
     if (!statusAttempt.ok) {
+      const attemptRole = statusAttempt.serverRole ?? effectiveRole;
       probes.push({
         endpoint: '/api/dev/status',
         httpStatus: null,
@@ -561,7 +734,7 @@ export async function probeDevAuthStatus(
           ? 'Connection to the authentication server timed out.'
           : 'Could not reach the authentication server over the network.',
         diagnostics: {
-          serverRole: target.role,
+          serverRole: attemptRole,
           endpoint: '/api/dev/status',
           healthStatus,
           healthContentType,
@@ -584,7 +757,7 @@ export async function probeDevAuthStatus(
     }
 
     // If /api/dev/status returns 404, record it and probe fallback /dev/status on the same target
-    if (statusAttempt.res.status === 404) {
+    if (statusAttempt.status === 404) {
       probes.push({
         endpoint: '/api/dev/status',
         httpStatus: 404,
@@ -594,9 +767,9 @@ export async function probeDevAuthStatus(
         outcome: 'http_error',
       });
 
-      const fallbackAttempt = await runTimedGet(devStatusUrl, '/dev/status', headers, statusTimeoutMs);
+      const fallbackAttempt = await runTimedGet(target, baseClean, '/dev/status', headers, statusTimeoutMs);
       if (fallbackAttempt.ok) {
-        if (fallbackAttempt.res.status !== 404) {
+        if (fallbackAttempt.status !== 404) {
           activeEndpoint = '/dev/status';
           statusAttempt = fallbackAttempt;
         } else {
@@ -621,11 +794,12 @@ export async function probeDevAuthStatus(
       }
     }
 
-    const res = statusAttempt.res;
-    const devStatusStatus = res.status;
+    const finalRole = statusAttempt.serverRole ?? effectiveRole;
+    const finalBaseUrl = target.baseUrl || statusAttempt.baseUrl || '';
+    const devStatusStatus = statusAttempt.status;
     const devStatusContentType = statusAttempt.contentType;
     const devStatusElapsedMs = statusAttempt.elapsedMs;
-    const { parsed, isJsonBody } = await readJsonSafely(res);
+    const { parsed, isJsonBody } = await statusAttempt.readJson();
     const isJson = isJsonBody || Boolean(devStatusContentType?.includes('json'));
 
     if (!probes.some((p) => p.endpoint === activeEndpoint && p.httpStatus === devStatusStatus)) {
@@ -635,7 +809,7 @@ export async function probeDevAuthStatus(
         contentType: devStatusContentType,
         elapsedMs: devStatusElapsedMs,
         isJson: isJsonBody,
-        outcome: res.ok
+        outcome: statusAttempt.resOk
           ? isJsonBody
             ? 'ok'
             : 'invalid_json'
@@ -644,7 +818,7 @@ export async function probeDevAuthStatus(
     }
 
     const buildDiagnostics = (failureType?: DevAuthFailureType): SafeProbeDiagnostics => ({
-      serverRole: target.role,
+      serverRole: finalRole,
       endpoint: activeEndpoint,
       healthStatus,
       healthContentType,
@@ -660,7 +834,7 @@ export async function probeDevAuthStatus(
       probes,
     });
 
-    if (res.status === 404) {
+    if (devStatusStatus === 404) {
       const serverReachableViaHealth = healthStatus === 200 || devAuthMounted === false;
       const failureType: DevAuthFailureType = serverReachableViaHealth
         ? 'missing_auth_routes'
@@ -677,26 +851,26 @@ export async function probeDevAuthStatus(
       continue;
     }
 
-    if (res.status === 502 || res.status === 503 || res.status === 504) {
+    if (devStatusStatus === 502 || devStatusStatus === 503 || devStatusStatus === 504) {
       lastFailure = {
         kind: 'http_error',
         failureType: 'gateway_unavailable',
-        httpStatus: res.status,
-        message: `Backend server returned HTTP ${res.status} (starting up or temporarily unavailable). Wait a moment and retry.`,
+        httpStatus: devStatusStatus,
+        message: `Backend server returned HTTP ${devStatusStatus} (starting up or temporarily unavailable). Wait a moment and retry.`,
         diagnostics: buildDiagnostics('gateway_unavailable'),
       };
       continue;
     }
 
-    if (!res.ok) {
+    if (!statusAttempt.resOk) {
       lastFailure = {
         kind: 'http_error',
         failureType: 'http_error',
-        httpStatus: res.status,
+        httpStatus: devStatusStatus,
         message:
-          res.status >= 500
-            ? `Authentication server error (HTTP ${res.status}).`
-            : `Authentication server rejected the status check (HTTP ${res.status}).`,
+          devStatusStatus >= 500
+            ? `Authentication server error (HTTP ${devStatusStatus}).`
+            : `Authentication server rejected the status check (HTTP ${devStatusStatus}).`,
         diagnostics: buildDiagnostics('http_error'),
       };
       continue;
@@ -706,8 +880,8 @@ export async function probeDevAuthStatus(
       lastFailure = {
         kind: 'invalid_response',
         failureType: 'invalid_json',
-        httpStatus: res.status,
-        message: `Server returned HTTP ${res.status} with non-JSON content (${devStatusContentType || 'unknown content-type'}).`,
+        httpStatus: devStatusStatus,
+        message: `Server returned HTTP ${devStatusStatus} with non-JSON content (${devStatusContentType || 'unknown content-type'}).`,
         diagnostics: buildDiagnostics('invalid_json'),
       };
       continue;
@@ -721,7 +895,7 @@ export async function probeDevAuthStatus(
       lastFailure = {
         kind: 'invalid_response',
         failureType: 'invalid_json',
-        httpStatus: res.status,
+        httpStatus: devStatusStatus,
         message: 'Server returned JSON with an unexpected authentication status format.',
         diagnostics: buildDiagnostics('invalid_json'),
       };
@@ -730,8 +904,8 @@ export async function probeDevAuthStatus(
 
     return {
       ok: true,
-      baseUrl: target.baseUrl,
-      role: target.role,
+      baseUrl: finalBaseUrl,
+      role: finalRole,
       authPrefix: activeEndpoint === '/dev/status' ? '/dev' : '/api/dev',
       status: parsed as DevAuthStatusData,
       diagnostics: buildDiagnostics(),
@@ -746,6 +920,239 @@ export async function probeDevAuthStatus(
     message: lastFailure?.message ?? 'Could not reach the authentication server.',
     diagnostics: lastFailure?.diagnostics,
   };
+}
+
+export interface DevApiRequestContext {
+  isNative: boolean;
+  settings: AppSettings;
+  targets?: Array<ServerTarget | AuthServerCandidate>;
+  stickyActive?: 'primary' | 'backup';
+  resolvedBaseUrl?: string | null;
+  resolvedRole?: 'primary' | 'backup';
+  authPrefix?: '/api/dev' | '/dev';
+  bearerToken?: string | null;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+  nativeDevRequestFn?: NativeDevRequestFn;
+  onResolvedTarget?: (role: 'primary' | 'backup', baseUrl: string) => void;
+}
+
+export async function executeDevApiRequest(
+  endpoint: string,
+  init: RequestInit = {},
+  ctx: DevApiRequestContext
+): Promise<globalThis.Response> {
+  const method = ((init.method || 'GET').toUpperCase() || 'GET') as 'GET' | 'POST' | 'HEAD';
+  const timeoutMs = ctx.timeoutMs ?? 45000;
+  const cleanRawEndpoint = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
+  const normalizedEndpoint =
+    ctx.authPrefix === '/dev'
+      ? cleanRawEndpoint.replace(/^\/api\/dev(?=\/|$)/, '/dev')
+      : cleanRawEndpoint;
+
+  const shouldUseNativeBridge =
+    Boolean(ctx.nativeDevRequestFn) ||
+    (Capacitor.isNativePlatform() && ctx.isNative && !ctx.fetchImpl);
+
+  if (shouldUseNativeBridge) {
+    if (init.signal?.aborted) {
+      const abortErr = new Error('TIMEOUT') as Error & {
+        isTimeout?: boolean;
+        elapsedMs?: number;
+        serverRole?: 'primary' | 'backup';
+        endpoint?: string;
+      };
+      abortErr.isTimeout = true;
+      abortErr.elapsedMs = 0;
+      abortErr.serverRole = ctx.resolvedRole ?? 'primary';
+      abortErr.endpoint = normalizedEndpoint;
+      throw abortErr;
+    }
+
+    const nativeFn: NativeDevRequestFn =
+      ctx.nativeDevRequestFn ?? ((opts) => VideoDownloader.nativeDevRequest(opts));
+
+    const headerObj: Record<string, string> = {};
+    if (init.headers) {
+      const h = new Headers(init.headers);
+      h.forEach((value, key) => {
+        if (key.toLowerCase() !== 'x-api-key') {
+          headerObj[key] = value;
+        }
+      });
+    }
+    if (method !== 'GET' && method !== 'HEAD') {
+      headerObj['X-Requested-With'] = 'OmniDrop';
+    }
+    const bodyStr = typeof init.body === 'string' ? init.body : undefined;
+    if (bodyStr && !Object.keys(headerObj).some((k) => k.toLowerCase() === 'content-type')) {
+      headerObj['Content-Type'] = 'application/json';
+    }
+    if (ctx.isNative && ctx.bearerToken) {
+      headerObj['Authorization'] = `Bearer ${ctx.bearerToken}`;
+    }
+
+    const nativeRes = await nativeFn({
+      endpoint: normalizedEndpoint,
+      method,
+      headers: headerObj,
+      body: bodyStr,
+      timeoutMs,
+      allowFailover: true,
+      preferredRole: ctx.resolvedBaseUrl !== null ? ctx.resolvedRole : undefined,
+      preferredBaseUrl: ctx.resolvedBaseUrl ?? undefined,
+      failoverStatuses: [404, 502, 503, 504],
+    });
+
+    if (nativeRes.missingConfig) {
+      throw new Error('MISSING_CONFIG');
+    }
+
+    if (!nativeRes.ok || nativeRes.status === null) {
+      const safeErr = new Error(nativeRes.isTimeout ? 'TIMEOUT' : 'NETWORK_ERROR') as Error & {
+        isTimeout?: boolean;
+        elapsedMs?: number;
+        serverRole?: 'primary' | 'backup';
+        endpoint?: string;
+      };
+      safeErr.isTimeout = Boolean(nativeRes.isTimeout);
+      safeErr.elapsedMs = nativeRes.elapsedMs;
+      safeErr.serverRole = nativeRes.serverRole;
+      safeErr.endpoint = normalizedEndpoint;
+      throw safeErr;
+    }
+
+    ctx.onResolvedTarget?.(nativeRes.serverRole, nativeRes.baseUrl);
+    if (
+      nativeRes.status >= 200 &&
+      nativeRes.status < 300 &&
+      nativeRes.serverRole === 'backup' &&
+      (ctx.settings.autoSwitchToBackup ?? true)
+    ) {
+      setStickyActiveServer('backup');
+    }
+
+    return toWebResponse(nativeRes);
+  }
+
+  // Non-native / web fallback using fetch
+  const fetchFn = ctx.fetchImpl ?? fetch;
+  const targets: ServerTarget[] = (
+    ctx.targets && ctx.targets.length > 0
+      ? ctx.targets
+      : buildCandidateServers(ctx.settings, {
+          isNative: ctx.isNative,
+          stickyActive: ctx.stickyActive,
+        })
+  ).map((c) => ({
+    role: c.role,
+    baseUrl: c.baseUrl,
+    apiKey:
+      (c as ServerTarget).apiKey ||
+      (c.role === 'backup' ? ctx.settings.backupApiKey || '' : ctx.settings.apiKey || ''),
+  }));
+
+  const orderedTargets: ServerTarget[] = [];
+  if (ctx.resolvedBaseUrl !== null && ctx.resolvedBaseUrl !== undefined) {
+    const matched = targets.find((c) => c.baseUrl === ctx.resolvedBaseUrl);
+    orderedTargets.push(
+      matched ?? {
+        role: ctx.resolvedRole ?? 'primary',
+        baseUrl: ctx.resolvedBaseUrl,
+        apiKey: '',
+      }
+    );
+  }
+  for (const c of targets) {
+    if (!orderedTargets.some((item) => item.baseUrl === c.baseUrl)) {
+      orderedTargets.push(c);
+    }
+  }
+  if (orderedTargets.length === 0 && !ctx.isNative) {
+    orderedTargets.push({ role: 'primary', baseUrl: '', apiKey: '' });
+  }
+  if (orderedTargets.length === 0) {
+    throw new Error('MISSING_CONFIG');
+  }
+
+  let lastErr: unknown = null;
+  let lastRes: globalThis.Response | null = null;
+
+  for (let i = 0; i < orderedTargets.length; i++) {
+    const target = orderedTargets[i];
+    const headers = new Headers(init.headers || {});
+    if (method !== 'GET' && method !== 'HEAD') {
+      headers.set('X-Requested-With', 'OmniDrop');
+    }
+    if (init.body && !headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json');
+    }
+    if (ctx.isNative && ctx.bearerToken) {
+      headers.set('Authorization', `Bearer ${ctx.bearerToken}`);
+    }
+    if (target.apiKey && !headers.has('x-api-key')) {
+      headers.set('x-api-key', target.apiKey);
+    }
+
+    const controller = new AbortController();
+    const timeoutTimer = setTimeout(() => controller.abort(), timeoutMs);
+    const onExternalAbort = () => controller.abort();
+    if (init.signal) {
+      if (init.signal.aborted) {
+        controller.abort();
+      } else {
+        init.signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+    const attemptStart = Date.now();
+    try {
+      const baseClean = target.baseUrl ? target.baseUrl.replace(/\/api\/*$/, '') : '';
+      const requestUrl = baseClean ? `${baseClean}${normalizedEndpoint}` : normalizedEndpoint;
+      const res = await fetchFn(requestUrl, {
+        ...init,
+        headers,
+        credentials: ctx.isNative ? 'omit' : 'include',
+        signal: controller.signal,
+      });
+      if (
+        (res.status === 404 || res.status === 502 || res.status === 503 || res.status === 504) &&
+        i < orderedTargets.length - 1
+      ) {
+        lastRes = res;
+        continue;
+      }
+      ctx.onResolvedTarget?.(target.role, target.baseUrl);
+      if (
+        res.status >= 200 &&
+        res.status < 300 &&
+        target.role === 'backup' &&
+        (ctx.settings.autoSwitchToBackup ?? true)
+      ) {
+        setStickyActiveServer('backup');
+      }
+      return res;
+    } catch (err) {
+      const isTimeout = (err as Error)?.name === 'AbortError' || controller.signal.aborted;
+      const elapsedMs = Math.max(0, Date.now() - attemptStart);
+      const safeErr = new Error(isTimeout ? 'TIMEOUT' : 'NETWORK_ERROR') as Error & {
+        isTimeout?: boolean;
+        elapsedMs?: number;
+        serverRole?: 'primary' | 'backup';
+        endpoint?: string;
+      };
+      safeErr.isTimeout = isTimeout;
+      safeErr.elapsedMs = elapsedMs;
+      safeErr.serverRole = target.role;
+      safeErr.endpoint = normalizedEndpoint;
+      lastErr = safeErr;
+    } finally {
+      clearTimeout(timeoutTimer);
+      init.signal?.removeEventListener('abort', onExternalAbort);
+    }
+  }
+
+  if (lastRes) return lastRes;
+  throw lastErr || new Error('NETWORK_ERROR');
 }
 
 export function getStickyActiveServer(settings: AppSettings): 'primary' | 'backup' {
@@ -850,7 +1257,47 @@ async function probeEndpointHealth(baseUrl: string, apiKey: string): Promise<Ser
   }
 }
 
-export async function checkServerHealth(settings: AppSettings): Promise<{ ok: boolean; latencyMs: number; error?: string; serverRole?: 'primary' | 'backup' }> {
+export async function checkServerHealth(
+  settings: AppSettings,
+  options?: { nativeDevRequestFn?: NativeDevRequestFn }
+): Promise<{ ok: boolean; latencyMs: number; error?: string; serverRole?: 'primary' | 'backup' }> {
+  const shouldUseNative = Boolean(options?.nativeDevRequestFn) || Capacitor.isNativePlatform();
+  if (shouldUseNative) {
+    const nativeFn: NativeDevRequestFn =
+      options?.nativeDevRequestFn ?? ((opts) => VideoDownloader.nativeDevRequest(opts));
+    const nativeRes = await nativeFn({
+      endpoint: '/health',
+      method: 'GET',
+      timeoutMs: 15000,
+      allowFailover: false,
+    });
+    if (nativeRes.missingConfig) {
+      return {
+        ok: false,
+        latencyMs: 0,
+        error: 'Download service is not configured yet',
+        serverRole: nativeRes.serverRole || 'primary',
+      };
+    }
+    if (!nativeRes.ok || nativeRes.status === null) {
+      return {
+        ok: false,
+        latencyMs: nativeRes.elapsedMs,
+        error: nativeRes.isTimeout ? 'Timeout' : 'Offline',
+        serverRole: nativeRes.serverRole,
+      };
+    }
+    if (nativeRes.status >= 200 && nativeRes.status < 300) {
+      return { ok: true, latencyMs: nativeRes.elapsedMs, serverRole: nativeRes.serverRole };
+    }
+    return {
+      ok: false,
+      latencyMs: nativeRes.elapsedMs,
+      error: `HTTP ${nativeRes.status}`,
+      serverRole: nativeRes.serverRole,
+    };
+  }
+
   const isNative = Capacitor.isNativePlatform();
   const target = getActiveServerTarget(settings);
   if (isNative && !target.baseUrl) {

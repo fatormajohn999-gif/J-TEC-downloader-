@@ -16,6 +16,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.SharedPreferences
+import android.content.pm.ServiceInfo
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
@@ -36,9 +37,11 @@ import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import android.provider.MediaStore
+import android.provider.Settings
 import android.text.Editable
 import android.text.TextUtils
 import android.text.TextWatcher
+import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -53,6 +56,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
@@ -74,7 +78,9 @@ import org.json.JSONObject
 class FloatingBubbleService : Service() {
 
     companion object {
-        var instance: FloatingBubbleService? = null
+        private const val TAG = "OmniDropFloatingSvc"
+        private const val SERVICE_NOTIFICATION_ID = 1001
+        @Volatile var instance: FloatingBubbleService? = null
         const val CHANNEL_ID = "omnidrop_edge_service_channel"
         private const val PREFS_NAME = "omnidrop_native_prefs"
         private const val PREF_TAB_IS_LEFT = "tab_is_left"
@@ -101,6 +107,9 @@ class FloatingBubbleService : Service() {
         const val NOTIFICATION_ID_UPDATE = 1002
         const val PREF_HISTORY_KEY = "native_download_history"
 
+        const val PREF_LAST_FLOATING_ERROR = "last_floating_service_error"
+        const val PREF_LAST_FLOATING_ERROR_AT = "last_floating_service_error_at"
+
         const val PREF_KEEP_ALIVE_LAST_TIME = "keep_alive_last_time"
         const val PREF_KEEP_ALIVE_LAST_MS = "keep_alive_last_ms"
         const val PREF_KEEP_ALIVE_LAST_STATUS = "keep_alive_last_status"
@@ -121,37 +130,208 @@ class FloatingBubbleService : Service() {
         const val EXTRA_URI_LIST = "extra_uri_list"
         const val EXTRA_QUALITY = "extra_quality"
         const val EXTRA_TITLE = "extra_title"
+        const val EXTRA_STARTED_AS_FOREGROUND = "extra_started_as_foreground"
 
         @Volatile var isOmniDropInForeground: Boolean = false
         @Volatile private var forceShowUntil: Long = 0L
+        private val syncLock = Any()
 
-        fun syncService(context: Context) {
-            val p = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val tabOn = p.getBoolean("floating_bubble_enabled", false)
-            val shouldRun = tabOn
+        data class SyncResult(
+            val started: Boolean,
+            val running: Boolean,
+            val needsOverlayPermission: Boolean = false,
+            val startNotAllowed: Boolean = false,
+            val errorMessage: String? = null
+        )
 
-            val inst = instance
-            if (shouldRun) {
-                if (inst == null) {
-                    ensureNotificationChannel(context)
-                    val intent = Intent(context, FloatingBubbleService::class.java)
-                    try {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                            context.startForegroundService(intent)
-                        } else {
-                            context.startService(intent)
-                        }
-                    } catch (_: Exception) {}
-                } else {
-                    inst.syncViews()
-                }
+        fun hasOverlayPermission(context: Context): Boolean {
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                Settings.canDrawOverlays(context)
             } else {
-                if (inst != null) {
-                    val intent = Intent(context, FloatingBubbleService::class.java)
-                    context.stopService(intent)
+                true
+            }
+        }
+
+        fun isHealthyRunning(): Boolean {
+            val inst = instance ?: return false
+            return !inst.isServiceDestroyed && inst.isTabEnabled && inst.isForegroundPromoted
+        }
+
+        fun isForegroundServiceStartNotAllowed(t: Throwable): Boolean {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val clsName = t.javaClass.name
+                if (clsName == "android.app.ForegroundServiceStartNotAllowedException") {
+                    return true
                 }
             }
-            QuickTileService.updateTile(context)
+            return t.cause?.let { isForegroundServiceStartNotAllowed(it) } ?: false
+        }
+
+        fun sanitizeDiagnosticText(raw: String?): String {
+            if (raw.isNullOrBlank()) return ""
+            return raw
+                .replace(Regex("https?://[^\\s]+"), "[redacted-url]")
+                .replace(Regex("(?i)(x-api-key|authorization|bearer|token|cookie)\\s*[:=]\\s*[^\\s,;]+"), "$1=[redacted]")
+                .trim()
+                .take(400)
+        }
+
+        fun formatThrowableDiagnostic(stage: String, t: Throwable): String {
+            val excName = t.javaClass.simpleName.ifBlank { t.javaClass.name }
+            val safeMsg = sanitizeDiagnosticText(t.message)
+            return if (safeMsg.isNotBlank()) {
+                "[$stage] $excName: $safeMsg (SDK ${Build.VERSION.SDK_INT})"
+            } else {
+                "[$stage] $excName (SDK ${Build.VERSION.SDK_INT})"
+            }
+        }
+
+        fun buildUserFriendlyStartupError(t: Throwable, isNotAllowed: Boolean): String {
+            val excName = t.javaClass.simpleName.ifBlank { t.javaClass.name }
+            val safeMsg = sanitizeDiagnosticText(t.message)
+            return when {
+                isNotAllowed ->
+                    "Android blocked starting the floating bar foreground service from the background ($excName). Please open OmniDrop and toggle Floating Tab on."
+                t is SecurityException ->
+                    "Permission error starting floating bar service ($excName${if (safeMsg.isNotBlank()) ": $safeMsg" else ""})."
+                t.javaClass.name == "android.app.MissingForegroundServiceTypeException" ||
+                    t.javaClass.name == "android.app.InvalidForegroundServiceTypeException" ->
+                    "Foreground service type error ($excName${if (safeMsg.isNotBlank()) ": $safeMsg" else ""})."
+                t is WindowManager.BadTokenException ->
+                    "Could not attach floating overlay window (Display over other apps permission required)."
+                else ->
+                    "Failed to start floating bar service ($excName${if (safeMsg.isNotBlank()) ": $safeMsg" else ""})."
+            }
+        }
+
+        fun recordStartupDiagnostic(
+            context: Context,
+            stage: String,
+            message: String,
+            throwable: Throwable? = null
+        ) {
+            val safeSummary = sanitizeDiagnosticText(message).ifBlank { "[$stage] Unknown startup error" }
+            try {
+                val p = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                p.edit().apply {
+                    this.putString(PREF_LAST_FLOATING_ERROR, safeSummary)
+                    this.putLong(PREF_LAST_FLOATING_ERROR_AT, System.currentTimeMillis())
+                    this.apply()
+                }
+            } catch (prefErr: Throwable) {
+                Log.w(TAG, "Failed to persist startup diagnostic pref: ${prefErr.javaClass.simpleName}")
+            }
+
+            try {
+                val crashFile = File(context.filesDir, "last_crash.txt")
+                val stamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss z", Locale.US).format(Date())
+                val stackSnippet = if (throwable != null) {
+                    val sw = java.io.StringWriter()
+                    throwable.printStackTrace(java.io.PrintWriter(sw))
+                    sanitizeDiagnosticText(sw.toString().lineSequence().take(18).joinToString("\n"))
+                } else {
+                    ""
+                }
+                val entry = buildString {
+                    append("[$stamp] FloatingBubbleService startup failure ($stage)\n")
+                    append("SDK: ").append(Build.VERSION.SDK_INT).append(" (").append(Build.VERSION.RELEASE ?: "?").append(")\n")
+                    append(safeSummary).append("\n")
+                    if (stackSnippet.isNotBlank()) {
+                        append(stackSnippet).append("\n")
+                    }
+                    append("\n")
+                }
+                val existing = if (crashFile.exists()) {
+                    try { crashFile.readText(Charsets.UTF_8) } catch (_: Throwable) { "" }
+                } else {
+                    ""
+                }
+                val combined = (entry + existing).take(12_000)
+                crashFile.writeText(combined, Charsets.UTF_8)
+            } catch (fileErr: Throwable) {
+                Log.w(TAG, "Failed to write last_crash.txt startup diagnostic: ${fileErr.javaClass.simpleName}")
+            }
+        }
+
+        fun clearStartupDiagnostic(context: Context) {
+            try {
+                val p = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                if (!p.getString(PREF_LAST_FLOATING_ERROR, "").isNullOrEmpty()) {
+                    p.edit().apply {
+                        this.remove(PREF_LAST_FLOATING_ERROR)
+                        this.remove(PREF_LAST_FLOATING_ERROR_AT)
+                        this.apply()
+                    }
+                }
+            } catch (_: Throwable) {}
+        }
+
+        fun syncService(context: Context): SyncResult = synchronized(syncLock) {
+            val appCtx = context.applicationContext ?: context
+            val p = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val shouldRun = p.getBoolean("floating_bubble_enabled", false)
+
+            val inst = instance
+            val result: SyncResult = if (shouldRun) {
+                if (!hasOverlayPermission(appCtx)) {
+                    val msg = "Overlay permission (Display over other apps) is required before starting the Floating Edge Tab."
+                    Log.w(TAG, "syncService aborted: $msg")
+                    recordStartupDiagnostic(appCtx, "overlay_permission", msg, null)
+                    SyncResult(
+                        started = false,
+                        running = false,
+                        needsOverlayPermission = true,
+                        errorMessage = msg
+                    )
+                } else {
+                    ensureNotificationChannel(appCtx)
+                    if (inst != null && !inst.isServiceDestroyed && inst.isForegroundPromoted) {
+                        inst.syncViews()
+                        SyncResult(started = true, running = true)
+                    } else {
+                        val intent = Intent(appCtx, FloatingBubbleService::class.java).apply {
+                            this.putExtra(EXTRA_STARTED_AS_FOREGROUND, true)
+                        }
+                        try {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                appCtx.startForegroundService(intent)
+                            } else {
+                                appCtx.startService(intent)
+                            }
+                            SyncResult(started = true, running = true)
+                        } catch (t: Throwable) {
+                            val isNotAllowed = isForegroundServiceStartNotAllowed(t)
+                            val detail = formatThrowableDiagnostic("syncService.startForegroundService", t)
+                            Log.e(TAG, detail, t)
+                            recordStartupDiagnostic(
+                                context = appCtx,
+                                stage = if (isNotAllowed) "fgs_start_not_allowed" else "start_service_failed",
+                                message = detail,
+                                throwable = t
+                            )
+                            SyncResult(
+                                started = false,
+                                running = false,
+                                startNotAllowed = isNotAllowed,
+                                errorMessage = buildUserFriendlyStartupError(t, isNotAllowed)
+                            )
+                        }
+                    }
+                }
+            } else {
+                if (inst != null && !inst.isServiceDestroyed) {
+                    try {
+                        val intent = Intent(appCtx, FloatingBubbleService::class.java)
+                        appCtx.stopService(intent)
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "syncService stopService warning: ${t.javaClass.simpleName}: ${t.message}")
+                    }
+                }
+                SyncResult(started = false, running = false)
+            }
+
+            QuickTileService.updateTile(appCtx)
+            result
         }
 
         fun setOmniDropForeground(inForeground: Boolean) {
@@ -338,7 +518,11 @@ class FloatingBubbleService : Service() {
 
     // Auto-check updates state
     private var autoCheckUpdatesEnabled: Boolean = true
-    private var isTabEnabled: Boolean = false
+    @Volatile private var isTabEnabled: Boolean = false
+    @Volatile private var isForegroundPromoted: Boolean = false
+    @Volatile private var hasScreenReceiverRegistered: Boolean = false
+    @Volatile private var isTabViewAttached: Boolean = false
+    @Volatile private var isPanelOverlayAttached: Boolean = false
     private val activeNotifActionsCount = java.util.concurrent.atomic.AtomicInteger(0)
     @Volatile private var activeDownloadNotifId: Int = -1
     @Volatile private var activeDownloadControl: VideoDownloaderPlugin.Companion.ActiveDownloadControl? = null
@@ -428,42 +612,99 @@ class FloatingBubbleService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    private fun promoteToForeground(stage: String): Boolean {
+        ensureNotificationChannel(this)
+        return try {
+            val notification = buildServiceNotification()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(
+                    SERVICE_NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                )
+            } else {
+                startForeground(SERVICE_NOTIFICATION_ID, notification)
+            }
+            isForegroundPromoted = true
+            true
+        } catch (t: Throwable) {
+            isForegroundPromoted = false
+            val detail = formatThrowableDiagnostic(stage, t)
+            Log.e(TAG, detail, t)
+            recordStartupDiagnostic(this, stage, detail, t)
+            false
+        }
+    }
+
+    private fun stopForegroundCompat() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "stopForeground warning: ${t.javaClass.simpleName}: ${t.message}")
+        } finally {
+            isForegroundPromoted = false
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         instance = this
+        isServiceDestroyed = false
+        isForegroundPromoted = false
+        hasScreenReceiverRegistered = false
         isOmniDropInForeground = false
-        windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        windowManager = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
         prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
         loadSavedSettings()
         ensureNotificationChannel(this)
         NotificationHelper.ensureChannels(this)
 
-        val filter = IntentFilter().apply {
-            this.addAction(Intent.ACTION_SCREEN_ON)
-            this.addAction(Intent.ACTION_SCREEN_OFF)
-        }
-        registerReceiver(screenReceiver, filter)
-
-        if (isTabEnabled) {
-            QuickTileService.updateTile(this)
-            try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    startForeground(1001, buildServiceNotification(), android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-                } else {
-                    startForeground(1001, buildServiceNotification())
-                }
-            } catch (_: Exception) {
-                startForeground(1001, buildServiceNotification())
+        try {
+            val filter = IntentFilter().apply {
+                this.addAction(Intent.ACTION_SCREEN_ON)
+                this.addAction(Intent.ACTION_SCREEN_OFF)
             }
-            initEdgeTab()
-            initPanelOverlay()
-            resetIdleFade()
-            startTabRuntimeLoops()
+            ContextCompat.registerReceiver(
+                this,
+                screenReceiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            hasScreenReceiverRegistered = true
+        } catch (t: Throwable) {
+            hasScreenReceiverRegistered = false
+            val detail = formatThrowableDiagnostic("onCreate.registerReceiver", t)
+            Log.e(TAG, detail, t)
+            recordStartupDiagnostic(this, "onCreate.registerReceiver", detail, t)
+        }
+
+        if (isTabEnabled && hasOverlayPermission(this)) {
+            QuickTileService.updateTile(this)
+            val promoted = promoteToForeground("onCreate.startForeground")
+            if (promoted) {
+                initEdgeTab()
+                initPanelOverlay()
+                resetIdleFade()
+                startTabRuntimeLoops()
+                if (isTabViewAttached) {
+                    clearStartupDiagnostic(this)
+                }
+            }
+        } else if (isTabEnabled && !hasOverlayPermission(this)) {
+            val msg = "Overlay permission missing during FloatingBubbleService.onCreate"
+            Log.w(TAG, msg)
+            recordStartupDiagnostic(this, "onCreate.overlay_permission", msg, null)
         }
     }
 
     private fun startTabRuntimeLoops() {
+        if (isServiceDestroyed) return
         if (keepAliveThread == null) {
             val ht = HandlerThread("OmniDropKeepAlive").apply {
                 this.start()
@@ -480,8 +721,12 @@ class FloatingBubbleService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val startedAsForeground = intent?.getBooleanExtra(EXTRA_STARTED_AS_FOREGROUND, false) == true
         val action = intent?.action
         if (action == ACTION_NOTIF_CANCEL || action == ACTION_NOTIF_DELETE || action == ACTION_NOTIF_RETRY) {
+            if (startedAsForeground && !isForegroundPromoted) {
+                promoteToForeground("onStartCommand.notifAction")
+            }
             handleNotificationAction(intent, startId)
             return START_NOT_STICKY
         }
@@ -489,37 +734,73 @@ class FloatingBubbleService : Service() {
         val tabOn = prefs?.getBoolean("floating_bubble_enabled", false) ?: isTabEnabled
         isTabEnabled = tabOn
         if (!isTabEnabled) {
-            finishTransientStopIfIdle(startId)
+            if (startedAsForeground && !isForegroundPromoted) {
+                promoteToForeground("onStartCommand.transientStop")
+            }
+            finishTransientStopIfIdle(startId, synchronousIfIdle = true)
             return START_NOT_STICKY
         }
 
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                startForeground(1001, buildServiceNotification(), android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-            } else {
-                startForeground(1001, buildServiceNotification())
+        if (!hasOverlayPermission(this)) {
+            val msg = "Display over other apps permission is not granted; cannot show Floating Edge Tab."
+            Log.w(TAG, "onStartCommand aborted: $msg")
+            recordStartupDiagnostic(this, "onStartCommand.overlay_permission", msg, null)
+            prefs?.edit()?.apply {
+                this.putBoolean("floating_bubble_enabled", false)
+                this.apply()
             }
-        } catch (_: Exception) {
-            try { startForeground(1001, buildServiceNotification()) } catch (_: Exception) {}
+            isTabEnabled = false
+            QuickTileService.updateTile(this)
+            if (startedAsForeground && !isForegroundPromoted) {
+                promoteToForeground("onStartCommand.missingOverlayStop")
+            }
+            finishTransientStopIfIdle(startId, synchronousIfIdle = true)
+            return START_NOT_STICKY
         }
+
+        val stage = if (intent == null) "onStartCommand.stickyRestart" else "onStartCommand.startForeground"
+        val promoted = promoteToForeground(stage)
+        if (!promoted) {
+            // Do not stay alive without foreground promotion (otherwise Android throws ForegroundServiceDidNotStartInTimeException)
+            if (intent == null) {
+                Log.w(TAG, "Stopping after failed OS sticky restart foreground promotion.")
+            }
+            removeTabViews()
+            stopForegroundCompat()
+            stopSelfResult(startId)
+            QuickTileService.updateTile(this)
+            return START_NOT_STICKY
+        }
+
         syncViews()
+        QuickTileService.updateTile(this)
         return START_STICKY
     }
 
-    private fun finishTransientStopIfIdle(startId: Int) {
-        mainHandler.post {
+    private fun finishTransientStopIfIdle(startId: Int, synchronousIfIdle: Boolean = false) {
+        val stopBlock = Runnable {
             try {
                 val stillTabOff = !(prefs?.getBoolean("floating_bubble_enabled", false) ?: false)
-                if (stillTabOff && activeNotifActionsCount.get() <= 0 && !isDownloading) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                        try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Throwable) {}
-                    } else {
-                        @Suppress("DEPRECATION")
-                        try { stopForeground(true) } catch (_: Throwable) {}
-                    }
+                val overlayMissing = !hasOverlayPermission(this@FloatingBubbleService)
+                if ((stillTabOff || overlayMissing) && activeNotifActionsCount.get() <= 0 && !isDownloading) {
+                    removeTabViews()
+                    stopForegroundCompat()
                     stopSelfResult(startId)
+                } else if (!stillTabOff && !overlayMissing && !isServiceDestroyed) {
+                    isTabEnabled = true
+                    if (!isForegroundPromoted) {
+                        promoteToForeground("finishTransientStopIfIdle.reEnabled")
+                    }
+                    syncViews()
                 }
-            } catch (_: Throwable) {}
+            } catch (t: Throwable) {
+                Log.w(TAG, "finishTransientStopIfIdle error: ${t.javaClass.simpleName}: ${t.message}")
+            }
+        }
+        if (synchronousIfIdle && Looper.myLooper() == Looper.getMainLooper()) {
+            stopBlock.run()
+        } else {
+            mainHandler.post(stopBlock)
         }
     }
 
@@ -851,34 +1132,64 @@ class FloatingBubbleService : Service() {
     fun syncViews() {
         val p = prefs ?: getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         isTabEnabled = p.getBoolean("floating_bubble_enabled", false)
+        if (isServiceDestroyed) return
 
         mainHandler.post {
-            if (isTabEnabled) {
-                if (tabRootView == null) {
+            if (isServiceDestroyed) return@post
+            isTabEnabled = p.getBoolean("floating_bubble_enabled", false)
+            if (isTabEnabled && hasOverlayPermission(this@FloatingBubbleService)) {
+                if (!isTabViewAttached || tabRootView == null) {
                     initEdgeTab()
-                    initPanelOverlay()
                     resetIdleFade()
                 } else {
                     updateForegroundVisibility()
                 }
+                if (!isPanelOverlayAttached || panelRootOverlay == null) {
+                    initPanelOverlay()
+                }
+                if (isTabViewAttached) {
+                    clearStartupDiagnostic(this@FloatingBubbleService)
+                }
                 startTabRuntimeLoops()
                 updateKeepAliveUI()
             } else {
+                if (isTabEnabled && !hasOverlayPermission(this@FloatingBubbleService)) {
+                    val msg = "Cannot attach floating bar views without overlay permission."
+                    Log.w(TAG, msg)
+                    recordStartupDiagnostic(this@FloatingBubbleService, "syncViews.overlay_permission", msg, null)
+                }
                 removeTabViews()
             }
         }
     }
 
     private fun removeTabViews() {
-        tabRootView?.let {
-            try { windowManager?.removeView(it) } catch (_: Exception) {}
-            tabRootView = null
-            tabInnerFrame = null
+        tabRootView?.let { root ->
+            if (isTabViewAttached) {
+                try {
+                    windowManager?.removeViewImmediate(root)
+                } catch (_: Throwable) {
+                    try { windowManager?.removeView(root) } catch (_: Throwable) {}
+                }
+            }
         }
-        panelRootOverlay?.let {
-            try { windowManager?.removeView(it) } catch (_: Exception) {}
-            panelRootOverlay = null
+        isTabViewAttached = false
+        tabRootView = null
+        tabInnerFrame = null
+        tabLayoutParams = null
+
+        panelRootOverlay?.let { overlay ->
+            if (isPanelOverlayAttached) {
+                try {
+                    windowManager?.removeViewImmediate(overlay)
+                } catch (_: Throwable) {
+                    try { windowManager?.removeView(overlay) } catch (_: Throwable) {}
+                }
+            }
         }
+        isPanelOverlayAttached = false
+        panelRootOverlay = null
+        panelMachineCard = null
         isPanelOpen = false
     }
 
@@ -903,6 +1214,11 @@ class FloatingBubbleService : Service() {
             .setContentText(desc)
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setContentIntent(pendingIntent)
             .build()
     }
@@ -911,18 +1227,33 @@ class FloatingBubbleService : Service() {
     // 1. METAL LATCH EDGE TAB
     // -------------------------------------------------------------------------
     private fun initEdgeTab() {
+        if (isTabViewAttached && tabRootView != null) return
+        if (!hasOverlayPermission(this)) {
+            val msg = "Display over other apps permission missing; skipping edge tab overlay attach."
+            Log.w(TAG, msg)
+            recordStartupDiagnostic(this, "initEdgeTab.overlay_permission", msg, null)
+            return
+        }
+        val wm = windowManager ?: (getSystemService(Context.WINDOW_SERVICE) as? WindowManager).also {
+            windowManager = it
+        }
+        if (wm == null) {
+            val msg = "WindowManager unavailable during initEdgeTab"
+            Log.e(TAG, msg)
+            recordStartupDiagnostic(this, "initEdgeTab.window_manager", msg, null)
+            return
+        }
+
         val (tabWidth, tabHeight) = computeTabDimensions(floatingSize)
 
         val root = FrameLayout(this).apply {
             this.visibility = if (hideInsideAppEnabled && isOmniDropInForeground) View.GONE else View.VISIBLE
         }
-        tabRootView = root
 
         val latch = EdgeLatchTabView(this, isLeftEdge).apply {
             val lp = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
             this.layoutParams = lp
         }
-        tabInnerFrame = latch
         root.addView(latch)
 
         val layoutType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -943,15 +1274,24 @@ class FloatingBubbleService : Service() {
             this.x = if (isLeftEdge) 0 else (resources.displayMetrics.widthPixels - tabWidth)
             this.y = tabYPosition
         }
-        tabLayoutParams = lp
 
         setupTabTouchListener(root, lp)
 
         try {
-            windowManager?.addView(root, lp)
+            wm.addView(root, lp)
+            tabRootView = root
+            tabInnerFrame = latch
+            tabLayoutParams = lp
+            isTabViewAttached = true
             updateGestureExclusion(root)
-        } catch (e: Exception) {
-            e.printStackTrace()
+        } catch (t: Throwable) {
+            isTabViewAttached = false
+            tabRootView = null
+            tabInnerFrame = null
+            tabLayoutParams = null
+            val detail = formatThrowableDiagnostic("initEdgeTab.addView", t)
+            Log.e(TAG, detail, t)
+            recordStartupDiagnostic(this, "initEdgeTab.addView", detail, t)
         }
     }
 
@@ -1049,6 +1389,21 @@ class FloatingBubbleService : Service() {
     }
 
     private fun initPanelOverlay() {
+        if (isPanelOverlayAttached && panelRootOverlay != null) return
+        if (!hasOverlayPermission(this)) {
+            Log.w(TAG, "Display over other apps permission missing; skipping panel overlay attach.")
+            return
+        }
+        val wm = windowManager ?: (getSystemService(Context.WINDOW_SERVICE) as? WindowManager).also {
+            windowManager = it
+        }
+        if (wm == null) {
+            val msg = "WindowManager unavailable during initPanelOverlay"
+            Log.e(TAG, msg)
+            recordStartupDiagnostic(this, "initPanelOverlay.window_manager", msg, null)
+            return
+        }
+
         val density = resources.displayMetrics.density
         val screenWidth = resources.displayMetrics.widthPixels
         val panelWidth = (screenWidth * 0.88f).toInt().coerceIn((320 * density).toInt(), (430 * density).toInt())
@@ -1056,7 +1411,6 @@ class FloatingBubbleService : Service() {
         val overlay = FrameLayout(this).apply {
             this.visibility = View.GONE
         }
-        panelRootOverlay = overlay
 
         overlay.setOnTouchListener { _, event ->
             if (event.action == MotionEvent.ACTION_DOWN) {
@@ -1110,9 +1464,16 @@ class FloatingBubbleService : Service() {
         )
 
         try {
-            windowManager?.addView(overlay, overlayLp)
-        } catch (e: Exception) {
-            e.printStackTrace()
+            wm.addView(overlay, overlayLp)
+            panelRootOverlay = overlay
+            isPanelOverlayAttached = true
+        } catch (t: Throwable) {
+            isPanelOverlayAttached = false
+            panelRootOverlay = null
+            panelMachineCard = null
+            val detail = formatThrowableDiagnostic("initPanelOverlay.addView", t)
+            Log.e(TAG, detail, t)
+            recordStartupDiagnostic(this, "initPanelOverlay.addView", detail, t)
         }
     }
 
@@ -4295,6 +4656,7 @@ class FloatingBubbleService : Service() {
     override fun onDestroy() {
         super.onDestroy()
         isServiceDestroyed = true
+        isForegroundPromoted = false
         instance = null
         if (isTabEnabled) {
             prefs?.edit()?.apply {
@@ -4303,7 +4665,10 @@ class FloatingBubbleService : Service() {
             }
             QuickTileService.updateTile(this)
         }
-        try { unregisterReceiver(screenReceiver) } catch (_: Exception) {}
+        if (hasScreenReceiverRegistered) {
+            try { unregisterReceiver(screenReceiver) } catch (_: Exception) {}
+            hasScreenReceiverRegistered = false
+        }
         mainHandler.removeCallbacks(dualPingRunnable)
         mainHandler.removeCallbacks(trafficRunnable)
         mainHandler.removeCallbacks(idleFadeRunnable)
@@ -4319,8 +4684,7 @@ class FloatingBubbleService : Service() {
         keepAliveHandler = null
         keepAliveThread = null
 
-        tabRootView?.let { try { windowManager?.removeView(it) } catch (_: Exception) {} }
-        panelRootOverlay?.let { try { windowManager?.removeView(it) } catch (_: Exception) {} }
+        removeTabViews()
         backgroundExecutor.shutdownNow()
     }
 
