@@ -173,6 +173,13 @@ test('Production Express bundle serves /health, /api/health, /api/dev/status, /a
     });
     fs.rmSync(stateDir, { recursive: true, force: true });
   }
+
+  assert.match(logs, /\[OmniDrop Startup\] Initializing server \(pid=\d+, env=production/);
+  assert.match(logs, /\[OmniDrop\] Express server listening on 0\.0\.0\.0:\d+/);
+  assert.match(logs, /\[OmniDrop Health\] GET \/health -> 200 \(\d+\.\d+ms\)/);
+  assert.match(logs, /\[OmniDrop Health\] GET \/api\/health -> 200 \(\d+\.\d+ms\)/);
+  assert.equal(logs.includes(secretApiKey), false);
+  assert.equal(/https?:\/\//i.test(logs), false);
 });
 
 test('Deployment config builds and launches root Express server instead of Python-only backend', () => {

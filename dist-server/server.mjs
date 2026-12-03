@@ -165,8 +165,9 @@ var APP_API_KEY = (process.env.APP_API_KEY || "").trim();
 var LOCAL_YTDLP = path2.resolve(ROOT_DIR, "bin/yt-dlp");
 var YTDLP_BIN = fs2.existsSync(LOCAL_YTDLP) ? LOCAL_YTDLP : fs2.existsSync("/tmp/yt-dlp") ? "/tmp/yt-dlp" : "yt-dlp";
 var devAuth = createDevAuthController({ ytdlpBinPath: YTDLP_BIN });
+var ytdlpReady = YTDLP_BIN === "yt-dlp" || fs2.existsSync(YTDLP_BIN);
 console.log(
-  `[OmniDrop Dev] Developer dashboard routes ready (apiKeyProtected=${Boolean(APP_API_KEY)}).`
+  `[OmniDrop Startup] Initializing server (pid=${process.pid}, env=${process.env.NODE_ENV || "development"}, port=${PORT}, ytdlpReady=${ytdlpReady}, apiKeyProtected=${Boolean(APP_API_KEY)}, devRoutes=[/api/dev,/dev]).`
 );
 app.use("/api/dev", express2.json({ limit: "64kb" }), devAuth.router);
 app.use("/dev", express2.json({ limit: "64kb" }), devAuth.router);
@@ -213,7 +214,8 @@ function verifyApiKey(req, res, next) {
   }
   next();
 }
-var handleHealth = (_req, res) => {
+var handleHealth = (req, res) => {
+  const startNs = process.hrtime.bigint();
   res.json({
     status: "ok",
     service: "omnidrop-express",
@@ -235,6 +237,8 @@ var handleHealth = (_req, res) => {
       apiKeyProtected: Boolean(APP_API_KEY)
     }
   });
+  const elapsedMs = Number(process.hrtime.bigint() - startNs) / 1e6;
+  console.log(`[OmniDrop Health] ${req.method} ${req.path} -> ${res.statusCode} (${elapsedMs.toFixed(1)}ms)`);
 };
 app.get("/health", handleHealth);
 app.get("/api/health", handleHealth);
@@ -470,13 +474,19 @@ async function startServer() {
       return res.status(404).json({ error: "Frontend bundle not built" });
     });
   }
+  httpServer.on("error", (err) => {
+    console.error(
+      `[OmniDrop Startup] HTTP bind failed on 0.0.0.0:${PORT} (code=${err.code || "UNKNOWN"}): ${err.message}`
+    );
+    process.exit(1);
+  });
   httpServer.listen(PORT, "0.0.0.0", () => {
     console.log(
-      `[OmniDrop] Express server listening on port ${PORT} | routes=/health,/info,/download,/speedtest,/api/dev/status | apiKeyProtected=${Boolean(APP_API_KEY)}`
+      `[OmniDrop] Express server listening on 0.0.0.0:${PORT} | routes=/health,/api/health,/info,/download,/speedtest,/api/dev/status | apiKeyProtected=${Boolean(APP_API_KEY)}`
     );
   });
 }
 startServer().catch((err) => {
-  console.error("[OmniDrop] Failed to start server:", err);
+  console.error("[OmniDrop Startup] Failed to start server:", err instanceof Error ? err.message : String(err));
   process.exit(1);
 });
