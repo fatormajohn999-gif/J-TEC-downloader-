@@ -297,6 +297,8 @@ export type DevAuthFailureType =
 
 export interface DevAuthStatusData {
   ready: boolean;
+  authRequired?: boolean;
+  apiKeyProtectionEnabled?: boolean;
   enrolled?: boolean;
   authenticated?: boolean;
   persistenceMode?: string;
@@ -1307,29 +1309,76 @@ export async function checkServerHealth(
   return { ok: res.ok, latencyMs: res.latencyMs, error: res.error, serverRole: target.role };
 }
 
-export async function testBothServers(settings: AppSettings): Promise<{
+async function probeNativeRoleHealth(
+  role: 'primary' | 'backup',
+  nativeFn: NativeDevRequestFn
+): Promise<ServerHealthProbe> {
+  const res = await nativeFn({
+    endpoint: '/health',
+    method: 'GET',
+    targetRole: role,
+    allowFailover: false,
+    timeoutMs: 15000,
+  });
+  if (res.missingConfig) {
+    return { configured: false, ok: false, latencyMs: 0, error: 'Not configured' };
+  }
+  if (!res.ok || res.status === null) {
+    return {
+      configured: true,
+      ok: false,
+      latencyMs: res.elapsedMs,
+      error: res.isTimeout ? 'Timeout' : 'Offline',
+    };
+  }
+  if (res.status >= 200 && res.status < 300) {
+    return { configured: true, ok: true, latencyMs: res.elapsedMs };
+  }
+  return { configured: true, ok: false, latencyMs: res.elapsedMs, error: `HTTP ${res.status}` };
+}
+
+export async function testBothServers(
+  settings: AppSettings,
+  options?: { nativeDevRequestFn?: NativeDevRequestFn }
+): Promise<{
   primary: ServerHealthProbe;
   backup: ServerHealthProbe;
   activeServer: 'primary' | 'backup';
 }> {
+  const isNative = Capacitor.isNativePlatform();
+  const useNativeBridge = Boolean(options?.nativeDevRequestFn) || isNative;
+  const nativeFn: NativeDevRequestFn =
+    options?.nativeDevRequestFn ?? ((opts) => VideoDownloader.nativeDevRequest(opts));
+
   const primaryUrl = cleanBackendUrl(settings.backendUrl || '');
   const backupUrl = cleanBackendUrl(settings.backupBackendUrl || '');
+  const primaryKey = (settings.apiKey || '').trim();
+  const backupKey = (settings.backupApiKey || '').trim();
 
   const primaryPromise: Promise<ServerHealthProbe> =
-    primaryUrl || !Capacitor.isNativePlatform()
-      ? probeEndpointHealth(primaryUrl, (settings.apiKey || '').trim())
+    useNativeBridge && !primaryKey
+      ? (primaryUrl || options?.nativeDevRequestFn
+          ? probeNativeRoleHealth('primary', nativeFn)
+          : Promise.resolve({ configured: false, ok: false, latencyMs: 0, error: 'Not configured' }))
+      : primaryUrl || !isNative
+      ? probeEndpointHealth(primaryUrl, primaryKey)
       : Promise.resolve({ configured: false, ok: false, latencyMs: 0, error: 'Not configured' });
 
-  const backupPromise: Promise<ServerHealthProbe> = backupUrl
-    ? probeEndpointHealth(backupUrl, (settings.backupApiKey || '').trim())
-    : Promise.resolve({ configured: false, ok: false, latencyMs: 0, error: 'Not configured' });
+  const backupPromise: Promise<ServerHealthProbe> =
+    useNativeBridge && !backupKey
+      ? (backupUrl || options?.nativeDevRequestFn
+          ? probeNativeRoleHealth('backup', nativeFn)
+          : Promise.resolve({ configured: false, ok: false, latencyMs: 0, error: 'Not configured' }))
+      : backupUrl
+      ? probeEndpointHealth(backupUrl, backupKey)
+      : Promise.resolve({ configured: false, ok: false, latencyMs: 0, error: 'Not configured' });
 
   const [primary, backup] = await Promise.all([primaryPromise, backupPromise]);
 
   let nextActive: 'primary' | 'backup' = getStickyActiveServer(settings);
   const autoSwitch = settings.autoSwitchToBackup ?? true;
 
-  if (autoSwitch && backupUrl) {
+  if (autoSwitch && (backupUrl || backup.configured)) {
     if (!primary.ok && backup.ok) {
       nextActive = 'backup';
       setStickyActiveServer('backup');

@@ -43,14 +43,11 @@ function ensureProductionBundleBuilt(): string {
   return bundlePath;
 }
 
-test('Production Express bundle serves /health, /api/health, /api/dev/status (not 404), /speedtest, and JSON 404 for unknown /api routes without leaking secrets', async () => {
+test('Production Express bundle serves /health, /api/health, /api/dev/status, /api/dev/diagnostics, enforces APP_API_KEY, and returns 404 on removed auth routes without leaking secrets', async () => {
   const bundlePath = ensureProductionBundleBuilt();
   const port = await getFreePort();
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnidrop-prod-test-'));
-
-  const secretSession = crypto.randomBytes(48).toString('hex');
-  const secretTotpKey = crypto.randomBytes(32).toString('hex');
-  const secretPasswordHash = `scrypt$${'a'.repeat(32)}$${'b'.repeat(128)}`;
+  const secretApiKey = `prod-api-key-${crypto.randomBytes(12).toString('hex')}`;
 
   const child = spawn('node', [bundlePath], {
     cwd: ROOT,
@@ -58,10 +55,7 @@ test('Production Express bundle serves /health, /api/health, /api/dev/status (no
       ...process.env,
       NODE_ENV: 'production',
       PORT: String(port),
-      DEV_OWNER_EMAIL: 'fatormajohn999@gmail.com',
-      DEV_OWNER_PASSWORD_HASH: secretPasswordHash,
-      DEV_TOTP_ENCRYPTION_KEY: secretTotpKey,
-      DEV_SESSION_SECRET: secretSession,
+      APP_API_KEY: secretApiKey,
       DEV_AUTH_STATE_DIR: stateDir,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -86,7 +80,9 @@ test('Production Express bundle serves /health, /api/health, /api/dev/status (no
         throw new Error(`Production server exited early (${child.exitCode}): ${logs}`);
       }
       try {
-        const probe = await fetch(`${baseUrl}/health`);
+        const probe = await fetch(`${baseUrl}/health`, {
+          headers: { 'x-api-key': secretApiKey },
+        });
         if (probe.ok) {
           ready = true;
           break;
@@ -102,9 +98,7 @@ test('Production Express bundle serves /health, /api/health, /api/dev/status (no
       const res = await fetch(`${baseUrl}${healthPath}`);
       assert.equal(res.status, 200, `${healthPath} should return 200`);
       const bodyText = await res.text();
-      assert.equal(bodyText.includes(secretSession), false);
-      assert.equal(bodyText.includes(secretTotpKey), false);
-      assert.equal(bodyText.includes(secretPasswordHash), false);
+      assert.equal(bodyText.includes(secretApiKey), false);
       assert.equal(bodyText.includes('fatormajohn999@gmail.com'), false);
 
       const json = JSON.parse(bodyText);
@@ -113,19 +107,49 @@ test('Production Express bundle serves /health, /api/health, /api/dev/status (no
       assert.equal(json.routes?.health, true);
       assert.equal(json.routes?.devStatus, true);
       assert.equal(json.devAuth?.mounted, true);
-      assert.equal(typeof json.devAuth?.configured, 'boolean');
+      assert.equal(json.devAuth?.configured, true);
+      assert.equal(json.devAuth?.authRequired, false);
+      assert.equal(json.devAuth?.apiKeyProtected, true);
     }
 
-    const devStatusRes = await fetch(`${baseUrl}/api/dev/status`);
-    assert.equal(devStatusRes.status, 200, '/api/dev/status must return 200 in production, never 404');
-    const devStatus = await devStatusRes.json();
-    assert.equal(typeof devStatus.ready, 'boolean');
+    // Missing x-api-key is rejected on Developer endpoints
+    const unauthStatusRes = await fetch(`${baseUrl}/api/dev/status`);
+    assert.equal(unauthStatusRes.status, 401);
+
+    const devStatusRes = await fetch(`${baseUrl}/api/dev/status`, {
+      headers: { 'x-api-key': secretApiKey },
+    });
+    assert.equal(devStatusRes.status, 200, '/api/dev/status must return 200 in production with valid x-api-key');
+    const devStatusText = await devStatusRes.text();
+    assert.equal(devStatusText.includes(secretApiKey), false);
+    const devStatus = JSON.parse(devStatusText);
     assert.equal(devStatus.ready, true);
-    assert.equal(typeof devStatus.enrolled, 'boolean');
-    assert.equal(typeof devStatus.authenticated, 'boolean');
+    assert.equal(devStatus.authRequired, false);
+    assert.equal(devStatus.apiKeyProtectionEnabled, true);
     assert.equal(devStatus.persistenceMode, 'persistent_disk');
 
-    const speedRes = await fetch(`${baseUrl}/speedtest?size=1024`);
+    const devDiagRes = await fetch(`${baseUrl}/api/dev/diagnostics`, {
+      headers: { 'x-api-key': secretApiKey },
+    });
+    assert.equal(devDiagRes.status, 200);
+    const devDiagText = await devDiagRes.text();
+    assert.equal(devDiagText.includes(secretApiKey), false);
+    assert.equal(devDiagText.includes(stateDir), false);
+    const devDiag = JSON.parse(devDiagText);
+    assert.equal(devDiag.ok, true);
+    assert.equal(devDiag.authRequired, false);
+    assert.equal(devDiag.server?.apiKeyProtectionEnabled, true);
+
+    const removedLoginRes = await fetch(`${baseUrl}/api/dev/login`, {
+      method: 'POST',
+      headers: { 'x-api-key': secretApiKey, 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(removedLoginRes.status, 404);
+
+    const speedRes = await fetch(`${baseUrl}/speedtest?size=1024`, {
+      headers: { 'x-api-key': secretApiKey },
+    });
     assert.equal(speedRes.status, 200);
     const buf = await speedRes.arrayBuffer();
     assert.equal(buf.byteLength, 1024);
@@ -180,10 +204,6 @@ test('server/devAuth.ts resolves DEV_AUTH_STATE_DIR consistently with DEV_STATE_
   const { validateDevAuthConfig } = await import('../server/devAuth');
   const baseEnv: NodeJS.ProcessEnv = {
     NODE_ENV: 'production',
-    DEV_OWNER_EMAIL: 'fatormajohn999@gmail.com',
-    DEV_OWNER_PASSWORD_HASH: 'scrypt$' + '0'.repeat(32) + '$' + 'a'.repeat(128),
-    DEV_TOTP_ENCRYPTION_KEY: crypto.randomBytes(32).toString('hex'),
-    DEV_SESSION_SECRET: crypto.randomBytes(48).toString('hex'),
   };
 
   const withRenderVar = validateDevAuthConfig({

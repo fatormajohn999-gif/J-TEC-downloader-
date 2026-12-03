@@ -24,15 +24,11 @@ const LOCAL_YTDLP = path.resolve(ROOT_DIR, 'bin/yt-dlp');
 const YTDLP_BIN = fs.existsSync(LOCAL_YTDLP) ? LOCAL_YTDLP : (fs.existsSync('/tmp/yt-dlp') ? '/tmp/yt-dlp' : 'yt-dlp');
 
 const devAuth = createDevAuthController({ ytdlpBinPath: YTDLP_BIN });
-if (!devAuth.validation.ready) {
-  console.warn(
-    `[OmniDrop DevAuth] Developer Access locked (fail-closed). Issues: ${devAuth.validation.errors.join(' ')}`
-  );
-} else {
-  console.log('[OmniDrop DevAuth] Owner authentication ready.');
-}
+console.log(
+  `[OmniDrop Dev] Developer dashboard routes ready (apiKeyProtected=${Boolean(APP_API_KEY)}).`
+);
 
-// Mount strict origin/CSRF-protected Developer Access routes BEFORE general CORS
+// Mount Developer routes BEFORE general CORS so trusted-origin & x-api-key checks run cleanly
 app.use('/api/dev', express.json({ limit: '64kb' }), devAuth.router);
 app.use('/dev', express.json({ limit: '64kb' }), devAuth.router);
 
@@ -104,7 +100,9 @@ const handleHealth = (_req: Request, res: Response) => {
     devAuth: {
       mounted: true,
       routes: ['/api/dev', '/dev'],
-      configured: devAuth.validation.ready,
+      configured: true,
+      authRequired: false,
+      apiKeyProtected: Boolean(APP_API_KEY),
     },
   });
 };
@@ -372,7 +370,7 @@ async function startServer() {
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(
-      `[OmniDrop] Express server listening on port ${PORT} | routes=/health,/info,/download,/speedtest,/api/dev/status | devAuthConfigured=${devAuth.validation.ready}`
+      `[OmniDrop] Express server listening on port ${PORT} | routes=/health,/info,/download,/speedtest,/api/dev/status | apiKeyProtected=${Boolean(APP_API_KEY)}`
     );
   });
 }

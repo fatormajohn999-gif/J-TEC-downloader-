@@ -1,6 +1,13 @@
 import crypto from 'node:crypto';
 import readline from 'node:readline';
-import { ALLOWED_OWNER_EMAIL, hashPasswordScrypt } from './devAuth';
+
+const DEFAULT_OWNER_EMAIL = 'fatormajohn999@gmail.com';
+
+function hashPasswordScrypt(password: string): string {
+  const salt = crypto.randomBytes(16);
+  const derived = crypto.scryptSync(password, salt, 64, { N: 16384, r: 8, p: 1 });
+  return `scrypt$${salt.toString('hex')}$${derived.toString('hex')}`;
+}
 
 function promptHidden(question: string): Promise<string> {
   return new Promise((resolve) => {
@@ -28,7 +35,7 @@ async function main() {
   const sessionSecret = crypto.randomBytes(48).toString('hex');
 
   console.log('\n# Copy these environment variables into Render -> Environment:');
-  console.log(`DEV_OWNER_EMAIL=${ALLOWED_OWNER_EMAIL}`);
+  console.log(`DEV_OWNER_EMAIL=${DEFAULT_OWNER_EMAIL}`);
   console.log(`DEV_OWNER_PASSWORD_HASH=${passwordHash}`);
   console.log(`DEV_TOTP_ENCRYPTION_KEY=${totpEncryptionKey}`);
   console.log(`DEV_SESSION_SECRET=${sessionSecret}`);
