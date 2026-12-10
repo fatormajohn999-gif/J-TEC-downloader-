@@ -112,7 +112,15 @@ export interface AppSettings {
   hideInRecents?: boolean;
 }
 
-export type WorkerId = 'server-1' | 'server-2' | 'server-3' | 'server-4';
+export type WorkerId =
+  | 'worker-01'
+  | 'worker-02'
+  | 'worker-03'
+  | 'worker-04'
+  | 'server-1'
+  | 'server-2'
+  | 'server-3'
+  | 'server-4';
 export type WorkerHealthStatus = 'healthy' | 'unhealthy' | 'recovering' | 'disabled';
 export type CircuitBreakerState = 'closed' | 'open' | 'half_open';
 export type GatewayRoutingStrategy =

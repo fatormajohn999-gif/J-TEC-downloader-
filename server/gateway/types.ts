@@ -1,7 +1,15 @@
 import type { PersistedGatewayAdminKeyState } from './adminKey';
 
 export type WorkerSlot = 1 | 2 | 3 | 4;
-export type WorkerId = 'server-1' | 'server-2' | 'server-3' | 'server-4';
+export type WorkerId =
+  | 'worker-01'
+  | 'worker-02'
+  | 'worker-03'
+  | 'worker-04'
+  | 'server-1'
+  | 'server-2'
+  | 'server-3'
+  | 'server-4';
 export type WorkerHealthStatus = 'healthy' | 'unhealthy' | 'recovering' | 'disabled';
 export type CircuitBreakerState = 'closed' | 'open' | 'half_open';
 export type GatewayRoutingStrategy =
@@ -15,11 +23,28 @@ export const WORKER_SLOTS: readonly WorkerSlot[] = [1, 2, 3, 4] as const;
 export const MAX_HEALTH_HISTORY = 20;
 
 export function slotToWorkerId(slot: WorkerSlot): WorkerId {
-  return `server-${slot}` as WorkerId;
+  return `worker-0${slot}` as WorkerId;
+}
+
+export function normalizeWorkerId(id: string): WorkerId {
+  if (id === 'server-1') return 'worker-01';
+  if (id === 'server-2') return 'worker-02';
+  if (id === 'server-3') return 'worker-03';
+  if (id === 'server-4') return 'worker-04';
+  return id as WorkerId;
 }
 
 export function isValidWorkerId(id: string): id is WorkerId {
-  return id === 'server-1' || id === 'server-2' || id === 'server-3' || id === 'server-4';
+  return (
+    id === 'worker-01' ||
+    id === 'worker-02' ||
+    id === 'worker-03' ||
+    id === 'worker-04' ||
+    id === 'server-1' ||
+    id === 'server-2' ||
+    id === 'server-3' ||
+    id === 'server-4'
+  );
 }
 
 export interface HealthHistoryEntry {

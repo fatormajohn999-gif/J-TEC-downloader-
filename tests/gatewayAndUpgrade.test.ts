@@ -138,8 +138,14 @@ test('1. Gateway encrypts worker keys at rest, persists across restarts, and nev
     });
     const ranked = store2.getInternalRankedCandidates();
     assert.equal(ranked.length, 2);
-    assert.equal(ranked.find((s) => s.id === 'server-1')?.apiKey, workerKey1);
-    assert.equal(ranked.find((s) => s.id === 'server-2')?.apiKey, workerKey2);
+    assert.equal(
+      ranked.find((s) => s.id === 'server-1' || s.id === 'worker-01')?.apiKey,
+      workerKey1
+    );
+    assert.equal(
+      ranked.find((s) => s.id === 'server-2' || s.id === 'worker-02')?.apiKey,
+      workerKey2
+    );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -244,8 +250,8 @@ test('2. Gateway performs pre-header failover across Server 1..4, injects per-wo
     });
     assert.equal(checkAllRes.status, 200);
     const checkAllJson = await checkAllRes.json();
-    const s1View = checkAllJson.servers.find((s: { id: string }) => s.id === 'server-1');
-    const s2View = checkAllJson.servers.find((s: { id: string }) => s.id === 'server-2');
+    const s1View = checkAllJson.servers.find((s: { id: string }) => s.id === 'server-1' || s.id === 'worker-01');
+    const s2View = checkAllJson.servers.find((s: { id: string }) => s.id === 'server-2' || s.id === 'worker-02');
     assert.equal(s1View.healthStatus, 'unhealthy'); // Failed health probe marks node unhealthy + opens circuit
     assert.equal(s2View.healthStatus, 'healthy');
     assert.equal(JSON.stringify(checkAllJson).includes(w1Key), false);

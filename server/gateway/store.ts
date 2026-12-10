@@ -31,6 +31,7 @@ import {
   HealthHistoryEntry,
   isValidWorkerId,
   MAX_HEALTH_HISTORY,
+  normalizeWorkerId,
   PersistedGatewayConfig,
   slotToWorkerId,
   WORKER_SLOTS,
@@ -188,6 +189,7 @@ export function createGatewayStore(options: GatewayStoreOptions = {}) {
   let persistenceWritable = false;
   let lastPersistenceError: string | null = null;
   let roundRobinCursor = 0;
+  const normId = (id: string | WorkerId) => normalizeWorkerId(String(id));
 
   function makeDefaultNode(slot: WorkerSlot): WorkerNodeConfig {
     return {
@@ -396,9 +398,10 @@ export function createGatewayStore(options: GatewayStoreOptions = {}) {
   }
 
   function toPublicView(id: WorkerId): WorkerNodePublicView {
-    const cfg = serversMap.get(id)!;
-    const rt = runtimeMap.get(id) || createInitialRuntime();
-    const plainKey = keyCache.get(id) || '';
+    const realId = normId(id);
+    const cfg = serversMap.get(realId)!;
+    const rt = runtimeMap.get(realId) || createInitialRuntime();
+    const plainKey = keyCache.get(realId) || '';
     const now = nowFn();
     const effectiveStatus: WorkerHealthStatus =
       !cfg.enabled || !cfg.url ? 'disabled' : rt.healthStatus;
@@ -446,13 +449,14 @@ export function createGatewayStore(options: GatewayStoreOptions = {}) {
   }
 
   function getInternalServer(id: WorkerId): WorkerNodeInternal | null {
-    const cfg = serversMap.get(id);
+    const realId = normId(id);
+    const cfg = serversMap.get(realId);
     if (!cfg) return null;
-    const rt = runtimeMap.get(id) || createInitialRuntime();
+    const rt = runtimeMap.get(realId) || createInitialRuntime();
     return {
       ...cfg,
       ...rt,
-      apiKey: keyCache.get(id) || '',
+      apiKey: keyCache.get(realId) || '',
     };
   }
 
@@ -575,8 +579,9 @@ export function createGatewayStore(options: GatewayStoreOptions = {}) {
     id: WorkerId,
     options?: { isLongDownload?: boolean }
   ): AcquireWorkerSlotResult {
-    const cfg = serversMap.get(id);
-    const rt = runtimeMap.get(id);
+    const realId = normId(id);
+    const cfg = serversMap.get(realId);
+    const rt = runtimeMap.get(realId);
     if (!cfg || !rt || !cfg.enabled || !cfg.url) {
       return { acquired: false, isHalfOpenProbe: false, reason: 'NOT_CONFIGURED' };
     }
@@ -607,7 +612,7 @@ export function createGatewayStore(options: GatewayStoreOptions = {}) {
       isHalfOpenProbe = true;
     }
 
-    const node: WorkerNodeInternal = { ...cfg, ...rt, apiKey: keyCache.get(id) || '' };
+    const node: WorkerNodeInternal = { ...cfg, ...rt, apiKey: keyCache.get(realId) || '' };
     const cap = getEffectiveConcurrencyLimit(node, isLongDownload);
     const load = getNodeCurrentLoad(node, isLongDownload);
     if (Number.isFinite(cap) && load >= cap) {
@@ -618,18 +623,19 @@ export function createGatewayStore(options: GatewayStoreOptions = {}) {
     }
 
     rt.activeRequests += 1;
-    runtimeMap.set(id, rt);
+    runtimeMap.set(realId, rt);
     return { acquired: true, isHalfOpenProbe };
   }
 
   function releaseWorkerSlot(id: WorkerId, isHalfOpenProbe = false) {
-    const rt = runtimeMap.get(id);
+    const realId = normId(id);
+    const rt = runtimeMap.get(realId);
     if (!rt) return;
     rt.activeRequests = Math.max(0, rt.activeRequests - 1);
     if (isHalfOpenProbe) {
       rt.halfOpenInFlight = Math.max(0, rt.halfOpenInFlight - 1);
     }
-    runtimeMap.set(id, rt);
+    runtimeMap.set(realId, rt);
   }
 
   function getGatewaySummary(): GatewaySummary {
@@ -692,7 +698,8 @@ export function createGatewayStore(options: GatewayStoreOptions = {}) {
   }
 
   function updateServer(id: WorkerId, input: WorkerNodeUpdateInput): WorkerNodePublicView {
-    const existing = serversMap.get(id);
+    const realId = normId(id);
+    const existing = serversMap.get(realId);
     if (!existing) {
       throw new Error(`Unknown worker slot: ${id}`);
     }
@@ -710,18 +717,18 @@ export function createGatewayStore(options: GatewayStoreOptions = {}) {
         ? normalizeAndValidateWorkerUrl(input.url, { allowPrivateWorkers })
         : '';
       if (normalized !== next.url) {
-        runtimeMap.set(id, createInitialRuntime());
+        runtimeMap.set(realId, createInitialRuntime());
       }
       next.url = normalized;
     }
 
     if (input.clearApiKey) {
       next.encryptedApiKey = '';
-      keyCache.set(id, '');
+      keyCache.set(realId, '');
     } else if (typeof input.apiKey === 'string' && input.apiKey.trim()) {
       const cleanKey = input.apiKey.trim();
       next.encryptedApiKey = encryptGatewaySecret(cleanKey, keyInfo.key);
-      keyCache.set(id, cleanKey);
+      keyCache.set(realId, cleanKey);
     }
 
     if (typeof input.enabled === 'boolean') {
@@ -739,10 +746,10 @@ export function createGatewayStore(options: GatewayStoreOptions = {}) {
           : undefined;
     }
 
-    serversMap.set(id, next);
+    serversMap.set(realId, next);
     syncRuntimeStatusOnConfigChange(next);
     persistConfig();
-    return toPublicView(id);
+    return toPublicView(realId);
   }
 
   function updateSettings(input: Partial<GatewaySettings>): GatewaySettings {
@@ -778,15 +785,16 @@ export function createGatewayStore(options: GatewayStoreOptions = {}) {
       capacity?: WorkerCapacityTelemetry | null;
     }
   ): WorkerNodePublicView {
-    const cfg = serversMap.get(id);
-    const rt = runtimeMap.get(id) || createInitialRuntime();
+    const realId = normId(id);
+    const cfg = serversMap.get(realId);
+    const rt = runtimeMap.get(realId) || createInitialRuntime();
     const now = nowFn();
 
     if (!cfg || !cfg.enabled || !cfg.url) {
       rt.healthStatus = 'disabled';
       rt.circuitState = 'closed';
-      runtimeMap.set(id, rt);
-      return toPublicView(id);
+      runtimeMap.set(realId, rt);
+      return toPublicView(realId);
     }
 
     rt.lastCheckedAt = now;
@@ -872,9 +880,12 @@ export function createGatewayStore(options: GatewayStoreOptions = {}) {
     errorReason: string,
     openCircuitImmediately = false
   ) {
-    const cfg = serversMap.get(id);
-    const rt = runtimeMap.get(id) || createInitialRuntime();
+    const realId = normId(id);
+    const cfg = serversMap.get(realId);
+    const rt = runtimeMap.get(realId) || createInitialRuntime();
     const now = nowFn();
+    const currentCircuit = effectiveCircuitState(cfg!, rt, now);
+
     rt.requestCount += 1;
     rt.errorCount += 1;
     rt.consecutiveSuccesses = 0;
@@ -885,7 +896,8 @@ export function createGatewayStore(options: GatewayStoreOptions = {}) {
 
     if (cfg && cfg.enabled && cfg.url) {
       if (
-        rt.circuitState === 'half_open' ||
+        currentCircuit === 'half_open' ||
+        currentCircuit === 'open' ||
         openCircuitImmediately ||
         rt.consecutiveFailures >= settings.circuitBreakerThreshold
       ) {
@@ -896,7 +908,7 @@ export function createGatewayStore(options: GatewayStoreOptions = {}) {
         rt.healthStatus = 'recovering';
       }
     }
-    runtimeMap.set(id, rt);
+    runtimeMap.set(realId, rt);
   }
 
   function exportEncryptedSyncBundle(): string {
