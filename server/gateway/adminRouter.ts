@@ -1,6 +1,7 @@
 import express, { Request, Response, Router, RequestHandler } from 'express';
 import type { GatewayStore } from './store';
 import type { GatewayHealthManager } from './health';
+import type { AdminKeyAuthMethod } from './adminKey';
 import { isValidWorkerId } from './types';
 
 export interface GatewayAdminRouterOptions {
@@ -8,13 +9,21 @@ export interface GatewayAdminRouterOptions {
   health: GatewayHealthManager;
   corsMiddleware: RequestHandler;
   requireGatewayAccess: RequestHandler;
+  verifyClientApiKey?: RequestHandler;
   rateLimiter?: RequestHandler;
   onSettingsUpdated?: () => void;
 }
 
 export function createGatewayAdminRouter(options: GatewayAdminRouterOptions): Router {
-  const { store, health, corsMiddleware, requireGatewayAccess, rateLimiter, onSettingsUpdated } =
-    options;
+  const {
+    store,
+    health,
+    corsMiddleware,
+    requireGatewayAccess,
+    verifyClientApiKey,
+    rateLimiter,
+    onSettingsUpdated,
+  } = options;
   const router = express.Router();
 
   router.use(corsMiddleware);
@@ -28,13 +37,94 @@ export function createGatewayAdminRouter(options: GatewayAdminRouterOptions): Ro
     router.use(rateLimiter);
   }
 
+  // One-time initial generation when NO GATEWAY_ADMIN_KEY env or stored verifier exists yet.
+  // Protected by APP_API_KEY (if configured), CSRF header check, and rate limit; permanently locks with 409 once set.
+  const bootstrapHandlers: RequestHandler[] = [];
+  if (verifyClientApiKey) {
+    bootstrapHandlers.push(verifyClientApiKey);
+  }
+  router.post('/admin-key/bootstrap', ...bootstrapHandlers, (req: Request, res: Response) => {
+    const hasOrigin = typeof req.headers.origin === 'string' && req.headers.origin.trim().length > 0;
+    const hasCustomHdr =
+      typeof req.headers['x-requested-with'] === 'string' &&
+      req.headers['x-requested-with'].trim().length > 0;
+    if (!hasOrigin && !hasCustomHdr) {
+      return res.status(403).json({ error: 'CSRF protection header required for bootstrap.' });
+    }
+
+    if (store.isAdminKeyConfigured()) {
+      return res.status(409).json({
+        error: 'Gateway Admin Key is already configured. Authenticate with your current key to rotate.',
+        code: 'ADMIN_KEY_ALREADY_CONFIGURED',
+      });
+    }
+
+    try {
+      const generated = store.bootstrapAdminKey();
+      return res.json({
+        adminKey: generated.plaintextKey,
+        oneTimeReveal: true,
+        keyId: generated.keyId,
+        createdAt: generated.createdAt,
+        envVarName: 'GATEWAY_ADMIN_KEY',
+        status: generated.status,
+      });
+    } catch (err) {
+      return res.status(409).json({
+        error: err instanceof Error ? err.message : 'Unable to bootstrap Gateway Admin Key.',
+      });
+    }
+  });
+
   router.use(requireGatewayAccess);
 
-  router.get('/overview', (_req: Request, res: Response) => {
+  const getAuthMethod = (req: Request): AdminKeyAuthMethod | undefined =>
+    (req as Request & { gatewayAuthMethod?: AdminKeyAuthMethod }).gatewayAuthMethod;
+
+  router.get('/admin-key/status', (req: Request, res: Response) => {
+    return res.json({
+      status: store.getAdminKeyStatus(getAuthMethod(req)),
+    });
+  });
+
+  router.post('/admin-key/rotate', (_req: Request, res: Response) => {
+    const rotated = store.rotateAdminKey();
+    return res.json({
+      adminKey: rotated.plaintextKey,
+      oneTimeReveal: true,
+      keyId: rotated.keyId,
+      createdAt: rotated.createdAt,
+      rotatedAt: rotated.rotatedAt,
+      previousKeyGraceUntil: rotated.previousKeyGraceUntil,
+      envVarName: 'GATEWAY_ADMIN_KEY',
+      status: rotated.status,
+    });
+  });
+
+  router.post('/admin-key/revoke-previous', (req: Request, res: Response) => {
+    try {
+      const status = store.revokePreviousAdminKey(getAuthMethod(req));
+      return res.json({
+        revoked: true,
+        status,
+      });
+    } catch (err) {
+      return res.status(409).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Switch to your new Gateway Admin Key before revoking the previous key.',
+        code: 'ROTATION_SWITCH_REQUIRED',
+      });
+    }
+  });
+
+  router.get('/overview', (req: Request, res: Response) => {
     return res.json({
       summary: store.getGatewaySummary(),
       servers: store.getPublicServers(),
       settings: store.getPublicSettings(),
+      adminKeyStatus: store.getAdminKeyStatus(getAuthMethod(req)),
       persistence: {
         mode: store.meta.hasPersistentDisk ? 'persistent_disk' : 'ephemeral',
         writable: store.meta.persistenceWritable,
@@ -132,6 +222,7 @@ export function createGatewayAdminRouter(options: GatewayAdminRouterOptions): Ro
         servers,
         settings: imported.settings,
         summary: store.getGatewaySummary(),
+        adminKeyStatus: store.getAdminKeyStatus(getAuthMethod(req)),
       });
     } catch (err) {
       return res.status(400).json({

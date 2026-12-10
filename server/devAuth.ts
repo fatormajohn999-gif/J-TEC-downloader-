@@ -5,6 +5,7 @@ import express, { Request, Response, NextFunction, Router } from 'express';
 import QRCode from 'qrcode';
 import type { GatewayHealthManager } from './gateway/health';
 import type { GatewayStore } from './gateway/store';
+import type { AdminKeyAuthMethod } from './gateway/adminKey';
 import { isValidWorkerId } from './gateway/types';
 
 export interface DevAuthEnvValidation {
@@ -690,13 +691,29 @@ export function createDevAuthController(options: DevAuthOptions = {}) {
     return { sessionToken, session: record };
   }
 
-  function verifyGatewayAdminKey(req: Request): boolean {
-    const configuredAdminKey = (env.GATEWAY_ADMIN_KEY || '').trim();
-    if (!configuredAdminKey) return false;
+  function resolveGatewayAdminKey(req: Request): {
+    valid: boolean;
+    method?: AdminKeyAuthMethod;
+    keyId?: string;
+  } {
     const raw = req.headers['x-gateway-admin-key'];
     const provided = typeof raw === 'string' ? raw.trim() : '';
-    if (!provided) return false;
-    return timingSafeEqualStr(provided, configuredAdminKey);
+    if (!provided) return { valid: false };
+
+    if (options.gateway) {
+      return options.gateway.store.verifyAdminKey(provided);
+    }
+
+    const configuredAdminKey = (env.GATEWAY_ADMIN_KEY || '').trim();
+    if (!configuredAdminKey) return { valid: false };
+    if (timingSafeEqualStr(provided, configuredAdminKey)) {
+      return { valid: true, method: 'env' };
+    }
+    return { valid: false };
+  }
+
+  function verifyGatewayAdminKey(req: Request): boolean {
+    return resolveGatewayAdminKey(req).valid;
   }
 
   function requireOwnerSession(
@@ -722,10 +739,14 @@ export function createDevAuthController(options: DevAuthOptions = {}) {
   ) {
     const active = resolveActiveSession(req);
     if (active) {
-      (req as Request & { devSession?: SessionRecord }).devSession = active.record;
+      (req as Request & { devSession?: SessionRecord; gatewayAuthMethod?: AdminKeyAuthMethod }).devSession =
+        active.record;
+      (req as Request & { gatewayAuthMethod?: AdminKeyAuthMethod }).gatewayAuthMethod = 'owner_session';
       return next();
     }
-    if (verifyGatewayAdminKey(req)) {
+    const keyRes = resolveGatewayAdminKey(req);
+    if (keyRes.valid) {
+      (req as Request & { gatewayAuthMethod?: AdminKeyAuthMethod }).gatewayAuthMethod = keyRes.method;
       return next();
     }
     return res.status(401).json({

@@ -81,6 +81,18 @@ export function createGatewayApp(options?: {
     bucket: 'gw-admin',
   });
 
+  function verifyClientApiKey(req: Request, res: Response, next: NextFunction) {
+    if (APP_API_KEY) {
+      const key = typeof req.headers['x-api-key'] === 'string' ? req.headers['x-api-key'].trim() : '';
+      if (!key || !timingSafeMatch(key, APP_API_KEY)) {
+        return res.status(401).json({
+          error: 'Invalid or missing API key (x-api-key header required)',
+        });
+      }
+    }
+    next();
+  }
+
   // Mount owner-authenticated Developer + Gateway Control Center endpoints BEFORE general CORS
   app.use('/api/dev', express.json({ limit: '64kb' }), devAuth.router);
   app.use('/dev', express.json({ limit: '64kb' }), devAuth.router);
@@ -90,6 +102,7 @@ export function createGatewayApp(options?: {
     health,
     corsMiddleware: devAuth.devCorsMiddleware,
     requireGatewayAccess: devAuth.requireGatewayAccess,
+    verifyClientApiKey,
     rateLimiter: adminRateLimiter,
     onSettingsUpdated: () => {
       if (options?.startHealthScheduler !== false) {
@@ -113,18 +126,6 @@ export function createGatewayApp(options?: {
       ],
     })
   );
-
-  function verifyClientApiKey(req: Request, res: Response, next: NextFunction) {
-    if (APP_API_KEY) {
-      const key = typeof req.headers['x-api-key'] === 'string' ? req.headers['x-api-key'].trim() : '';
-      if (!key || !timingSafeMatch(key, APP_API_KEY)) {
-        return res.status(401).json({
-          error: 'Invalid or missing API key (x-api-key header required)',
-        });
-      }
-    }
-    next();
-  }
 
   // Fast non-blocking Gateway health endpoint (never leaks worker URLs or API keys)
   const handleHealth = (req: Request, res: Response) => {
@@ -166,7 +167,7 @@ export function createGatewayApp(options?: {
         configured: devAuth.validation.ready,
         authRequired: true,
         apiKeyProtected: Boolean(APP_API_KEY),
-        adminKeyConfigured: Boolean((env.GATEWAY_ADMIN_KEY || '').trim()),
+        adminKeyConfigured: store.isAdminKeyConfigured(),
       },
     });
     const elapsedMs = Number(process.hrtime.bigint() - startNs) / 1_000_000;

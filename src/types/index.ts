@@ -200,6 +200,32 @@ export interface GatewaySummaryData {
   lastUpdatedAt: number;
 }
 
+export interface GatewayAdminKeyStatus {
+  configured: boolean;
+  envConfigured: boolean;
+  verifierConfigured: boolean;
+  envMatchesPrimary: boolean;
+  envNeedsUpdate: boolean;
+  activeKeyId: string | null;
+  createdAt: number | null;
+  rotatedAt: number | null;
+  previousKeyGraceActive: boolean;
+  previousKeyExpiresAt: number | null;
+  authMethodUsed?: 'env' | 'primary_verifier' | 'previous_verifier' | 'superseded_env' | 'owner_session';
+}
+
+export interface GatewayAdminKeyGeneratedResult {
+  adminKey: string;
+  oneTimeReveal: boolean;
+  keyId: string;
+  createdAt: number;
+  rotatedAt?: number | null;
+  previousKeyGraceUntil?: number | null;
+  envVarName: string;
+  status: GatewayAdminKeyStatus;
+  activeGatewayRole: 'primary' | 'backup';
+}
+
 export interface DevSessionSummary {
   id: string;
   createdAt: number;
@@ -222,6 +248,7 @@ export interface GatewayHealthClusterMeta {
   halfOpenCircuitsCount?: number;
   activeRequests?: number;
   activeServerId?: WorkerId | null;
+  adminKeyConfigured?: boolean;
 }
 
 export interface ServerHealthProbe {
@@ -229,6 +256,7 @@ export interface ServerHealthProbe {
   ok: boolean;
   latencyMs: number;
   error?: string;
+  adminKeyConfigured?: boolean;
   gateway?: GatewayHealthClusterMeta | null;
 }
 

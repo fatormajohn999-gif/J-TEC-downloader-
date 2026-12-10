@@ -231,6 +231,17 @@ export function createWorkerApp(options: WorkerAppOptions = {}) {
     bucket: 'worker-gw-admin',
   });
 
+  function verifyApiKey(req: Request, res: Response, next: NextFunction) {
+    if (APP_API_KEY) {
+      const providedRaw = req.headers['x-api-key'];
+      const key = typeof providedRaw === 'string' ? providedRaw.trim() : '';
+      if (!key || !timingSafeMatch(key, APP_API_KEY)) {
+        return res.status(401).json({ error: 'Invalid or missing API key (x-api-key header required)' });
+      }
+    }
+    next();
+  }
+
   // Mount Developer routes BEFORE general CORS so trusted-origin & x-api-key checks run cleanly
   app.use('/api/dev', express.json({ limit: '64kb' }), devAuth.router);
   app.use('/dev', express.json({ limit: '64kb' }), devAuth.router);
@@ -241,6 +252,7 @@ export function createWorkerApp(options: WorkerAppOptions = {}) {
       health: gwHealth,
       corsMiddleware: devAuth.devCorsMiddleware,
       requireGatewayAccess: devAuth.requireGatewayAccess,
+      verifyClientApiKey: verifyApiKey,
       rateLimiter: adminRateLimiter,
     });
     app.use('/gateway-admin', express.json({ limit: '64kb' }), gwAdminRouter);
@@ -261,17 +273,6 @@ export function createWorkerApp(options: WorkerAppOptions = {}) {
     })
   );
   app.use(express.json({ limit: '64kb' }));
-
-  function verifyApiKey(req: Request, res: Response, next: NextFunction) {
-    if (APP_API_KEY) {
-      const providedRaw = req.headers['x-api-key'];
-      const key = typeof providedRaw === 'string' ? providedRaw.trim() : '';
-      if (!key || !timingSafeMatch(key, APP_API_KEY)) {
-        return res.status(401).json({ error: 'Invalid or missing API key (x-api-key header required)' });
-      }
-    }
-    next();
-  }
 
   // Fast /health endpoint (never blocked on subprocesses or disk I/O)
   const handleHealth = (req: Request, res: Response) => {
@@ -304,6 +305,9 @@ export function createWorkerApp(options: WorkerAppOptions = {}) {
         configured: devAuth.validation.ready,
         authRequired: true,
         apiKeyProtected: Boolean(APP_API_KEY),
+        adminKeyConfigured: gwStore
+          ? gwStore.isAdminKeyConfigured()
+          : Boolean((env.GATEWAY_ADMIN_KEY || '').trim()),
       },
     });
     const elapsedMs = Number(process.hrtime.bigint() - startNs) / 1_000_000;

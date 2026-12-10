@@ -10,6 +10,8 @@ import {
   GatewaySummaryData,
   GatewayHealthClusterMeta,
   GatewayRoutingStrategy,
+  GatewayAdminKeyStatus,
+  GatewayAdminKeyGeneratedResult,
   WorkerId,
 } from '../types';
 import { VideoDownloader } from '../plugins/videoDownloader';
@@ -1303,12 +1305,22 @@ async function probeEndpointHealth(baseUrl: string, apiKey: string): Promise<Ser
     const latencyMs = Math.round(performance.now() - start);
     if (res.ok) {
       let gatewayMeta: GatewayHealthClusterMeta | null = null;
+      let adminKeyConfigured: boolean | undefined;
       try {
         const text = await res.text();
         const { parsed } = parseJsonBodySafely(text);
         gatewayMeta = extractGatewayClusterMeta(parsed);
+        if (parsed && typeof parsed === 'object') {
+          const root = parsed as Record<string, any>;
+          if (typeof root.devAuth?.adminKeyConfigured === 'boolean') {
+            adminKeyConfigured = root.devAuth.adminKeyConfigured;
+            if (gatewayMeta) {
+              gatewayMeta.adminKeyConfigured = adminKeyConfigured;
+            }
+          }
+        }
       } catch {}
-      return { configured: true, ok: true, latencyMs, gateway: gatewayMeta };
+      return { configured: true, ok: true, latencyMs, adminKeyConfigured, gateway: gatewayMeta };
     }
     return { configured: true, ok: false, latencyMs, error: `HTTP ${res.status}` };
   } catch (err: any) {
@@ -1396,11 +1408,23 @@ async function probeNativeRoleHealth(
   }
   if (res.status >= 200 && res.status < 300) {
     const { parsed } = parseJsonBodySafely(res.body || '');
+    const gatewayMeta = extractGatewayClusterMeta(parsed);
+    let adminKeyConfigured: boolean | undefined;
+    if (parsed && typeof parsed === 'object') {
+      const root = parsed as Record<string, any>;
+      if (typeof root.devAuth?.adminKeyConfigured === 'boolean') {
+        adminKeyConfigured = root.devAuth.adminKeyConfigured;
+        if (gatewayMeta) {
+          gatewayMeta.adminKeyConfigured = adminKeyConfigured;
+        }
+      }
+    }
     return {
       configured: true,
       ok: true,
       latencyMs: res.elapsedMs,
-      gateway: extractGatewayClusterMeta(parsed),
+      adminKeyConfigured,
+      gateway: gatewayMeta,
     };
   }
   return { configured: true, ok: false, latencyMs: res.elapsedMs, error: `HTTP ${res.status}` };
@@ -2023,6 +2047,7 @@ export interface GatewayAdminOverviewResponse {
   summary: GatewaySummaryData;
   servers: GatewayWorkerView[];
   settings: GatewayConfigSettings;
+  adminKeyStatus?: GatewayAdminKeyStatus;
   persistence?: { mode?: string; writable?: boolean };
   activeGatewayRole: 'primary' | 'backup';
   activeBaseUrl: string;
@@ -2193,6 +2218,7 @@ export async function fetchGatewayAdminOverview(
     summary: GatewaySummaryData;
     servers: GatewayWorkerView[];
     settings: GatewayConfigSettings;
+    adminKeyStatus?: GatewayAdminKeyStatus;
     persistence?: { mode?: string; writable?: boolean };
   }>(response);
   return {
@@ -2302,6 +2328,7 @@ export async function syncGatewayConfigBundle(
   settings: AppSettings,
   options: Omit<GatewayAdminClientOptions, 'targetRole'> & {
     sourceRole?: 'primary' | 'backup';
+    previousGatewayAdminKey?: string;
   } = {}
 ): Promise<{
   synced: boolean;
@@ -2330,7 +2357,7 @@ export async function syncGatewayConfigBundle(
     throw new Error('Source gateway did not return an encrypted configuration bundle.');
   }
 
-  const importRes = await executeGatewayAdminRequest(
+  let importRes = await executeGatewayAdminRequest(
     '/config-bundle',
     {
       method: 'POST',
@@ -2339,6 +2366,24 @@ export async function syncGatewayConfigBundle(
     settings,
     { ...options, targetRole }
   );
+
+  const prevKey = (options.previousGatewayAdminKey || '').trim();
+  if (
+    importRes.response.status === 401 &&
+    prevKey &&
+    prevKey !== (options.gatewayAdminKey || '').trim()
+  ) {
+    importRes = await executeGatewayAdminRequest(
+      '/config-bundle',
+      {
+        method: 'POST',
+        body: JSON.stringify({ bundle: exported.bundle, checkNow: true }),
+      },
+      settings,
+      { ...options, gatewayAdminKey: prevKey, targetRole }
+    );
+  }
+
   await parseGatewayJsonOrThrow<{ synced: boolean }>(importRes.response);
 
   return {
@@ -2347,5 +2392,67 @@ export async function syncGatewayConfigBundle(
     targetRole,
     message: `Encrypted cluster configuration synchronized (${sourceRole === 'primary' ? 'Gateway A' : 'Gateway B'} → ${targetRole === 'primary' ? 'Gateway A' : 'Gateway B'}).`,
   };
+}
+
+export async function fetchGatewayAdminKeyStatus(
+  settings: AppSettings,
+  options: GatewayAdminClientOptions = {}
+): Promise<{ status: GatewayAdminKeyStatus; activeGatewayRole: 'primary' | 'backup' }> {
+  const { response, activeGatewayRole } = await executeGatewayAdminRequest(
+    '/admin-key/status',
+    { method: 'GET' },
+    settings,
+    options
+  );
+  const payload = await parseGatewayJsonOrThrow<{ status: GatewayAdminKeyStatus }>(response);
+  return { status: payload.status, activeGatewayRole };
+}
+
+export async function bootstrapGatewayAdminKey(
+  settings: AppSettings,
+  options: GatewayAdminClientOptions = {}
+): Promise<GatewayAdminKeyGeneratedResult> {
+  const { response, activeGatewayRole } = await executeGatewayAdminRequest(
+    '/admin-key/bootstrap',
+    { method: 'POST', body: '{}' },
+    settings,
+    options
+  );
+  const payload = await parseGatewayJsonOrThrow<Omit<GatewayAdminKeyGeneratedResult, 'activeGatewayRole'>>(
+    response
+  );
+  return { ...payload, activeGatewayRole };
+}
+
+export async function rotateGatewayAdminKey(
+  settings: AppSettings,
+  options: GatewayAdminClientOptions = {}
+): Promise<GatewayAdminKeyGeneratedResult> {
+  const { response, activeGatewayRole } = await executeGatewayAdminRequest(
+    '/admin-key/rotate',
+    { method: 'POST', body: '{}' },
+    settings,
+    options
+  );
+  const payload = await parseGatewayJsonOrThrow<Omit<GatewayAdminKeyGeneratedResult, 'activeGatewayRole'>>(
+    response
+  );
+  return { ...payload, activeGatewayRole };
+}
+
+export async function revokePreviousGatewayAdminKey(
+  settings: AppSettings,
+  options: GatewayAdminClientOptions = {}
+): Promise<{ revoked: boolean; status: GatewayAdminKeyStatus; activeGatewayRole: 'primary' | 'backup' }> {
+  const { response, activeGatewayRole } = await executeGatewayAdminRequest(
+    '/admin-key/revoke-previous',
+    { method: 'POST', body: '{}' },
+    settings,
+    options
+  );
+  const payload = await parseGatewayJsonOrThrow<{ revoked: boolean; status: GatewayAdminKeyStatus }>(
+    response
+  );
+  return { ...payload, activeGatewayRole };
 }
 

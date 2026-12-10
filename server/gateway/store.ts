@@ -10,6 +10,20 @@ import {
   normalizeAndValidateWorkerUrl,
 } from './crypto';
 import {
+  AdminKeyAuthMethod,
+  bootstrapAdminKeyInState,
+  computeGatewayAdminKeyStatus,
+  createEmptyAdminKeyState,
+  GatewayAdminKeyPublicStatus,
+  GatewayAdminKeyVerifyResult,
+  PersistedGatewayAdminKeyState,
+  revokePreviousAdminKeyInState,
+  rotateAdminKeyInState,
+  sanitizeAdminKeyState,
+  verifyAdminKeyAgainstState,
+  isAdminKeyConfiguredInState,
+} from './adminKey';
+import {
   CircuitBreakerState,
   GatewayRoutingStrategy,
   GatewaySettings,
@@ -167,6 +181,7 @@ export function createGatewayStore(options: GatewayStoreOptions = {}) {
     requireConfigKeyInProduction: options.requireConfigKeyInProduction,
   });
   let settings: GatewaySettings = { ...DEFAULT_GATEWAY_SETTINGS };
+  let adminKeyState: PersistedGatewayAdminKeyState = createEmptyAdminKeyState();
   const serversMap = new Map<WorkerId, WorkerNodeConfig>();
   const runtimeMap = new Map<WorkerId, WorkerNodeRuntime>();
   const keyCache = new Map<WorkerId, string>();
@@ -212,6 +227,7 @@ export function createGatewayStore(options: GatewayStoreOptions = {}) {
         updatedAt: nowFn(),
         settings,
         servers: WORKER_SLOTS.map((slot) => serversMap.get(slotToWorkerId(slot)) || makeDefaultNode(slot)),
+        adminKey: adminKeyState,
       };
       const tmpPath = `${configFilePath}.${process.pid}.${nowFn()}.tmp`;
       fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), { mode: 0o600 });
@@ -269,6 +285,9 @@ export function createGatewayStore(options: GatewayStoreOptions = {}) {
         const parsed = JSON.parse(raw) as Partial<PersistedGatewayConfig>;
         if (parsed.settings) {
           settings = sanitizeGatewaySettings(parsed.settings, settings);
+        }
+        if (parsed.adminKey) {
+          adminKeyState = sanitizeAdminKeyState(parsed.adminKey, nowFn());
         }
         if (Array.isArray(parsed.servers)) {
           for (const item of parsed.servers) {
@@ -885,6 +904,7 @@ export function createGatewayStore(options: GatewayStoreOptions = {}) {
       version: 1,
       exportedAt: nowFn(),
       settings,
+      adminKey: sanitizeAdminKeyState(adminKeyState, nowFn()),
       servers: WORKER_SLOTS.map((slot) => {
         const id = slotToWorkerId(slot);
         const cfg = serversMap.get(id) || makeDefaultNode(slot);
@@ -910,6 +930,7 @@ export function createGatewayStore(options: GatewayStoreOptions = {}) {
     const parsed = decryptGatewayBundle<{
       version?: number;
       settings?: Partial<GatewaySettings>;
+      adminKey?: PersistedGatewayAdminKeyState;
       servers?: Array<{
         slot?: number;
         id?: string;
@@ -928,6 +949,10 @@ export function createGatewayStore(options: GatewayStoreOptions = {}) {
 
     if (parsed.settings) {
       settings = sanitizeGatewaySettings(parsed.settings, settings);
+    }
+
+    if (parsed.adminKey) {
+      adminKeyState = sanitizeAdminKeyState(parsed.adminKey, nowFn());
     }
 
     for (const item of parsed.servers) {
@@ -974,6 +999,81 @@ export function createGatewayStore(options: GatewayStoreOptions = {}) {
     };
   }
 
+  function getEnvAdminKey(): string {
+    return (env.GATEWAY_ADMIN_KEY || '').trim();
+  }
+
+  function isAdminKeyConfigured(): boolean {
+    return isAdminKeyConfiguredInState({
+      state: adminKeyState,
+      envAdminKey: getEnvAdminKey(),
+      now: nowFn(),
+    });
+  }
+
+  function verifyAdminKey(provided: string): GatewayAdminKeyVerifyResult {
+    return verifyAdminKeyAgainstState({
+      provided,
+      envAdminKey: getEnvAdminKey(),
+      state: adminKeyState,
+      now: nowFn(),
+    });
+  }
+
+  function getAdminKeyStatus(authMethodUsed?: AdminKeyAuthMethod): GatewayAdminKeyPublicStatus {
+    return computeGatewayAdminKeyStatus({
+      state: adminKeyState,
+      envAdminKey: getEnvAdminKey(),
+      now: nowFn(),
+      authMethodUsed,
+    });
+  }
+
+  function bootstrapAdminKey() {
+    const res = bootstrapAdminKeyInState({
+      state: adminKeyState,
+      envAdminKey: getEnvAdminKey(),
+      now: nowFn(),
+    });
+    adminKeyState = res.nextState;
+    persistConfig();
+    return {
+      plaintextKey: res.plaintextKey,
+      keyId: res.keyId,
+      createdAt: res.createdAt,
+      status: getAdminKeyStatus('primary_verifier'),
+    };
+  }
+
+  function rotateAdminKey(graceWindowMs?: number) {
+    const res = rotateAdminKeyInState({
+      state: adminKeyState,
+      envAdminKey: getEnvAdminKey(),
+      now: nowFn(),
+      graceWindowMs,
+    });
+    adminKeyState = res.nextState;
+    persistConfig();
+    return {
+      plaintextKey: res.plaintextKey,
+      keyId: res.keyId,
+      createdAt: res.createdAt,
+      rotatedAt: res.rotatedAt,
+      previousKeyGraceUntil: res.previousKeyGraceUntil,
+      status: getAdminKeyStatus('primary_verifier'),
+    };
+  }
+
+  function revokePreviousAdminKey(authMethodUsed?: AdminKeyAuthMethod): GatewayAdminKeyPublicStatus {
+    adminKeyState = revokePreviousAdminKeyInState({
+      state: adminKeyState,
+      envAdminKey: getEnvAdminKey(),
+      authMethodUsed,
+    });
+    persistConfig();
+    return getAdminKeyStatus(authMethodUsed);
+  }
+
   return {
     getPublicServers,
     getPublicServer: (id: WorkerId) => toPublicView(id),
@@ -990,6 +1090,12 @@ export function createGatewayStore(options: GatewayStoreOptions = {}) {
     recordProxyFailure,
     exportEncryptedSyncBundle,
     importEncryptedSyncBundle,
+    isAdminKeyConfigured,
+    verifyAdminKey,
+    getAdminKeyStatus,
+    bootstrapAdminKey,
+    rotateAdminKey,
+    revokePreviousAdminKey,
     nowFn,
     meta: {
       instanceId,

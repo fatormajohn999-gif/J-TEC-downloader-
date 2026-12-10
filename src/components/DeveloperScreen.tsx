@@ -35,11 +35,14 @@ import {
   GatewayRoutingStrategy,
   GatewaySummaryData,
   GatewayWorkerView,
+  GatewayAdminKeyStatus,
+  GatewayAdminKeyGeneratedResult,
   ServerHealthProbe,
   SpeedTestResult,
   WorkerId,
 } from '../types';
 import {
+  bootstrapGatewayAdminKey,
   checkServerHealth,
   cleanBackendUrl,
   fetchGatewayAdminOverview,
@@ -50,6 +53,8 @@ import {
   performServerSpeedTest,
   resolveAuthoritativeServerConfig,
   ResolvedAuthoritativeServerConfig,
+  revokePreviousGatewayAdminKey,
+  rotateGatewayAdminKey,
   saveGatewayClusterSettings,
   saveGatewayWorkerConfig,
   setStickyActiveServer,
@@ -211,6 +216,14 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
 
   // Gateway Control Center State (gatewayAdminKey kept strictly in memory)
   const [gatewayAdminKey, setGatewayAdminKey] = useState<string>('');
+  const [previousGatewayAdminKey, setPreviousGatewayAdminKey] = useState<string>('');
+  const [adminKeyStatus, setAdminKeyStatus] = useState<GatewayAdminKeyStatus | null>(null);
+  const [adminKeyBusy, setAdminKeyBusy] = useState<boolean>(false);
+  const [adminKeyFeedback, setAdminKeyFeedback] = useState<string>('');
+  const [adminKeyError, setAdminKeyError] = useState<string>('');
+  const [generatedAdminKeyReveal, setGeneratedAdminKeyReveal] =
+    useState<GatewayAdminKeyGeneratedResult | null>(null);
+  const [copiedGeneratedAdminKey, setCopiedGeneratedAdminKey] = useState<boolean>(false);
   const [gatewaySupported, setGatewaySupported] = useState<boolean>(false);
   const [gatewayClusterError, setGatewayClusterError] = useState<string>('');
   const [activeGatewayLabel, setActiveGatewayLabel] = useState<'Gateway A' | 'Gateway B'>('Gateway A');
@@ -348,6 +361,7 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
         setGatewaySupported(true);
         setGatewayClusterError('');
         setGatewaySummary(overview.summary);
+        setAdminKeyStatus(overview.adminKeyStatus ?? null);
         syncWorkersIntoState(overview.servers);
         setGatewaySettings(overview.settings);
         setActiveGatewayLabel(overview.activeGatewayRole === 'backup' ? 'Gateway B' : 'Gateway A');
@@ -364,6 +378,7 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
         setGatewaySupported(false);
         setGatewayClusterError(msg);
         setGatewaySummary(null);
+        setAdminKeyStatus(null);
         setGatewayWorkers([]);
         setGatewayPersistenceInfo(null);
       }
@@ -718,6 +733,10 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
     setActiveSessions([]);
     setChallengeId('');
     setAuthError('');
+    setGeneratedAdminKeyReveal(null);
+    setGatewayAdminKey('');
+    setPreviousGatewayAdminKey('');
+    setAdminKeyStatus(null);
     setAuthPhase('login');
   };
 
@@ -914,6 +933,83 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
     }
   };
 
+  const handleGenerateInitialAdminKey = async () => {
+    setAdminKeyBusy(true);
+    setAdminKeyError('');
+    setAdminKeyFeedback('');
+    try {
+      const snapshot = buildCurrentSettingsSnapshot();
+      const res = await bootstrapGatewayAdminKey(snapshot);
+      setGeneratedAdminKeyReveal(res);
+      setCopiedGeneratedAdminKey(false);
+      setAdminKeyStatus(res.status);
+      setGatewayAdminKey(res.adminKey);
+      setActiveGatewayLabel(res.activeGatewayRole === 'backup' ? 'Gateway B' : 'Gateway A');
+      setAdminKeyFeedback(
+        '256-bit Gateway Admin Key generated and verifier saved on the gateway. Copy it now — it is displayed only once.'
+      );
+      await loadGatewayOverview(res.adminKey);
+    } catch (err: unknown) {
+      setAdminKeyError(
+        err instanceof Error ? err.message : 'Could not generate Gateway Admin Key.'
+      );
+    } finally {
+      setAdminKeyBusy(false);
+    }
+  };
+
+  const handleRotateAdminKey = async () => {
+    setAdminKeyBusy(true);
+    setAdminKeyError('');
+    setAdminKeyFeedback('');
+    const currentKeySnapshot = gatewayAdminKey.trim();
+    try {
+      const snapshot = buildCurrentSettingsSnapshot();
+      const res = await rotateGatewayAdminKey(snapshot, {
+        gatewayAdminKey: currentKeySnapshot || undefined,
+      });
+      if (currentKeySnapshot && currentKeySnapshot !== res.adminKey) {
+        setPreviousGatewayAdminKey(currentKeySnapshot);
+      }
+      setGeneratedAdminKeyReveal(res);
+      setCopiedGeneratedAdminKey(false);
+      setAdminKeyStatus(res.status);
+      setGatewayAdminKey(res.adminKey);
+      setActiveGatewayLabel(res.activeGatewayRole === 'backup' ? 'Gateway B' : 'Gateway A');
+      setAdminKeyFeedback(
+        'Gateway Admin Key rotated with a 24-hour grace period for your previous key. Copy the new key and update GATEWAY_ADMIN_KEY in your gateway environment variables.'
+      );
+      await loadGatewayOverview(res.adminKey);
+    } catch (err: unknown) {
+      setAdminKeyError(
+        err instanceof Error ? err.message : 'Could not rotate Gateway Admin Key.'
+      );
+    } finally {
+      setAdminKeyBusy(false);
+    }
+  };
+
+  const handleRevokePreviousAdminKey = async () => {
+    setAdminKeyBusy(true);
+    setAdminKeyError('');
+    setAdminKeyFeedback('');
+    try {
+      const snapshot = buildCurrentSettingsSnapshot();
+      const res = await revokePreviousGatewayAdminKey(snapshot, {
+        gatewayAdminKey: gatewayAdminKey.trim() || undefined,
+      });
+      setPreviousGatewayAdminKey('');
+      setAdminKeyStatus(res.status);
+      setAdminKeyFeedback('Previous Gateway Admin Key revoked. Only the active key is accepted now.');
+    } catch (err: unknown) {
+      setAdminKeyError(
+        err instanceof Error ? err.message : 'Could not revoke previous Gateway Admin Key.'
+      );
+    } finally {
+      setAdminKeyBusy(false);
+    }
+  };
+
   const handleSyncGateways = async () => {
     setSyncingGateways(true);
     setGatewaySettingsToast('');
@@ -922,6 +1018,7 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
       const sourceRole = activeGatewayLabel === 'Gateway B' ? 'backup' : 'primary';
       const res = await syncGatewayConfigBundle(snapshot, {
         gatewayAdminKey: gatewayAdminKey.trim() || undefined,
+        previousGatewayAdminKey: previousGatewayAdminKey.trim() || undefined,
         sourceRole,
       });
       setGatewaySettingsToast(res.message);
@@ -2432,6 +2529,29 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
                       Connect
                     </button>
                   </div>
+                  {(serverProbes?.primary?.adminKeyConfigured === false ||
+                    serverProbes?.backup?.adminKeyConfigured === false) && (
+                    <div className="pt-2 border-t border-white/[0.06] space-y-2">
+                      <p className="text-[11px] text-amber-200/90 leading-relaxed">
+                        No Gateway Admin Key is configured on the connected gateway yet. You can generate a 256-bit key now (stores only a salted verifier on the gateway).
+                      </p>
+                      <button
+                        type="button"
+                        onClick={handleGenerateInitialAdminKey}
+                        disabled={adminKeyBusy}
+                        className="vis-btn-secondary w-full min-h-[42px] rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50"
+                      >
+                        {adminKeyBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                        <KeyRound className="w-3.5 h-3.5" />
+                        <span>Generate 256-bit Gateway Admin Key</span>
+                      </button>
+                      {adminKeyError && (
+                        <div className="p-2 rounded-xl bg-red-500/10 text-red-300 text-[11px]">
+                          {adminKeyError}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               ) : (
                 <div className="space-y-4">
@@ -2931,6 +3051,173 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
 
               {/* Client Gateway Connection */}
               {renderClientGatewayCard()}
+
+              {/* Gateway Admin Key Generation & Zero-Lockout Rotation */}
+              <div className="rounded-2xl bg-[#161618] border border-white/[0.08] p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2 pb-2 border-b border-white/[0.06]">
+                  <div className="flex items-center gap-2">
+                    <KeyRound className="w-4 h-4 text-accent" />
+                    <h3 className="text-sm font-bold text-white">Gateway Admin Key (256-bit)</h3>
+                  </div>
+                  <span
+                    className={`text-[10px] px-2 py-0.5 rounded-lg border font-semibold ${
+                      adminKeyStatus?.configured
+                        ? adminKeyStatus.envNeedsUpdate
+                          ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                          : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                        : serverProbes?.primary?.adminKeyConfigured
+                        ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                        : 'bg-white/[0.06] text-neutral-400 border-white/[0.1]'
+                    }`}
+                  >
+                    {adminKeyStatus?.configured
+                      ? adminKeyStatus.envNeedsUpdate
+                        ? 'Env Sync Needed'
+                        : 'Active & Synced'
+                      : serverProbes?.primary?.adminKeyConfigured
+                      ? 'Configured'
+                      : 'Not Set'}
+                  </span>
+                </div>
+
+                <p className="text-xs text-neutral-400 leading-relaxed">
+                  Keys are generated using Node.js <code className="text-neutral-200">crypto.randomBytes(32)</code>{' '}
+                  and only a salted cryptographic verifier is saved on the gateway. Ordinary dashboard unlock and server URL testing never require this key. Configure the exact same generated key as{' '}
+                  <code className="text-neutral-200">GATEWAY_ADMIN_KEY</code> in the environment variables of Gateway A and Gateway B.
+                </p>
+
+                {adminKeyStatus?.configured && (
+                  <div className="p-3 rounded-xl bg-black/60 border border-white/[0.06] space-y-1.5 text-[11px] text-neutral-300">
+                    <div className="flex items-center justify-between">
+                      <span className="text-neutral-500">Active Key ID</span>
+                      <span className="font-mono text-white">{adminKeyStatus.activeKeyId || 'env-key'}</span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-neutral-500">Env (GATEWAY_ADMIN_KEY)</span>
+                      <span className={adminKeyStatus.envMatchesPrimary ? 'text-emerald-400' : 'text-amber-300'}>
+                        {adminKeyStatus.envMatchesPrimary
+                          ? 'Matches Active Key'
+                          : adminKeyStatus.envConfigured
+                          ? 'Outdated — Update Env Var'
+                          : 'Not Set in Env'}
+                      </span>
+                    </div>
+                    {adminKeyStatus.previousKeyGraceActive && adminKeyStatus.previousKeyExpiresAt && (
+                      <div className="flex items-center justify-between text-amber-300 pt-1 border-t border-white/[0.05]">
+                        <span>Previous Key Grace Window</span>
+                        <span className="tabular-nums">
+                          Until {formatClock(adminKeyStatus.previousKeyExpiresAt)}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {generatedAdminKeyReveal && (
+                  <div className="p-3.5 rounded-xl bg-black border border-amber-500/40 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-bold text-amber-300">
+                        Generated 256-bit Admin Key (Shown Once)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await navigator.clipboard.writeText(generatedAdminKeyReveal.adminKey);
+                          setCopiedGeneratedAdminKey(true);
+                          setTimeout(() => setCopiedGeneratedAdminKey(false), 2000);
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-accent/20 text-accent text-xs font-semibold flex items-center gap-1"
+                      >
+                        <Copy className="w-3.5 h-3.5" />
+                        <span>{copiedGeneratedAdminKey ? 'Copied' : 'Copy'}</span>
+                      </button>
+                    </div>
+                    <div className="p-2.5 rounded-lg bg-white/[0.04] border border-white/[0.08] font-mono text-[11px] text-white break-all select-all">
+                      {generatedAdminKeyReveal.adminKey}
+                    </div>
+                    <p className="text-[11px] text-neutral-300 leading-relaxed">
+                      Save this key now — it will never be shown again. Set{' '}
+                      <code className="text-amber-200">GATEWAY_ADMIN_KEY</code> to this exact value in your Gateway A &amp; Gateway B environment variables before dismissing.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setGeneratedAdminKeyReveal(null);
+                        setCopiedGeneratedAdminKey(false);
+                      }}
+                      className="vis-btn-secondary w-full min-h-[38px] rounded-xl text-xs font-semibold"
+                    >
+                      I Saved GATEWAY_ADMIN_KEY — Hide Key
+                    </button>
+                  </div>
+                )}
+
+                {adminKeyFeedback && (
+                  <div className="p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-200">
+                    {adminKeyFeedback}
+                  </div>
+                )}
+
+                {adminKeyError && (
+                  <div className="p-2.5 rounded-xl bg-red-500/10 border border-red-500/25 text-xs text-red-200">
+                    {adminKeyError}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {!gatewaySupported || !adminKeyStatus?.configured ? (
+                    <button
+                      type="button"
+                      onClick={handleGenerateInitialAdminKey}
+                      disabled={adminKeyBusy}
+                      className="vis-btn flex-1 min-h-[44px] px-4 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50"
+                    >
+                      {adminKeyBusy ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <KeyRound className="w-3.5 h-3.5" />
+                      )}
+                      <span>Generate 256-bit Admin Key</span>
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={handleRotateAdminKey}
+                        disabled={adminKeyBusy}
+                        className="vis-btn flex-1 min-h-[44px] px-4 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50"
+                      >
+                        {adminKeyBusy ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <RefreshCw className="w-3.5 h-3.5" />
+                        )}
+                        <span>Rotate Key (Zero-Lockout)</span>
+                      </button>
+                      {adminKeyStatus.previousKeyGraceActive && (
+                        <button
+                          type="button"
+                          onClick={handleRevokePreviousAdminKey}
+                          disabled={
+                            adminKeyBusy ||
+                            adminKeyStatus.authMethodUsed === 'previous_verifier' ||
+                            adminKeyStatus.authMethodUsed === 'superseded_env'
+                          }
+                          title={
+                            adminKeyStatus.authMethodUsed === 'previous_verifier' ||
+                            adminKeyStatus.authMethodUsed === 'superseded_env'
+                              ? 'Switch to your new key first before revoking the previous key'
+                              : 'Revoke previous key grace window'
+                          }
+                          className="vis-btn-secondary px-3.5 min-h-[44px] rounded-xl text-xs font-semibold text-red-300 disabled:opacity-50"
+                        >
+                          Revoke Old Key
+                        </button>
+                      )}
+                    </>
+                  )}
+                </div>
+              </div>
 
               {/* Maintenance Actions */}
               <div className="rounded-2xl bg-[#161618] border border-white/[0.08] p-4 space-y-3">

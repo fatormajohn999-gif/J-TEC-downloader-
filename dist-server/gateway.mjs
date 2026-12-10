@@ -2,7 +2,7 @@
 import "dotenv/config";
 import express3 from "express";
 import http3 from "node:http";
-import crypto3 from "node:crypto";
+import crypto4 from "node:crypto";
 import cors from "cors";
 import path3 from "node:path";
 import fs3 from "node:fs";
@@ -531,13 +531,22 @@ function createDevAuthController(options = {}) {
     });
     return { sessionToken, session: record };
   }
-  function verifyGatewayAdminKey(req) {
-    const configuredAdminKey = (env.GATEWAY_ADMIN_KEY || "").trim();
-    if (!configuredAdminKey) return false;
+  function resolveGatewayAdminKey(req) {
     const raw = req.headers["x-gateway-admin-key"];
     const provided = typeof raw === "string" ? raw.trim() : "";
-    if (!provided) return false;
-    return timingSafeEqualStr(provided, configuredAdminKey);
+    if (!provided) return { valid: false };
+    if (options.gateway) {
+      return options.gateway.store.verifyAdminKey(provided);
+    }
+    const configuredAdminKey = (env.GATEWAY_ADMIN_KEY || "").trim();
+    if (!configuredAdminKey) return { valid: false };
+    if (timingSafeEqualStr(provided, configuredAdminKey)) {
+      return { valid: true, method: "env" };
+    }
+    return { valid: false };
+  }
+  function verifyGatewayAdminKey(req) {
+    return resolveGatewayAdminKey(req).valid;
   }
   function requireOwnerSession(req, res, next) {
     const active = resolveActiveSession(req);
@@ -554,9 +563,12 @@ function createDevAuthController(options = {}) {
     const active = resolveActiveSession(req);
     if (active) {
       req.devSession = active.record;
+      req.gatewayAuthMethod = "owner_session";
       return next();
     }
-    if (verifyGatewayAdminKey(req)) {
+    const keyRes = resolveGatewayAdminKey(req);
+    if (keyRes.valid) {
+      req.gatewayAuthMethod = keyRes.method;
       return next();
     }
     return res.status(401).json({
@@ -1211,6 +1223,248 @@ function normalizeAndValidateWorkerUrl(rawUrl, options = {}) {
   return `${parsed.origin}${cleanPath}`;
 }
 
+// server/gateway/adminKey.ts
+import crypto3 from "node:crypto";
+var DEFAULT_ADMIN_KEY_GRACE_MS = 24 * 60 * 60 * 1e3;
+function createEmptyAdminKeyState() {
+  return {
+    version: 1,
+    primaryVerifier: null,
+    previousVerifier: null,
+    rotatedAt: null,
+    revokedEnvDigests: []
+  };
+}
+function generateGatewayAdminKeyMaterial() {
+  return crypto3.randomBytes(32).toString("hex");
+}
+function deriveAdminKeyId(plaintextKey) {
+  const digest = crypto3.createHash("sha256").update(`omnidrop-gw-admin-id:${plaintextKey.trim()}`, "utf8").digest("hex").slice(0, 8);
+  return `k_${digest}`;
+}
+function digestEnvAdminKey(plaintextKey) {
+  return crypto3.createHash("sha256").update(`omnidrop-gw-env:${plaintextKey.trim()}`, "utf8").digest("hex");
+}
+function hashGatewayAdminKeyVerifier(plaintextKey) {
+  const clean = plaintextKey.trim();
+  if (!clean) {
+    throw new Error("Cannot hash an empty Gateway Admin Key.");
+  }
+  const salt = crypto3.randomBytes(16);
+  const derived = crypto3.scryptSync(clean, salt, 64, { N: 16384, r: 8, p: 1 });
+  return `scrypt$${salt.toString("hex")}$${derived.toString("hex")}`;
+}
+function verifyGatewayAdminKeyVerifier(plaintextKey, encodedHash) {
+  const cleanKey = (plaintextKey || "").trim();
+  const cleanHash = (encodedHash || "").trim();
+  if (!cleanKey || !cleanHash) return false;
+  const parts = cleanHash.split("$");
+  if (parts.length !== 3 || parts[0] !== "scrypt") return false;
+  try {
+    const salt = Buffer.from(parts[1], "hex");
+    const expected = Buffer.from(parts[2], "hex");
+    if (salt.length < 8 || expected.length !== 64) return false;
+    const derived = crypto3.scryptSync(cleanKey, salt, 64, { N: 16384, r: 8, p: 1 });
+    return crypto3.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+function sanitizeVerifier(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw;
+  const keyId = typeof obj.keyId === "string" && obj.keyId.trim() ? obj.keyId.trim().slice(0, 24) : "";
+  const verifierHash = typeof obj.verifierHash === "string" && obj.verifierHash.trim().startsWith("scrypt$") ? obj.verifierHash.trim() : "";
+  const createdAt = typeof obj.createdAt === "number" && Number.isFinite(obj.createdAt) ? obj.createdAt : Date.now();
+  const expiresAt = typeof obj.expiresAt === "number" && Number.isFinite(obj.expiresAt) ? obj.expiresAt : null;
+  if (!keyId || !verifierHash) return null;
+  return { keyId, verifierHash, createdAt, expiresAt };
+}
+function sanitizeAdminKeyState(raw, nowMs = Date.now()) {
+  if (!raw || typeof raw !== "object") {
+    return createEmptyAdminKeyState();
+  }
+  const obj = raw;
+  const primaryVerifier = sanitizeVerifier(obj.primaryVerifier);
+  let previousVerifier = sanitizeVerifier(obj.previousVerifier);
+  if (previousVerifier && previousVerifier.expiresAt !== null && nowMs > previousVerifier.expiresAt) {
+    previousVerifier = null;
+  }
+  const rotatedAt = typeof obj.rotatedAt === "number" && Number.isFinite(obj.rotatedAt) ? obj.rotatedAt : null;
+  const revokedEnvDigests = Array.isArray(obj.revokedEnvDigests) ? obj.revokedEnvDigests.filter((d) => typeof d === "string" && /^[0-9a-f]{64}$/i.test(d)).slice(-16) : [];
+  return {
+    version: 1,
+    primaryVerifier,
+    previousVerifier,
+    rotatedAt,
+    revokedEnvDigests
+  };
+}
+function isEnvKeyActive(envAdminKey, state) {
+  const clean = envAdminKey.trim();
+  if (!clean) return false;
+  const digest = digestEnvAdminKey(clean);
+  return !state.revokedEnvDigests.includes(digest);
+}
+function isAdminKeyConfiguredInState(options) {
+  const { state, envAdminKey, now } = options;
+  if (state.primaryVerifier) return true;
+  if (isEnvKeyActive(envAdminKey, state)) return true;
+  if (state.previousVerifier && (state.previousVerifier.expiresAt === null || now <= state.previousVerifier.expiresAt)) {
+    return true;
+  }
+  return false;
+}
+function verifyAdminKeyAgainstState(options) {
+  const provided = (options.provided || "").trim();
+  if (!provided) return { valid: false };
+  const { state, envAdminKey, now } = options;
+  const cleanEnv = (envAdminKey || "").trim();
+  if (state.primaryVerifier && verifyGatewayAdminKeyVerifier(provided, state.primaryVerifier.verifierHash)) {
+    return {
+      valid: true,
+      method: "primary_verifier",
+      keyId: state.primaryVerifier.keyId
+    };
+  }
+  if (isEnvKeyActive(cleanEnv, state) && timingSafeMatch(provided, cleanEnv)) {
+    const isSuperseded = Boolean(state.primaryVerifier) && !verifyGatewayAdminKeyVerifier(cleanEnv, state.primaryVerifier.verifierHash);
+    return {
+      valid: true,
+      method: isSuperseded ? "superseded_env" : "env",
+      keyId: deriveAdminKeyId(cleanEnv)
+    };
+  }
+  if (state.previousVerifier && (state.previousVerifier.expiresAt === null || now <= state.previousVerifier.expiresAt) && verifyGatewayAdminKeyVerifier(provided, state.previousVerifier.verifierHash)) {
+    return {
+      valid: true,
+      method: "previous_verifier",
+      keyId: state.previousVerifier.keyId
+    };
+  }
+  return { valid: false };
+}
+function computeGatewayAdminKeyStatus(options) {
+  const { state, now, authMethodUsed } = options;
+  const cleanEnv = (options.envAdminKey || "").trim();
+  const envConfigured = isEnvKeyActive(cleanEnv, state);
+  const verifierConfigured = Boolean(state.primaryVerifier);
+  const configured = isAdminKeyConfiguredInState({ state, envAdminKey: cleanEnv, now });
+  const previousGraceValid = Boolean(
+    state.previousVerifier && (state.previousVerifier.expiresAt === null || now <= state.previousVerifier.expiresAt)
+  );
+  let envMatchesPrimary = false;
+  if (verifierConfigured && cleanEnv) {
+    envMatchesPrimary = verifyGatewayAdminKeyVerifier(cleanEnv, state.primaryVerifier.verifierHash);
+  } else if (!verifierConfigured && envConfigured) {
+    envMatchesPrimary = true;
+  }
+  const envNeedsUpdate = verifierConfigured && !envMatchesPrimary;
+  const activeKeyId = state.primaryVerifier ? state.primaryVerifier.keyId : envConfigured ? deriveAdminKeyId(cleanEnv) : null;
+  return {
+    configured,
+    envConfigured,
+    verifierConfigured,
+    envMatchesPrimary,
+    envNeedsUpdate,
+    activeKeyId,
+    createdAt: state.primaryVerifier?.createdAt ?? null,
+    rotatedAt: state.rotatedAt,
+    previousKeyGraceActive: previousGraceValid,
+    previousKeyExpiresAt: previousGraceValid ? state.previousVerifier?.expiresAt ?? null : null,
+    authMethodUsed
+  };
+}
+function bootstrapAdminKeyInState(options) {
+  const { state, envAdminKey, now } = options;
+  if (isAdminKeyConfiguredInState({ state, envAdminKey, now })) {
+    throw new Error("Gateway Admin Key is already configured. Use authenticated rotation instead.");
+  }
+  const plaintextKey = generateGatewayAdminKeyMaterial();
+  const keyId = deriveAdminKeyId(plaintextKey);
+  const verifierHash = hashGatewayAdminKeyVerifier(plaintextKey);
+  const nextState = {
+    version: 1,
+    primaryVerifier: {
+      keyId,
+      verifierHash,
+      createdAt: now,
+      expiresAt: null
+    },
+    previousVerifier: null,
+    rotatedAt: null,
+    revokedEnvDigests: [...state.revokedEnvDigests]
+  };
+  return { plaintextKey, keyId, createdAt: now, nextState };
+}
+function rotateAdminKeyInState(options) {
+  const { state, envAdminKey, now, graceWindowMs = DEFAULT_ADMIN_KEY_GRACE_MS } = options;
+  const cleanEnv = (envAdminKey || "").trim();
+  const graceUntil = now + Math.max(6e4, graceWindowMs);
+  let nextPrevious = null;
+  if (state.primaryVerifier) {
+    nextPrevious = {
+      keyId: state.primaryVerifier.keyId,
+      verifierHash: state.primaryVerifier.verifierHash,
+      createdAt: state.primaryVerifier.createdAt,
+      expiresAt: graceUntil
+    };
+  } else if (isEnvKeyActive(cleanEnv, state)) {
+    nextPrevious = {
+      keyId: deriveAdminKeyId(cleanEnv),
+      verifierHash: hashGatewayAdminKeyVerifier(cleanEnv),
+      createdAt: now,
+      expiresAt: graceUntil
+    };
+  }
+  const plaintextKey = generateGatewayAdminKeyMaterial();
+  const keyId = deriveAdminKeyId(plaintextKey);
+  const verifierHash = hashGatewayAdminKeyVerifier(plaintextKey);
+  const nextState = {
+    version: 1,
+    primaryVerifier: {
+      keyId,
+      verifierHash,
+      createdAt: now,
+      expiresAt: null
+    },
+    previousVerifier: nextPrevious,
+    rotatedAt: now,
+    revokedEnvDigests: [...state.revokedEnvDigests]
+  };
+  return {
+    plaintextKey,
+    keyId,
+    createdAt: now,
+    rotatedAt: now,
+    previousKeyGraceUntil: nextPrevious ? graceUntil : null,
+    nextState
+  };
+}
+function revokePreviousAdminKeyInState(options) {
+  const { state, envAdminKey, authMethodUsed } = options;
+  if (authMethodUsed === "previous_verifier" || authMethodUsed === "superseded_env") {
+    throw new Error(
+      "Authenticate with your newly generated Gateway Admin Key before revoking the previous key so you do not lock yourself out."
+    );
+  }
+  const revoked = [...state.revokedEnvDigests];
+  const cleanEnv = (envAdminKey || "").trim();
+  if (cleanEnv && state.primaryVerifier && !verifyGatewayAdminKeyVerifier(cleanEnv, state.primaryVerifier.verifierHash)) {
+    const digest = digestEnvAdminKey(cleanEnv);
+    if (!revoked.includes(digest)) {
+      revoked.push(digest);
+    }
+  }
+  return {
+    version: 1,
+    primaryVerifier: state.primaryVerifier,
+    previousVerifier: null,
+    rotatedAt: state.rotatedAt,
+    revokedEnvDigests: revoked.slice(-16)
+  };
+}
+
 // server/gateway/store.ts
 var DEFAULT_GATEWAY_SETTINGS = {
   healthCheckIntervalMs: 3e4,
@@ -1303,6 +1557,7 @@ function createGatewayStore(options = {}) {
     requireConfigKeyInProduction: options.requireConfigKeyInProduction
   });
   let settings = { ...DEFAULT_GATEWAY_SETTINGS };
+  let adminKeyState = createEmptyAdminKeyState();
   const serversMap = /* @__PURE__ */ new Map();
   const runtimeMap = /* @__PURE__ */ new Map();
   const keyCache = /* @__PURE__ */ new Map();
@@ -1344,7 +1599,8 @@ function createGatewayStore(options = {}) {
         version: 1,
         updatedAt: nowFn(),
         settings,
-        servers: WORKER_SLOTS.map((slot) => serversMap.get(slotToWorkerId(slot)) || makeDefaultNode(slot))
+        servers: WORKER_SLOTS.map((slot) => serversMap.get(slotToWorkerId(slot)) || makeDefaultNode(slot)),
+        adminKey: adminKeyState
       };
       const tmpPath = `${configFilePath}.${process.pid}.${nowFn()}.tmp`;
       fs2.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), { mode: 384 });
@@ -1381,6 +1637,9 @@ function createGatewayStore(options = {}) {
         const parsed = JSON.parse(raw);
         if (parsed.settings) {
           settings = sanitizeGatewaySettings(parsed.settings, settings);
+        }
+        if (parsed.adminKey) {
+          adminKeyState = sanitizeAdminKeyState(parsed.adminKey, nowFn());
         }
         if (Array.isArray(parsed.servers)) {
           for (const item of parsed.servers) {
@@ -1871,6 +2130,7 @@ function createGatewayStore(options = {}) {
       version: 1,
       exportedAt: nowFn(),
       settings,
+      adminKey: sanitizeAdminKeyState(adminKeyState, nowFn()),
       servers: WORKER_SLOTS.map((slot) => {
         const id = slotToWorkerId(slot);
         const cfg = serversMap.get(id) || makeDefaultNode(slot);
@@ -1895,6 +2155,9 @@ function createGatewayStore(options = {}) {
     }
     if (parsed.settings) {
       settings = sanitizeGatewaySettings(parsed.settings, settings);
+    }
+    if (parsed.adminKey) {
+      adminKeyState = sanitizeAdminKeyState(parsed.adminKey, nowFn());
     }
     for (const item of parsed.servers) {
       if (!item || !isValidWorkerId(String(item.id || ""))) continue;
@@ -1926,6 +2189,74 @@ function createGatewayStore(options = {}) {
       settings: getPublicSettings()
     };
   }
+  function getEnvAdminKey() {
+    return (env.GATEWAY_ADMIN_KEY || "").trim();
+  }
+  function isAdminKeyConfigured() {
+    return isAdminKeyConfiguredInState({
+      state: adminKeyState,
+      envAdminKey: getEnvAdminKey(),
+      now: nowFn()
+    });
+  }
+  function verifyAdminKey(provided) {
+    return verifyAdminKeyAgainstState({
+      provided,
+      envAdminKey: getEnvAdminKey(),
+      state: adminKeyState,
+      now: nowFn()
+    });
+  }
+  function getAdminKeyStatus(authMethodUsed) {
+    return computeGatewayAdminKeyStatus({
+      state: adminKeyState,
+      envAdminKey: getEnvAdminKey(),
+      now: nowFn(),
+      authMethodUsed
+    });
+  }
+  function bootstrapAdminKey() {
+    const res = bootstrapAdminKeyInState({
+      state: adminKeyState,
+      envAdminKey: getEnvAdminKey(),
+      now: nowFn()
+    });
+    adminKeyState = res.nextState;
+    persistConfig();
+    return {
+      plaintextKey: res.plaintextKey,
+      keyId: res.keyId,
+      createdAt: res.createdAt,
+      status: getAdminKeyStatus("primary_verifier")
+    };
+  }
+  function rotateAdminKey(graceWindowMs) {
+    const res = rotateAdminKeyInState({
+      state: adminKeyState,
+      envAdminKey: getEnvAdminKey(),
+      now: nowFn(),
+      graceWindowMs
+    });
+    adminKeyState = res.nextState;
+    persistConfig();
+    return {
+      plaintextKey: res.plaintextKey,
+      keyId: res.keyId,
+      createdAt: res.createdAt,
+      rotatedAt: res.rotatedAt,
+      previousKeyGraceUntil: res.previousKeyGraceUntil,
+      status: getAdminKeyStatus("primary_verifier")
+    };
+  }
+  function revokePreviousAdminKey(authMethodUsed) {
+    adminKeyState = revokePreviousAdminKeyInState({
+      state: adminKeyState,
+      envAdminKey: getEnvAdminKey(),
+      authMethodUsed
+    });
+    persistConfig();
+    return getAdminKeyStatus(authMethodUsed);
+  }
   return {
     getPublicServers,
     getPublicServer: (id) => toPublicView(id),
@@ -1942,6 +2273,12 @@ function createGatewayStore(options = {}) {
     recordProxyFailure,
     exportEncryptedSyncBundle,
     importEncryptedSyncBundle,
+    isAdminKeyConfigured,
+    verifyAdminKey,
+    getAdminKeyStatus,
+    bootstrapAdminKey,
+    rotateAdminKey,
+    revokePreviousAdminKey,
     nowFn,
     meta: {
       instanceId,
@@ -2658,7 +2995,15 @@ function createGatewayProxy(store) {
 // server/gateway/adminRouter.ts
 import express2 from "express";
 function createGatewayAdminRouter(options) {
-  const { store, health, corsMiddleware, requireGatewayAccess, rateLimiter, onSettingsUpdated } = options;
+  const {
+    store,
+    health,
+    corsMiddleware,
+    requireGatewayAccess,
+    verifyClientApiKey,
+    rateLimiter,
+    onSettingsUpdated
+  } = options;
   const router = express2.Router();
   router.use(corsMiddleware);
   router.use((_req, res, next) => {
@@ -2669,12 +3014,78 @@ function createGatewayAdminRouter(options) {
   if (rateLimiter) {
     router.use(rateLimiter);
   }
+  const bootstrapHandlers = [];
+  if (verifyClientApiKey) {
+    bootstrapHandlers.push(verifyClientApiKey);
+  }
+  router.post("/admin-key/bootstrap", ...bootstrapHandlers, (req, res) => {
+    const hasOrigin = typeof req.headers.origin === "string" && req.headers.origin.trim().length > 0;
+    const hasCustomHdr = typeof req.headers["x-requested-with"] === "string" && req.headers["x-requested-with"].trim().length > 0;
+    if (!hasOrigin && !hasCustomHdr) {
+      return res.status(403).json({ error: "CSRF protection header required for bootstrap." });
+    }
+    if (store.isAdminKeyConfigured()) {
+      return res.status(409).json({
+        error: "Gateway Admin Key is already configured. Authenticate with your current key to rotate.",
+        code: "ADMIN_KEY_ALREADY_CONFIGURED"
+      });
+    }
+    try {
+      const generated = store.bootstrapAdminKey();
+      return res.json({
+        adminKey: generated.plaintextKey,
+        oneTimeReveal: true,
+        keyId: generated.keyId,
+        createdAt: generated.createdAt,
+        envVarName: "GATEWAY_ADMIN_KEY",
+        status: generated.status
+      });
+    } catch (err) {
+      return res.status(409).json({
+        error: err instanceof Error ? err.message : "Unable to bootstrap Gateway Admin Key."
+      });
+    }
+  });
   router.use(requireGatewayAccess);
-  router.get("/overview", (_req, res) => {
+  const getAuthMethod = (req) => req.gatewayAuthMethod;
+  router.get("/admin-key/status", (req, res) => {
+    return res.json({
+      status: store.getAdminKeyStatus(getAuthMethod(req))
+    });
+  });
+  router.post("/admin-key/rotate", (_req, res) => {
+    const rotated = store.rotateAdminKey();
+    return res.json({
+      adminKey: rotated.plaintextKey,
+      oneTimeReveal: true,
+      keyId: rotated.keyId,
+      createdAt: rotated.createdAt,
+      rotatedAt: rotated.rotatedAt,
+      previousKeyGraceUntil: rotated.previousKeyGraceUntil,
+      envVarName: "GATEWAY_ADMIN_KEY",
+      status: rotated.status
+    });
+  });
+  router.post("/admin-key/revoke-previous", (req, res) => {
+    try {
+      const status = store.revokePreviousAdminKey(getAuthMethod(req));
+      return res.json({
+        revoked: true,
+        status
+      });
+    } catch (err) {
+      return res.status(409).json({
+        error: err instanceof Error ? err.message : "Switch to your new Gateway Admin Key before revoking the previous key.",
+        code: "ROTATION_SWITCH_REQUIRED"
+      });
+    }
+  });
+  router.get("/overview", (req, res) => {
     return res.json({
       summary: store.getGatewaySummary(),
       servers: store.getPublicServers(),
       settings: store.getPublicSettings(),
+      adminKeyStatus: store.getAdminKeyStatus(getAuthMethod(req)),
       persistence: {
         mode: store.meta.hasPersistentDisk ? "persistent_disk" : "ephemeral",
         writable: store.meta.persistenceWritable
@@ -2759,7 +3170,8 @@ function createGatewayAdminRouter(options) {
         instanceId: store.meta.instanceId,
         servers,
         settings: imported.settings,
-        summary: store.getGatewaySummary()
+        summary: store.getGatewaySummary(),
+        adminKeyStatus: store.getAdminKeyStatus(getAuthMethod(req))
       });
     } catch (err) {
       return res.status(400).json({
@@ -2859,6 +3271,17 @@ function createGatewayApp(options) {
     windowMs: resolvedRateWindow,
     bucket: "gw-admin"
   });
+  function verifyClientApiKey(req, res, next) {
+    if (APP_API_KEY) {
+      const key = typeof req.headers["x-api-key"] === "string" ? req.headers["x-api-key"].trim() : "";
+      if (!key || !timingSafeMatch(key, APP_API_KEY)) {
+        return res.status(401).json({
+          error: "Invalid or missing API key (x-api-key header required)"
+        });
+      }
+    }
+    next();
+  }
   app.use("/api/dev", express3.json({ limit: "64kb" }), devAuth.router);
   app.use("/dev", express3.json({ limit: "64kb" }), devAuth.router);
   const gatewayAdminRouter = createGatewayAdminRouter({
@@ -2866,6 +3289,7 @@ function createGatewayApp(options) {
     health,
     corsMiddleware: devAuth.devCorsMiddleware,
     requireGatewayAccess: devAuth.requireGatewayAccess,
+    verifyClientApiKey,
     rateLimiter: adminRateLimiter,
     onSettingsUpdated: () => {
       if (options?.startHealthScheduler !== false) {
@@ -2888,17 +3312,6 @@ function createGatewayApp(options) {
       ]
     })
   );
-  function verifyClientApiKey(req, res, next) {
-    if (APP_API_KEY) {
-      const key = typeof req.headers["x-api-key"] === "string" ? req.headers["x-api-key"].trim() : "";
-      if (!key || !timingSafeMatch(key, APP_API_KEY)) {
-        return res.status(401).json({
-          error: "Invalid or missing API key (x-api-key header required)"
-        });
-      }
-    }
-    next();
-  }
   const handleHealth = (req, res) => {
     const startNs = process.hrtime.bigint();
     const summary = store.getGatewaySummary();
@@ -2938,7 +3351,7 @@ function createGatewayApp(options) {
         configured: devAuth.validation.ready,
         authRequired: true,
         apiKeyProtected: Boolean(APP_API_KEY),
-        adminKeyConfigured: Boolean((env.GATEWAY_ADMIN_KEY || "").trim())
+        adminKeyConfigured: store.isAdminKeyConfigured()
       }
     });
     const elapsedMs = Number(process.hrtime.bigint() - startNs) / 1e6;
@@ -2989,7 +3402,7 @@ function createGatewayApp(options) {
       res.setHeader("Content-Length", String(size));
       res.setHeader("Content-Encoding", "identity");
       res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
-      return res.send(crypto3.randomBytes(size));
+      return res.send(crypto4.randomBytes(size));
     }
     return proxy.handleProxyRequest(req, res, {
       upstreamPath: `/speedtest${query}`,

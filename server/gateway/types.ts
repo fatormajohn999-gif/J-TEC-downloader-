@@ -1,3 +1,5 @@
+import type { PersistedGatewayAdminKeyState } from './adminKey';
+
 export type WorkerSlot = 1 | 2 | 3 | 4;
 export type WorkerId = 'server-1' | 'server-2' | 'server-3' | 'server-4';
 export type WorkerHealthStatus = 'healthy' | 'unhealthy' | 'recovering' | 'disabled';
@@ -160,4 +162,5 @@ export interface PersistedGatewayConfig {
   updatedAt: number;
   settings: GatewaySettings;
   servers: WorkerNodeConfig[];
+  adminKey?: PersistedGatewayAdminKeyState;
 }

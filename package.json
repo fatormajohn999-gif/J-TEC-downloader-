@@ -12,7 +12,8 @@
     "clean": "rm -rf dist dist-server server.js",
     "lint": "tsc --noEmit",
     "test": "tsx --test tests/*.test.ts",
-    "dev:secrets": "tsx server/generateDevSecrets.ts"
+    "dev:secrets": "tsx server/generateDevSecrets.ts",
+    "gateway:key": "tsx server/generateGatewayAdminKey.ts"
   },
   "dependencies": {
     "@capacitor/core": "^8.5.3",
