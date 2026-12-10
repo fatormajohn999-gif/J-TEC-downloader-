@@ -1306,6 +1306,7 @@ async function probeEndpointHealth(baseUrl: string, apiKey: string): Promise<Ser
     if (res.ok) {
       let gatewayMeta: GatewayHealthClusterMeta | null = null;
       let adminKeyConfigured: boolean | undefined;
+      let gatewayAdminMounted: boolean | undefined;
       try {
         const text = await res.text();
         const { parsed } = parseJsonBodySafely(text);
@@ -1318,9 +1319,21 @@ async function probeEndpointHealth(baseUrl: string, apiKey: string): Promise<Ser
               gatewayMeta.adminKeyConfigured = adminKeyConfigured;
             }
           }
+          gatewayAdminMounted =
+            typeof root.routes?.gatewayAdmin === 'boolean' ? root.routes.gatewayAdmin : false;
+          if (gatewayMeta) {
+            gatewayMeta.gatewayAdminMounted = gatewayAdminMounted;
+          }
         }
       } catch {}
-      return { configured: true, ok: true, latencyMs, adminKeyConfigured, gateway: gatewayMeta };
+      return {
+        configured: true,
+        ok: true,
+        latencyMs,
+        adminKeyConfigured,
+        gatewayAdminMounted,
+        gateway: gatewayMeta,
+      };
     }
     return { configured: true, ok: false, latencyMs, error: `HTTP ${res.status}` };
   } catch (err: any) {
@@ -1410,6 +1423,7 @@ async function probeNativeRoleHealth(
     const { parsed } = parseJsonBodySafely(res.body || '');
     const gatewayMeta = extractGatewayClusterMeta(parsed);
     let adminKeyConfigured: boolean | undefined;
+    let gatewayAdminMounted: boolean | undefined;
     if (parsed && typeof parsed === 'object') {
       const root = parsed as Record<string, any>;
       if (typeof root.devAuth?.adminKeyConfigured === 'boolean') {
@@ -1418,12 +1432,18 @@ async function probeNativeRoleHealth(
           gatewayMeta.adminKeyConfigured = adminKeyConfigured;
         }
       }
+      gatewayAdminMounted =
+        typeof root.routes?.gatewayAdmin === 'boolean' ? root.routes.gatewayAdmin : false;
+      if (gatewayMeta) {
+        gatewayMeta.gatewayAdminMounted = gatewayAdminMounted;
+      }
     }
     return {
       configured: true,
       ok: true,
       latencyMs: res.elapsedMs,
       adminKeyConfigured,
+      gatewayAdminMounted,
       gateway: gatewayMeta,
     };
   }
@@ -2043,6 +2063,33 @@ export async function performServerSpeedTest(settings: AppSettings): Promise<Spe
 // Enterprise Gateway Control Center Client (Gateway A <-> Gateway B Failover)
 // =========================================================================
 
+export class GatewayAdminRequestError extends Error {
+  status?: number;
+  code?: string;
+  isMissingEndpoint: boolean;
+  isAuthError: boolean;
+  isNetworkError: boolean;
+
+  constructor(
+    message: string,
+    opts?: {
+      status?: number;
+      code?: string;
+      isMissingEndpoint?: boolean;
+      isAuthError?: boolean;
+      isNetworkError?: boolean;
+    }
+  ) {
+    super(message);
+    this.name = 'GatewayAdminRequestError';
+    this.status = opts?.status;
+    this.code = opts?.code;
+    this.isMissingEndpoint = Boolean(opts?.isMissingEndpoint);
+    this.isAuthError = Boolean(opts?.isAuthError);
+    this.isNetworkError = Boolean(opts?.isNetworkError);
+  }
+}
+
 export interface GatewayAdminOverviewResponse {
   summary: GatewaySummaryData;
   servers: GatewayWorkerView[];
@@ -2102,13 +2149,20 @@ export async function executeGatewayAdminRequest(
       failoverStatuses: [404, 502, 503, 504],
     });
     if (nativeRes.missingConfig) {
-      throw new Error('Gateway endpoint is not configured on this device.');
+      throw new GatewayAdminRequestError('Gateway endpoint is not configured on this device.', {
+        code: 'MISSING_CONFIG',
+        isNetworkError: true,
+      });
     }
     if (!nativeRes.ok || nativeRes.status === null) {
-      throw new Error(
+      throw new GatewayAdminRequestError(
         nativeRes.isTimeout
           ? 'Gateway admin request timed out.'
-          : 'Gateway admin endpoint unreachable.'
+          : 'Gateway admin endpoint unreachable.',
+        {
+          code: nativeRes.isTimeout ? 'TIMEOUT' : 'NETWORK_ERROR',
+          isNetworkError: true,
+        }
       );
     }
     return {
@@ -2127,7 +2181,7 @@ export async function executeGatewayAdminRequest(
     candidates = [{ role: 'primary', baseUrl: '', apiKey: (settings.apiKey || '').trim() }];
   }
 
-  let lastError: Error | null = null;
+  let lastError: GatewayAdminRequestError | null = null;
   let lastRes: { res: globalThis.Response; role: 'primary' | 'backup'; baseUrl: string } | null = null;
 
   for (let i = 0; i < candidates.length; i++) {
@@ -2172,8 +2226,12 @@ export async function executeGatewayAdminRequest(
         activeBaseUrl: baseClean,
       };
     } catch (err: any) {
-      lastError = new Error(
-        err?.name === 'AbortError' ? 'Gateway admin request timed out.' : 'Gateway unreachable.'
+      lastError = new GatewayAdminRequestError(
+        err?.name === 'AbortError' ? 'Gateway admin request timed out.' : 'Gateway unreachable.',
+        {
+          code: err?.name === 'AbortError' ? 'TIMEOUT' : 'NETWORK_ERROR',
+          isNetworkError: true,
+        }
       );
     } finally {
       clearTimeout(timer);
@@ -2187,7 +2245,13 @@ export async function executeGatewayAdminRequest(
       activeBaseUrl: lastRes.baseUrl,
     };
   }
-  throw lastError || new Error('Gateway admin endpoints are unreachable.');
+  throw (
+    lastError ||
+    new GatewayAdminRequestError('Gateway admin endpoints are unreachable.', {
+      code: 'NETWORK_ERROR',
+      isNetworkError: true,
+    })
+  );
 }
 
 async function parseGatewayJsonOrThrow<T>(res: globalThis.Response): Promise<T> {
@@ -2195,11 +2259,37 @@ async function parseGatewayJsonOrThrow<T>(res: globalThis.Response): Promise<T> 
   const { parsed } = parseJsonBodySafely(text);
   const obj = (parsed && typeof parsed === 'object' ? parsed : null) as Record<string, any> | null;
   if (!res.ok) {
+    if (res.status === 404) {
+      throw new GatewayAdminRequestError(
+        'Backend is reachable, but /gateway-admin endpoints returned HTTP 404 (routes missing on the deployed server or needs Gateway redeployment).',
+        {
+          status: 404,
+          code: 'MISSING_GATEWAY_ADMIN_ROUTES',
+          isMissingEndpoint: true,
+        }
+      );
+    }
+    if (res.status === 401 || res.status === 403) {
+      throw new GatewayAdminRequestError(
+        String(obj?.error || `Gateway admin authentication required (HTTP ${res.status}).`),
+        {
+          status: res.status,
+          code: typeof obj?.code === 'string' ? obj.code : 'GATEWAY_AUTH_REQUIRED',
+          isAuthError: true,
+        }
+      );
+    }
     const errMsg = obj?.error || `Gateway request failed (HTTP ${res.status})`;
-    throw new Error(String(errMsg));
+    throw new GatewayAdminRequestError(String(errMsg), {
+      status: res.status,
+      code: typeof obj?.code === 'string' ? obj.code : undefined,
+    });
   }
   if (!obj) {
-    throw new Error('Gateway returned invalid JSON payload.');
+    throw new GatewayAdminRequestError('Gateway returned invalid JSON payload.', {
+      status: res.status,
+      code: 'INVALID_JSON',
+    });
   }
   return obj as T;
 }

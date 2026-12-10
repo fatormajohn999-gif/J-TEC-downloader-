@@ -2511,6 +2511,16 @@ function createGatewayAdminRouter(options) {
   if (rateLimiter) {
     router.use(rateLimiter);
   }
+  router.get("/health", (_req, res) => {
+    const summary = store.getGatewaySummary();
+    return res.json({
+      ok: true,
+      mounted: true,
+      role: "gateway-admin",
+      instanceId: summary.instanceId,
+      adminKeyConfigured: store.isAdminKeyConfigured()
+    });
+  });
   const bootstrapHandlers = [];
   if (verifyClientApiKey) {
     bootstrapHandlers.push(verifyClientApiKey);
@@ -2954,11 +2964,29 @@ function createWorkerApp(options = {}) {
         info: true,
         download: true,
         speedtest: true,
-        devStatus: true
+        devStatus: true,
+        gateway: Boolean(gwStore),
+        gatewayAdmin: Boolean(gwStore)
       },
+      gateway: gwStore ? (() => {
+        const summary = gwStore.getGatewaySummary();
+        return {
+          instanceId: summary.instanceId,
+          strategy: summary.strategy,
+          overallStatus: summary.overallStatus,
+          onlineCount: summary.onlineCount,
+          recoveringCount: summary.recoveringCount,
+          unhealthyCount: summary.unhealthyCount,
+          configuredCount: summary.configuredCount,
+          openCircuitsCount: summary.openCircuitsCount,
+          halfOpenCircuitsCount: summary.halfOpenCircuitsCount,
+          activeRequests: summary.activeRequests,
+          activeServerId: summary.activeServerId
+        };
+      })() : void 0,
       devAuth: {
         mounted: true,
-        routes: ["/api/dev", "/dev"],
+        routes: gwStore ? ["/api/dev", "/dev", "/gateway-admin", "/api/gateway-admin"] : ["/api/dev", "/dev"],
         configured: devAuth.validation.ready,
         authRequired: true,
         apiKeyProtected: Boolean(APP_API_KEY),

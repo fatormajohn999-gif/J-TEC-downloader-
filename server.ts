@@ -298,10 +298,32 @@ export function createWorkerApp(options: WorkerAppOptions = {}) {
         download: true,
         speedtest: true,
         devStatus: true,
+        gateway: Boolean(gwStore),
+        gatewayAdmin: Boolean(gwStore),
       },
+      gateway: gwStore
+        ? (() => {
+            const summary = gwStore.getGatewaySummary();
+            return {
+              instanceId: summary.instanceId,
+              strategy: summary.strategy,
+              overallStatus: summary.overallStatus,
+              onlineCount: summary.onlineCount,
+              recoveringCount: summary.recoveringCount,
+              unhealthyCount: summary.unhealthyCount,
+              configuredCount: summary.configuredCount,
+              openCircuitsCount: summary.openCircuitsCount,
+              halfOpenCircuitsCount: summary.halfOpenCircuitsCount,
+              activeRequests: summary.activeRequests,
+              activeServerId: summary.activeServerId,
+            };
+          })()
+        : undefined,
       devAuth: {
         mounted: true,
-        routes: ['/api/dev', '/dev'],
+        routes: gwStore
+          ? ['/api/dev', '/dev', '/gateway-admin', '/api/gateway-admin']
+          : ['/api/dev', '/dev'],
         configured: devAuth.validation.ready,
         authRequired: true,
         apiKeyProtected: Boolean(APP_API_KEY),

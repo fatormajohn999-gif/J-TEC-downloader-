@@ -163,7 +163,7 @@ export function createGatewayApp(options?: {
       },
       devAuth: {
         mounted: true,
-        routes: ['/api/dev', '/dev', '/gateway-admin'],
+        routes: ['/api/dev', '/dev', '/gateway-admin', '/api/gateway-admin'],
         configured: devAuth.validation.ready,
         authRequired: true,
         apiKeyProtected: Boolean(APP_API_KEY),

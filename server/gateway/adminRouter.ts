@@ -37,6 +37,18 @@ export function createGatewayAdminRouter(options: GatewayAdminRouterOptions): Ro
     router.use(rateLimiter);
   }
 
+  // Safe non-privileged readiness check confirming /gateway-admin routes are mounted
+  router.get('/health', (_req: Request, res: Response) => {
+    const summary = store.getGatewaySummary();
+    return res.json({
+      ok: true,
+      mounted: true,
+      role: 'gateway-admin',
+      instanceId: summary.instanceId,
+      adminKeyConfigured: store.isAdminKeyConfigured(),
+    });
+  });
+
   // One-time initial generation when NO GATEWAY_ADMIN_KEY env or stored verifier exists yet.
   // Protected by APP_API_KEY (if configured), CSRF header check, and rate limit; permanently locks with 409 once set.
   const bootstrapHandlers: RequestHandler[] = [];

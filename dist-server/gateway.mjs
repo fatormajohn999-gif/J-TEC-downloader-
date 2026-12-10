@@ -3014,6 +3014,16 @@ function createGatewayAdminRouter(options) {
   if (rateLimiter) {
     router.use(rateLimiter);
   }
+  router.get("/health", (_req, res) => {
+    const summary = store.getGatewaySummary();
+    return res.json({
+      ok: true,
+      mounted: true,
+      role: "gateway-admin",
+      instanceId: summary.instanceId,
+      adminKeyConfigured: store.isAdminKeyConfigured()
+    });
+  });
   const bootstrapHandlers = [];
   if (verifyClientApiKey) {
     bootstrapHandlers.push(verifyClientApiKey);
@@ -3347,7 +3357,7 @@ function createGatewayApp(options) {
       },
       devAuth: {
         mounted: true,
-        routes: ["/api/dev", "/dev", "/gateway-admin"],
+        routes: ["/api/dev", "/dev", "/gateway-admin", "/api/gateway-admin"],
         configured: devAuth.validation.ready,
         authRequired: true,
         apiKeyProtected: Boolean(APP_API_KEY),

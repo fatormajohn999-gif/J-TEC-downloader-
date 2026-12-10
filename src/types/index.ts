@@ -249,6 +249,7 @@ export interface GatewayHealthClusterMeta {
   activeRequests?: number;
   activeServerId?: WorkerId | null;
   adminKeyConfigured?: boolean;
+  gatewayAdminMounted?: boolean;
 }
 
 export interface ServerHealthProbe {
@@ -257,6 +258,7 @@ export interface ServerHealthProbe {
   latencyMs: number;
   error?: string;
   adminKeyConfigured?: boolean;
+  gatewayAdminMounted?: boolean;
   gateway?: GatewayHealthClusterMeta | null;
 }
 

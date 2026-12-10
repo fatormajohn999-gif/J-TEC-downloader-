@@ -46,6 +46,7 @@ import {
   checkServerHealth,
   cleanBackendUrl,
   fetchGatewayAdminOverview,
+  GatewayAdminRequestError,
   getEffectivePrimaryUrl,
   getSpeedTestHistory,
   getStickyActiveServer,
@@ -225,6 +226,8 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
     useState<GatewayAdminKeyGeneratedResult | null>(null);
   const [copiedGeneratedAdminKey, setCopiedGeneratedAdminKey] = useState<boolean>(false);
   const [gatewaySupported, setGatewaySupported] = useState<boolean>(false);
+  const [gatewayEndpointMissing, setGatewayEndpointMissing] = useState<boolean>(false);
+  const [gatewayAuthError, setGatewayAuthError] = useState<boolean>(false);
   const [gatewayClusterError, setGatewayClusterError] = useState<string>('');
   const [activeGatewayLabel, setActiveGatewayLabel] = useState<'Gateway A' | 'Gateway B'>('Gateway A');
   const [gatewaySummary, setGatewaySummary] = useState<GatewaySummaryData | null>(null);
@@ -359,6 +362,8 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
           gatewayAdminKey: keyToUse || undefined,
         });
         setGatewaySupported(true);
+        setGatewayEndpointMissing(false);
+        setGatewayAuthError(false);
         setGatewayClusterError('');
         setGatewaySummary(overview.summary);
         setAdminKeyStatus(overview.adminKeyStatus ?? null);
@@ -374,8 +379,13 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
             : null
         );
       } catch (err: unknown) {
+        const isMissingEndpoint =
+          err instanceof GatewayAdminRequestError && err.isMissingEndpoint;
+        const isAuthErr = err instanceof GatewayAdminRequestError && err.isAuthError;
         const msg = err instanceof Error ? err.message : 'Gateway cluster control unavailable.';
         setGatewaySupported(false);
+        setGatewayEndpointMissing(isMissingEndpoint);
+        setGatewayAuthError(isAuthErr);
         setGatewayClusterError(msg);
         setGatewaySummary(null);
         setAdminKeyStatus(null);
@@ -460,6 +470,14 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
     void loadGatewayOverview();
   }, [authService, loadLocalDiagnostics, loadGatewayOverview]);
 
+  const emailInputRef = useRef<string>(emailInput);
+  emailInputRef.current = emailInput;
+  const loadLocalDiagnosticsRef = useRef<() => Promise<void>>(loadLocalDiagnostics);
+  loadLocalDiagnosticsRef.current = loadLocalDiagnostics;
+  const loadGatewayOverviewRef = useRef<(overrideAdminKey?: string) => Promise<void>>(loadGatewayOverview);
+  loadGatewayOverviewRef.current = loadGatewayOverview;
+  const wasOpenRef = useRef<boolean>(false);
+
   const initializeSessionFlow = useCallback(async () => {
     setAuthPhase('probing');
     setAuthError('');
@@ -482,13 +500,13 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
       if (initRes.status === 'corrupted') {
         setCorruptedMsg(initRes.error);
         setAuthPhase('corrupted');
-        loadLocalDiagnostics();
+        void loadLocalDiagnosticsRef.current();
         return;
       }
 
       if (initRes.status === 'needs_setup') {
         setAuthPhase('claim');
-        loadLocalDiagnostics();
+        void loadLocalDiagnosticsRef.current();
         return;
       }
 
@@ -496,17 +514,17 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
         setSessionMeta(initRes.session);
         setActiveSessions(initRes.sessions);
         setAuthPhase('authenticated');
-        loadLocalDiagnostics();
-        void loadGatewayOverview();
+        void loadLocalDiagnosticsRef.current();
+        void loadGatewayOverviewRef.current();
         return;
       }
 
       // Locked local vault exists
-      if (initRes.ownerEmailHint && !emailInput) {
+      if (initRes.ownerEmailHint && !emailInputRef.current) {
         setEmailInput(initRes.ownerEmailHint);
       }
       setAuthPhase('login');
-      loadLocalDiagnostics();
+      void loadLocalDiagnosticsRef.current();
     } catch (err: unknown) {
       const msg =
         err instanceof Error
@@ -514,24 +532,34 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
           : 'Unable to open encrypted local owner vault.';
       setCorruptedMsg(msg);
       setAuthPhase('corrupted');
-      loadLocalDiagnostics();
+      void loadLocalDiagnosticsRef.current();
     }
-  }, [authService, emailInput, loadLocalDiagnostics, resolveEffectiveSettings]);
+  }, [authService, resolveEffectiveSettings]);
 
+  const initializeSessionFlowRef = useRef<() => Promise<void>>(initializeSessionFlow);
+  initializeSessionFlowRef.current = initializeSessionFlow;
+
+  // Hydrate inputs and run startup probe only on open transition (never loop on keystrokes or error states)
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      wasOpenRef.current = false;
+      return;
+    }
+    if (wasOpenRef.current) {
+      return;
+    }
+    wasOpenRef.current = true;
+    effectiveSettingsRef.current = settings;
     setGatewayUrlInput(getEffectivePrimaryUrl(settings));
     setApiKey(settings.apiKey || '');
     setBackupBackendUrl(settings.backupBackendUrl || '');
     setBackupApiKey(settings.backupApiKey || '');
     setAutoSwitchToBackup(settings.autoSwitchToBackup ?? true);
     setKeepBackupAwake(settings.keepBackupAwake ?? false);
+    setGatewayEndpointMissing(false);
+    setGatewayAuthError(false);
+    void initializeSessionFlowRef.current();
   }, [isOpen, settings]);
-
-  useEffect(() => {
-    if (!isOpen) return;
-    initializeSessionFlow();
-  }, [isOpen, initializeSessionFlow]);
 
   if (!isOpen) return null;
 
@@ -944,15 +972,24 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
       setCopiedGeneratedAdminKey(false);
       setAdminKeyStatus(res.status);
       setGatewayAdminKey(res.adminKey);
+      setGatewayEndpointMissing(false);
       setActiveGatewayLabel(res.activeGatewayRole === 'backup' ? 'Gateway B' : 'Gateway A');
       setAdminKeyFeedback(
         '256-bit Gateway Admin Key generated and verifier saved on the gateway. Copy it now — it is displayed only once.'
       );
       await loadGatewayOverview(res.adminKey);
     } catch (err: unknown) {
-      setAdminKeyError(
-        err instanceof Error ? err.message : 'Could not generate Gateway Admin Key.'
-      );
+      if (err instanceof GatewayAdminRequestError && err.isMissingEndpoint) {
+        setGatewayEndpointMissing(true);
+        setGatewayClusterError(err.message);
+        setAdminKeyError(
+          'Gateway Admin routes returned HTTP 404 on this backend. Redeploy the Gateway service with the latest build before generating an admin key (your saved URLs and keys remain intact).'
+        );
+      } else {
+        setAdminKeyError(
+          err instanceof Error ? err.message : 'Could not generate Gateway Admin Key.'
+        );
+      }
     } finally {
       setAdminKeyBusy(false);
     }
@@ -1060,6 +1097,17 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
       hour12: false,
     });
   };
+
+  const showMissingEndpointDiagnostic =
+    gatewayEndpointMissing ||
+    (!gatewaySupported &&
+      Boolean(
+        serverProbes?.primary?.ok &&
+          serverProbes.primary.gatewayAdminMounted === false &&
+          (!serverProbes.backup?.configured ||
+            !serverProbes.backup.ok ||
+            serverProbes.backup.gatewayAdminMounted === false)
+      ));
 
   const diagnosticPassedCount = [
     serverReachable === 'online',
@@ -1957,6 +2005,18 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
                       </span>
                     </div>
                   </>
+                ) : showMissingEndpointDiagnostic ? (
+                  <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200 space-y-1">
+                    <div className="font-semibold text-amber-100">
+                      Gateway Admin Routes Missing (HTTP 404)
+                    </div>
+                    <p className="text-amber-200/90 leading-relaxed">
+                      Backend <code className="text-white">/health</code> returned HTTP 200, but{' '}
+                      <code className="text-white">/gateway-admin/*</code> returned HTTP 404. This is
+                      not an API key error — redeploy the Gateway service with the latest build. Your
+                      local Developer Options and saved gateway URLs/keys remain unlocked.
+                    </p>
+                  </div>
                 ) : (
                   <p className="text-xs text-neutral-400">
                     Developer Control Center unlocked locally ({formatStorageBackendLabel(storageBackend)}).
@@ -2507,52 +2567,99 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
               </div>
 
               {!gatewaySupported || gatewayWorkers.length === 0 ? (
-                <div className="rounded-2xl bg-[#161618] border border-white/[0.08] p-4 space-y-3 text-xs text-neutral-300">
-                  <div className="font-semibold text-white">Unlock Gateway Cluster Control</div>
-                  <p className="text-neutral-400 leading-relaxed">
-                    {gatewayClusterError ||
-                      'Connect Gateway A (or B) in Settings and enter your Gateway Admin Key to manage all 4 independent worker peers.'}
-                  </p>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="password"
-                      value={gatewayAdminKey}
-                      onChange={(e) => setGatewayAdminKey(e.target.value)}
-                      placeholder="Enter GATEWAY_ADMIN_KEY (memory-only)"
-                      className="vis-input flex-1 px-3 py-2 rounded-xl text-xs min-h-[42px]"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => loadGatewayOverview()}
-                      className="vis-btn px-4 min-h-[42px] rounded-xl text-xs font-semibold shrink-0"
-                    >
-                      Connect
-                    </button>
-                  </div>
-                  {(serverProbes?.primary?.adminKeyConfigured === false ||
-                    serverProbes?.backup?.adminKeyConfigured === false) && (
-                    <div className="pt-2 border-t border-white/[0.06] space-y-2">
-                      <p className="text-[11px] text-amber-200/90 leading-relaxed">
-                        No Gateway Admin Key is configured on the connected gateway yet. You can generate a 256-bit key now (stores only a salted verifier on the gateway).
-                      </p>
+                showMissingEndpointDiagnostic ? (
+                  <div className="rounded-2xl bg-[#161618] border border-amber-500/35 p-4 space-y-3 text-xs text-neutral-300">
+                    <div className="flex items-center gap-2 text-amber-300">
+                      <AlertTriangle className="w-4 h-4 shrink-0" />
+                      <div className="font-semibold text-white">
+                        Gateway Admin Endpoints Missing (HTTP 404)
+                      </div>
+                    </div>
+                    <p className="text-amber-100/90 leading-relaxed">
+                      <code className="text-white">/health</code> is online (HTTP 200), but{' '}
+                      <code className="text-white">/gateway-admin/overview</code> and{' '}
+                      <code className="text-white">/gateway-admin/admin-key/bootstrap</code> returned
+                      HTTP 404.
+                    </p>
+                    <p className="text-neutral-400 leading-relaxed">
+                      This is caused by an older backend deployment or wrong service role (not an
+                      invalid API key or Gateway Admin Key). Redeploy your Gateway service using{' '}
+                      <code className="text-neutral-200">OMNIDROP_ROLE=gateway</code> and the updated
+                      Node build. Saved URLs, API keys, and local Developer Options remain intact.
+                    </p>
+                    <div className="flex items-center gap-2 pt-1">
                       <button
                         type="button"
-                        onClick={handleGenerateInitialAdminKey}
-                        disabled={adminKeyBusy}
-                        className="vis-btn-secondary w-full min-h-[42px] rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50"
+                        onClick={() => loadGatewayOverview()}
+                        className="vis-btn flex-1 min-h-[42px] rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5"
                       >
-                        {adminKeyBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                        <KeyRound className="w-3.5 h-3.5" />
-                        <span>Generate 256-bit Gateway Admin Key</span>
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Retry Gateway Check</span>
                       </button>
-                      {adminKeyError && (
-                        <div className="p-2 rounded-xl bg-red-500/10 text-red-300 text-[11px]">
-                          {adminKeyError}
-                        </div>
-                      )}
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('settings')}
+                        className="vis-btn-secondary px-3.5 min-h-[42px] rounded-xl text-xs font-semibold"
+                      >
+                        Settings
+                      </button>
                     </div>
-                  )}
-                </div>
+                  </div>
+                ) : (
+                  <div className="rounded-2xl bg-[#161618] border border-white/[0.08] p-4 space-y-3 text-xs text-neutral-300">
+                    <div className="font-semibold text-white">Unlock Gateway Cluster Control</div>
+                    {gatewayAuthError && (
+                      <div className="p-2.5 rounded-xl bg-red-500/10 border border-red-500/25 text-red-200">
+                        Gateway rejected authentication (HTTP 401/403). Verify your{' '}
+                        <code className="text-white">GATEWAY_ADMIN_KEY</code> (your saved URLs and
+                        keys were preserved).
+                      </div>
+                    )}
+                    <p className="text-neutral-400 leading-relaxed">
+                      {gatewayClusterError ||
+                        'Connect Gateway A (or B) in Settings and enter your Gateway Admin Key to manage all 4 independent worker peers.'}
+                    </p>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="password"
+                        value={gatewayAdminKey}
+                        onChange={(e) => setGatewayAdminKey(e.target.value)}
+                        placeholder="Enter GATEWAY_ADMIN_KEY (memory-only)"
+                        className="vis-input flex-1 px-3 py-2 rounded-xl text-xs min-h-[42px]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => loadGatewayOverview()}
+                        className="vis-btn px-4 min-h-[42px] rounded-xl text-xs font-semibold shrink-0"
+                      >
+                        Connect
+                      </button>
+                    </div>
+                    {(serverProbes?.primary?.adminKeyConfigured === false ||
+                      serverProbes?.backup?.adminKeyConfigured === false) && (
+                      <div className="pt-2 border-t border-white/[0.06] space-y-2">
+                        <p className="text-[11px] text-amber-200/90 leading-relaxed">
+                          No Gateway Admin Key is configured on the connected gateway yet. You can generate a 256-bit key now (stores only a salted verifier on the gateway).
+                        </p>
+                        <button
+                          type="button"
+                          onClick={handleGenerateInitialAdminKey}
+                          disabled={adminKeyBusy}
+                          className="vis-btn-secondary w-full min-h-[42px] rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50"
+                        >
+                          {adminKeyBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                          <KeyRound className="w-3.5 h-3.5" />
+                          <span>Generate 256-bit Gateway Admin Key</span>
+                        </button>
+                        {adminKeyError && (
+                          <div className="p-2 rounded-xl bg-red-500/10 text-red-300 text-[11px]">
+                            {adminKeyError}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )
               ) : (
                 <div className="space-y-4">
                   {gatewayWorkers.map((w) => {
@@ -3061,7 +3168,9 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
                   </div>
                   <span
                     className={`text-[10px] px-2 py-0.5 rounded-lg border font-semibold ${
-                      adminKeyStatus?.configured
+                      showMissingEndpointDiagnostic
+                        ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                        : adminKeyStatus?.configured
                         ? adminKeyStatus.envNeedsUpdate
                           ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
                           : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
@@ -3070,7 +3179,9 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
                         : 'bg-white/[0.06] text-neutral-400 border-white/[0.1]'
                     }`}
                   >
-                    {adminKeyStatus?.configured
+                    {showMissingEndpointDiagnostic
+                      ? 'Routes Missing (404)'
+                      : adminKeyStatus?.configured
                       ? adminKeyStatus.envNeedsUpdate
                         ? 'Env Sync Needed'
                         : 'Active & Synced'
@@ -3085,6 +3196,16 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
                   and only a salted cryptographic verifier is saved on the gateway. Ordinary dashboard unlock and server URL testing never require this key. Configure the exact same generated key as{' '}
                   <code className="text-neutral-200">GATEWAY_ADMIN_KEY</code> in the environment variables of Gateway A and Gateway B.
                 </p>
+
+                {showMissingEndpointDiagnostic && (
+                  <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200 leading-relaxed">
+                    The connected backend responded to <code className="text-white">/health</code>{' '}
+                    with HTTP 200, but <code className="text-white">/gateway-admin/*</code>{' '}
+                    returned HTTP 404. Redeploy the Gateway service from the latest build before
+                    generating or rotating a Gateway Admin Key (this is not an API key error, and
+                    your saved URLs/keys are preserved).
+                  </div>
+                )}
 
                 {adminKeyStatus?.configured && (
                   <div className="p-3 rounded-xl bg-black/60 border border-white/[0.06] space-y-1.5 text-[11px] text-neutral-300">
@@ -3165,7 +3286,16 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
                 )}
 
                 <div className="flex flex-wrap items-center gap-2">
-                  {!gatewaySupported || !adminKeyStatus?.configured ? (
+                  {showMissingEndpointDiagnostic ? (
+                    <button
+                      type="button"
+                      onClick={() => loadGatewayOverview()}
+                      className="vis-btn-secondary flex-1 min-h-[44px] px-4 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Retry Gateway Check</span>
+                    </button>
+                  ) : !gatewaySupported || !adminKeyStatus?.configured ? (
                     <button
                       type="button"
                       onClick={handleGenerateInitialAdminKey}
