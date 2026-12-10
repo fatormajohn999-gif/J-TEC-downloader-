@@ -38,22 +38,23 @@ import {
   WorkerId,
 } from '../types';
 import {
-  AuthServerCandidate,
   checkServerHealth,
   cleanBackendUrl,
-  executeDevApiRequest,
   getEffectivePrimaryUrl,
   getSpeedTestHistory,
   getStickyActiveServer,
   getStickyActiveServerRemainingMs,
   performServerSpeedTest,
-  probeDevAuthStatus,
   resolveAuthoritativeServerConfig,
   ResolvedAuthoritativeServerConfig,
-  SafeProbeDiagnostics,
   setStickyActiveServer,
   testBothServers,
 } from '../services/api';
+import {
+  LocalActiveSessionMeta,
+  LocalStorageBackend,
+  localDevAuth,
+} from '../services/localDevAuth';
 import { VideoDownloader, SystemChecksResult } from '../plugins/videoDownloader';
 
 interface DeveloperScreenProps {
@@ -62,12 +63,13 @@ interface DeveloperScreenProps {
   settings: AppSettings;
   onUpdateSettings: (newSettings: AppSettings) => void;
   onRefreshHealth: () => void;
+  authService?: ReturnType<typeof import('../services/localDevAuth').createLocalDevAuthService>;
 }
 
 type ControlCenterTab = 'home' | 'diagnostics' | 'servers' | 'settings';
 type AuthPhase =
   | 'probing'
-  | 'unreachable'
+  | 'corrupted'
   | 'claim'
   | 'login'
   | 'totp_enroll'
@@ -100,14 +102,6 @@ interface WorkerDraftState {
   priority: number;
 }
 
-interface ActiveSessionMeta {
-  id: string;
-  email: string;
-  expiresAt: number;
-  remainingRecoveryCodes: number;
-  persistenceMode: 'persistent_disk' | 'ephemeral';
-}
-
 const DEFAULT_GATEWAY_SETTINGS: GatewayConfigSettings = {
   healthCheckIntervalMs: 30000,
   connectTimeoutMs: 5000,
@@ -133,37 +127,45 @@ function getHealthBadgeStyle(status: GatewayWorkerView['healthStatus']) {
   }
 }
 
+function formatStorageBackendLabel(backend: LocalStorageBackend): string {
+  switch (backend) {
+    case 'android_keystore':
+      return 'Android Keystore AES-256';
+    case 'indexeddb_webcrypto':
+      return 'WebCrypto IndexedDB AES-256';
+    default:
+      return 'Encrypted Local Vault';
+  }
+}
+
 export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
   isOpen,
   onClose,
   settings,
   onUpdateSettings,
   onRefreshHealth,
+  authService = localDevAuth,
 }) => {
   const isNative = Capacitor.isNativePlatform();
-  const resolvedAuthBaseRef = useRef<string | null>(null);
-  const resolvedAuthRoleRef = useRef<'primary' | 'backup'>('primary');
-  const resolvedAuthPrefixRef = useRef<'/api/dev' | '/dev'>('/api/dev');
   const effectiveSettingsRef = useRef<AppSettings>(settings);
-  const effectiveTargetsRef = useRef<AuthServerCandidate[] | null>(null);
-  const effectiveStickyRef = useRef<'primary' | 'backup'>('primary');
-  const sessionTokenRef = useRef<string | null>(null);
 
   // Navigation & Auth State
   const [activeTab, setActiveTab] = useState<ControlCenterTab>('home');
   const [authPhase, setAuthPhase] = useState<AuthPhase>('probing');
   const [authError, setAuthError] = useState<string>('');
   const [authBusy, setAuthBusy] = useState<boolean>(false);
-  const [probeDiagnostics, setProbeDiagnostics] = useState<SafeProbeDiagnostics | null>(null);
-  const [probeErrorMsg, setProbeErrorMsg] = useState<string>('');
-  const [persistenceMode, setPersistenceMode] = useState<'persistent_disk' | 'ephemeral'>('ephemeral');
+  const [corruptedMsg, setCorruptedMsg] = useState<string>('');
+  const [confirmCorruptReset, setConfirmCorruptReset] = useState<boolean>(false);
+  const [storageBackend, setStorageBackend] = useState<LocalStorageBackend>(
+    authService.storageBackend
+  );
 
   // Login / Claim / TOTP / Recovery State
   const [emailInput, setEmailInput] = useState<string>('');
   const [passwordInput, setPasswordInput] = useState<string>('');
   const [confirmPasswordInput, setConfirmPasswordInput] = useState<string>('');
   const [showPassword, setShowPassword] = useState<boolean>(false);
-  const [challengeToken, setChallengeToken] = useState<string>('');
+  const [challengeId, setChallengeId] = useState<string>('');
   const [enrollQrUrl, setEnrollQrUrl] = useState<string>('');
   const [enrollManualKey, setEnrollManualKey] = useState<string>('');
   const [copiedManualKey, setCopiedManualKey] = useState<boolean>(false);
@@ -174,7 +176,7 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
   const [showClientEndpointEditor, setShowClientEndpointEditor] = useState<boolean>(false);
 
   // Authenticated Session & Security Management
-  const [sessionMeta, setSessionMeta] = useState<ActiveSessionMeta | null>(null);
+  const [sessionMeta, setSessionMeta] = useState<LocalActiveSessionMeta | null>(null);
   const [activeSessions, setActiveSessions] = useState<DevSessionSummary[]>([]);
   const [regenTotpInput, setRegenTotpInput] = useState<string>('');
   const [regenBusy, setRegenBusy] = useState<boolean>(false);
@@ -267,52 +269,8 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
   const resolveEffectiveSettings = useCallback(async (): Promise<ResolvedAuthoritativeServerConfig> => {
     const resolved = await resolveAuthoritativeServerConfig(settings, { isNative });
     effectiveSettingsRef.current = resolved.settings;
-    effectiveTargetsRef.current = resolved.candidates;
-    effectiveStickyRef.current = resolved.stickyActive;
     return resolved;
   }, [isNative, settings]);
-
-  const devFetch = useCallback(
-    async (endpoint: string, init: RequestInit = {}) => {
-      if (effectiveTargetsRef.current === null) {
-        await resolveEffectiveSettings();
-      }
-      return executeDevApiRequest(endpoint, init, {
-        isNative,
-        settings: effectiveSettingsRef.current,
-        targets: effectiveTargetsRef.current ?? undefined,
-        stickyActive: effectiveStickyRef.current,
-        resolvedBaseUrl: resolvedAuthBaseRef.current,
-        resolvedRole: resolvedAuthRoleRef.current,
-        authPrefix: resolvedAuthPrefixRef.current,
-        bearerToken: sessionTokenRef.current,
-        onResolvedTarget: (role, baseUrl) => {
-          resolvedAuthBaseRef.current = baseUrl;
-          resolvedAuthRoleRef.current = role;
-        },
-      });
-    },
-    [isNative, resolveEffectiveSettings]
-  );
-
-  const storeAuthenticatedToken = useCallback(
-    async (token?: string) => {
-      if (token) {
-        sessionTokenRef.current = token;
-        if (isNative) {
-          await VideoDownloader.saveDevSessionToken({ token }).catch(() => {});
-        }
-      }
-    },
-    [isNative]
-  );
-
-  const clearAuthenticatedToken = useCallback(async () => {
-    sessionTokenRef.current = null;
-    if (isNative) {
-      await VideoDownloader.clearDevSessionToken().catch(() => {});
-    }
-  }, [isNative]);
 
   const syncWorkersIntoState = useCallback((workers: GatewayWorkerView[]) => {
     setGatewayWorkers(workers);
@@ -356,6 +314,9 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
       if (healthRes) {
         setServerReachable(healthRes.ok ? 'online' : 'offline');
         setServerPingMs(healthRes.ok ? healthRes.latencyMs : null);
+      } else {
+        setServerReachable('offline');
+        setServerPingMs(null);
       }
       if (kaRes) setKeepAliveStatus(kaRes);
       if (
@@ -385,79 +346,30 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
 
   const loadAuthenticatedDashboard = useCallback(async () => {
     try {
-      const [sessionRes, diagRes, sessionsRes, overviewRes] = await Promise.all([
-        devFetch('/api/dev/session').catch(() => null),
-        devFetch('/api/dev/diagnostics').catch(() => null),
-        devFetch('/api/dev/sessions').catch(() => null),
-        devFetch('/api/dev/gateway/overview').catch(() => null),
-      ]);
-
-      if (sessionRes && sessionRes.status === 401) {
-        await clearAuthenticatedToken();
-        setAuthPhase('login');
-        return;
-      }
-
-      if (sessionRes && sessionRes.ok) {
-        const sJson = await sessionRes.json().catch(() => null);
-        if (sJson?.session) {
-          setSessionMeta({
-            id: sJson.session.id,
-            email: sJson.session.email,
-            expiresAt: sJson.session.expiresAt,
-            remainingRecoveryCodes: sJson.remainingRecoveryCodes ?? 0,
-            persistenceMode: sJson.persistenceMode || 'ephemeral',
-          });
-          setPersistenceMode(sJson.persistenceMode || 'ephemeral');
-        }
-      }
-
-      if (diagRes && diagRes.ok) {
-        const dJson = await diagRes.json().catch(() => null);
-        if (dJson?.server) {
-          setServerDiagnostics(dJson.server);
-        }
-        if (dJson?.gateway) {
-          setGatewaySupported(true);
-          if (dJson.gateway.summary) setGatewaySummary(dJson.gateway.summary);
-          if (Array.isArray(dJson.gateway.servers)) syncWorkersIntoState(dJson.gateway.servers);
-          if (dJson.gateway.settings) setGatewaySettings(dJson.gateway.settings);
-        }
-      }
-
-      if (sessionsRes && sessionsRes.ok) {
-        const ssJson = await sessionsRes.json().catch(() => null);
-        if (Array.isArray(ssJson?.sessions)) {
-          setActiveSessions(ssJson.sessions);
-        }
-      }
-
-      if (overviewRes && overviewRes.ok) {
-        const ovJson = await overviewRes.json().catch(() => null);
-        if (ovJson?.summary) {
-          setGatewaySupported(true);
-          setGatewaySummary(ovJson.summary);
-          if (Array.isArray(ovJson.servers)) syncWorkersIntoState(ovJson.servers);
-          if (ovJson.settings) setGatewaySettings(ovJson.settings);
-          if (ovJson.persistence) setGatewayPersistenceInfo(ovJson.persistence);
-        }
-      }
+      const snap = await authService.getAuthenticatedSnapshot();
+      setSessionMeta(snap.session);
+      setActiveSessions(snap.sessions);
+      setStorageBackend(snap.session.storageBackend);
     } catch {
-      // Keep UI usable while displaying whatever diagnostics succeeded
+      // Never lock dashboard if snapshot refresh fails; local diagnostics stay available
     }
+    setGatewaySupported(false);
+    setGatewaySummary(null);
+    setGatewayWorkers([]);
+    setGatewayPersistenceInfo(null);
+    setServerDiagnostics(null);
     loadLocalDiagnostics();
-  }, [clearAuthenticatedToken, devFetch, loadLocalDiagnostics, syncWorkersIntoState]);
+  }, [authService, loadLocalDiagnostics]);
 
   const initializeSessionFlow = useCallback(async () => {
     setAuthPhase('probing');
     setAuthError('');
-    setProbeErrorMsg('');
-    resolvedAuthBaseRef.current = null;
-    effectiveTargetsRef.current = null;
+    setCorruptedMsg('');
+    setConfirmCorruptReset(false);
 
     try {
-      const resolved = await resolveEffectiveSettings();
-      if (resolved.source === 'native') {
+      const resolved = await resolveEffectiveSettings().catch(() => null);
+      if (resolved && resolved.source === 'native') {
         const effectivePrimary = getEffectivePrimaryUrl(resolved.settings);
         setGatewayUrlInput(effectivePrimary);
         setBackupBackendUrl(resolved.settings.backupBackendUrl || '');
@@ -465,70 +377,46 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
         setActiveServerRole(resolved.stickyActive);
       }
 
-      if (isNative) {
-        const tokenRes = await VideoDownloader.getDevSessionToken().catch(() => ({ token: null }));
-        sessionTokenRef.current = tokenRes?.token || null;
-      }
+      const initRes = await authService.initialize();
+      setStorageBackend(initRes.storageBackend);
 
-      const probe = await probeDevAuthStatus(resolved.settings, {
-        isNative,
-        stickyActive: resolved.stickyActive,
-        candidates: resolved.candidates,
-      });
-
-      if (!probe.ok) {
-        setProbeDiagnostics(probe.diagnostics ?? null);
-        setProbeErrorMsg(probe.message);
-        setAuthPhase('unreachable');
+      if (initRes.status === 'corrupted') {
+        setCorruptedMsg(initRes.error);
+        setAuthPhase('corrupted');
         loadLocalDiagnostics();
         return;
       }
 
-      setProbeDiagnostics(probe.diagnostics);
-      resolvedAuthBaseRef.current = probe.baseUrl;
-      resolvedAuthRoleRef.current = probe.role;
-      resolvedAuthPrefixRef.current = probe.authPrefix;
-      setGatewaySupported(Boolean(probe.status.gatewayEnabled));
-      if (probe.status.persistenceMode === 'persistent_disk' || probe.status.persistenceMode === 'ephemeral') {
-        setPersistenceMode(probe.status.persistenceMode);
-      }
-
-      if (probe.role === 'backup' && (resolved.settings.autoSwitchToBackup ?? true)) {
-        setStickyActiveServer('backup');
-        setActiveServerRole('backup');
-      }
-
-      // Check existing owner session
-      const sessionCheck = await devFetch('/api/dev/session').catch(() => null);
-      if (sessionCheck && sessionCheck.ok) {
-        const sJson = await sessionCheck.json().catch(() => null);
-        if (sJson?.authenticated) {
-          setAuthPhase('authenticated');
-          await loadAuthenticatedDashboard();
-          return;
-        }
-      }
-
-      await clearAuthenticatedToken();
-      if (probe.status.needsInitialSetup) {
+      if (initRes.status === 'needs_setup') {
         setAuthPhase('claim');
-      } else {
-        setAuthPhase('login');
+        loadLocalDiagnostics();
+        return;
       }
+
+      if (initRes.status === 'authenticated') {
+        setSessionMeta(initRes.session);
+        setActiveSessions(initRes.sessions);
+        setAuthPhase('authenticated');
+        loadLocalDiagnostics();
+        return;
+      }
+
+      // Locked local vault exists
+      if (initRes.ownerEmailHint && !emailInput) {
+        setEmailInput(initRes.ownerEmailHint);
+      }
+      setAuthPhase('login');
       loadLocalDiagnostics();
-    } catch (err: any) {
-      setProbeErrorMsg(err?.message || 'Unable to connect to Gateway control server.');
-      setAuthPhase('unreachable');
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Unable to open encrypted local owner vault.';
+      setCorruptedMsg(msg);
+      setAuthPhase('corrupted');
       loadLocalDiagnostics();
     }
-  }, [
-    clearAuthenticatedToken,
-    devFetch,
-    isNative,
-    loadAuthenticatedDashboard,
-    loadLocalDiagnostics,
-    resolveEffectiveSettings,
-  ]);
+  }, [authService, emailInput, loadLocalDiagnostics, resolveEffectiveSettings]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -561,8 +449,6 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
       ...overrides,
     };
     effectiveSettingsRef.current = updated;
-    effectiveTargetsRef.current = null;
-    resolvedAuthBaseRef.current = null;
     onUpdateSettings(updated);
     return updated;
   };
@@ -606,26 +492,10 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
         setTestStatus('error');
         setTestResult(both.primary.error || both.backup?.error || 'Gateway unreachable');
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       setTestStatus('error');
-      setTestResult(err?.message || 'Connection test failed');
+      setTestResult(err instanceof Error ? err.message : 'Connection test failed');
     }
-  };
-
-  const requestTotpEnrollmentQr = async (token: string) => {
-    const enrollRes = await devFetch('/api/dev/totp/enroll', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ challengeToken: token }),
-    });
-    const enrollData = await enrollRes.json().catch(() => ({}));
-    if (!enrollRes.ok) {
-      throw new Error(enrollData.error || `Failed to prepare authenticator QR (HTTP ${enrollRes.status})`);
-    }
-    setEnrollQrUrl(enrollData.qrCodeDataUrl || '');
-    setEnrollManualKey(enrollData.manualEntryKey || '');
-    setTotpCodeInput('');
-    setAuthPhase('totp_enroll');
   };
 
   const handleOwnerClaim = async (e: React.FormEvent) => {
@@ -641,22 +511,20 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
     }
     setAuthBusy(true);
     try {
-      const res = await devFetch('/api/dev/claim', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: emailInput.trim(), password: passwordInput }),
+      const challenge = await authService.createOwnerAccount({
+        email: emailInput.trim(),
+        password: passwordInput,
+        confirmPassword: confirmPasswordInput,
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setAuthError(data.error || `Owner claim failed (HTTP ${res.status})`);
-        return;
-      }
-      setChallengeToken(data.challengeToken || '');
+      setChallengeId(challenge.challengeId);
       setPasswordInput('');
       setConfirmPasswordInput('');
-      await requestTotpEnrollmentQr(data.challengeToken);
-    } catch (err: any) {
-      setAuthError(err?.message || 'Unable to claim owner account.');
+      setEnrollQrUrl(challenge.qrCodeDataUrl || '');
+      setEnrollManualKey(challenge.manualEntryKey || '');
+      setTotpCodeInput('');
+      setAuthPhase('totp_enroll');
+    } catch (err: unknown) {
+      setAuthError(err instanceof Error ? err.message : 'Unable to create local owner account.');
     } finally {
       setAuthBusy(false);
     }
@@ -667,29 +535,23 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
     setAuthError('');
     setAuthBusy(true);
     try {
-      const res = await devFetch('/api/dev/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: emailInput.trim(), password: passwordInput }),
+      const challenge = await authService.verifyPasswordStep({
+        email: emailInput.trim(),
+        password: passwordInput,
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        if (data?.needsInitialSetup) {
-          setAuthPhase('claim');
-        }
-        setAuthError(data.error || `Sign in rejected (HTTP ${res.status})`);
-        return;
-      }
       setPasswordInput('');
-      setChallengeToken(data.challengeToken || '');
-      if (data.nextStep === 'totp_enroll') {
-        await requestTotpEnrollmentQr(data.challengeToken);
+      setChallengeId(challenge.challengeId);
+      if (challenge.nextStep === 'totp_enroll') {
+        setEnrollQrUrl(challenge.qrCodeDataUrl || '');
+        setEnrollManualKey(challenge.manualEntryKey || '');
+        setTotpCodeInput('');
+        setAuthPhase('totp_enroll');
       } else {
         setTotpCodeInput('');
         setAuthPhase('totp_verify');
       }
-    } catch (err: any) {
-      setAuthError(err?.message || 'Sign in request failed.');
+    } catch (err: unknown) {
+      setAuthError(err instanceof Error ? err.message : 'Sign in failed.');
     } finally {
       setAuthBusy(false);
     }
@@ -700,30 +562,22 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
     setAuthError('');
     setAuthBusy(true);
     try {
-      const res = await devFetch('/api/dev/totp/enroll', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          challengeToken,
-          code: totpCodeInput.trim(),
-        }),
+      const res = await authService.completeTotpEnrollment({
+        challengeId,
+        code: totpCodeInput.trim(),
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setAuthError(data.error || `TOTP confirmation failed (HTTP ${res.status})`);
-        return;
-      }
-      await storeAuthenticatedToken(data.sessionToken);
       setTotpCodeInput('');
-      if (Array.isArray(data.recoveryCodes) && data.recoveryCodes.length > 0) {
-        setRevealedRecoveryCodes(data.recoveryCodes);
+      setSessionMeta(res.session);
+      setActiveSessions(res.sessions);
+      if (Array.isArray(res.recoveryCodes) && res.recoveryCodes.length > 0) {
+        setRevealedRecoveryCodes(res.recoveryCodes);
         setAuthPhase('recovery_reveal');
       } else {
         setAuthPhase('authenticated');
         await loadAuthenticatedDashboard();
       }
-    } catch (err: any) {
-      setAuthError(err?.message || 'Failed to confirm TOTP setup.');
+    } catch (err: unknown) {
+      setAuthError(err instanceof Error ? err.message : 'Failed to confirm TOTP setup.');
     } finally {
       setAuthBusy(false);
     }
@@ -734,25 +588,17 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
     setAuthError('');
     setAuthBusy(true);
     try {
-      const res = await devFetch('/api/dev/totp/verify', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          challengeToken,
-          code: totpCodeInput.trim(),
-        }),
+      const res = await authService.verifyTotpStep({
+        challengeId,
+        code: totpCodeInput.trim(),
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setAuthError(data.error || `Invalid 6-digit code (HTTP ${res.status})`);
-        return;
-      }
-      await storeAuthenticatedToken(data.sessionToken);
       setTotpCodeInput('');
+      setSessionMeta(res.session);
+      setActiveSessions(res.sessions);
       setAuthPhase('authenticated');
       await loadAuthenticatedDashboard();
-    } catch (err: any) {
-      setAuthError(err?.message || 'Verification failed.');
+    } catch (err: unknown) {
+      setAuthError(err instanceof Error ? err.message : 'Verification failed.');
     } finally {
       setAuthBusy(false);
     }
@@ -763,70 +609,76 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
     setAuthError('');
     setAuthBusy(true);
     try {
-      const res = await devFetch('/api/dev/recovery', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          challengeToken,
-          recoveryCode: recoveryCodeInput.trim(),
-        }),
+      const res = await authService.verifyRecoveryStep({
+        challengeId,
+        recoveryCode: recoveryCodeInput.trim(),
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setAuthError(data.error || `Recovery code rejected (HTTP ${res.status})`);
-        return;
-      }
-      await storeAuthenticatedToken(data.sessionToken);
       setRecoveryCodeInput('');
+      setSessionMeta(res.session);
+      setActiveSessions(res.sessions);
       setAuthPhase('authenticated');
       await loadAuthenticatedDashboard();
-    } catch (err: any) {
-      setAuthError(err?.message || 'Recovery failed.');
+    } catch (err: unknown) {
+      setAuthError(err instanceof Error ? err.message : 'Recovery code verification failed.');
     } finally {
       setAuthBusy(false);
     }
   };
 
   const handleSignOut = async () => {
-    try {
-      await devFetch('/api/dev/logout', { method: 'POST' });
-    } catch {}
-    await clearAuthenticatedToken();
+    await authService.signOut().catch(() => {});
     setSessionMeta(null);
     setActiveSessions([]);
-    setChallengeToken('');
+    setChallengeId('');
+    setAuthError('');
     setAuthPhase('login');
+  };
+
+  const handleResetCorruptedVault = async () => {
+    setAuthBusy(true);
+    setAuthError('');
+    try {
+      await authService.resetCorruptedVault();
+      setCorruptedMsg('');
+      setConfirmCorruptReset(false);
+      setEmailInput('');
+      setPasswordInput('');
+      setConfirmPasswordInput('');
+      setChallengeId('');
+      setAuthPhase('claim');
+    } catch (err: unknown) {
+      setCorruptedMsg(
+        err instanceof Error ? err.message : 'Could not reset damaged local owner vault.'
+      );
+    } finally {
+      setAuthBusy(false);
+    }
   };
 
   const handleRevokeSession = async (sessionId: string) => {
     setSessionActionMsg('');
     try {
-      const res = await devFetch('/api/dev/sessions/revoke', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sessionId }),
-      });
-      if (res.ok) {
-        setSessionActionMsg('Session revoked.');
-        await loadAuthenticatedDashboard();
+      const res = await authService.revokeSession(sessionId);
+      setActiveSessions(res.sessions);
+      setSessionActionMsg('Session revoked.');
+      if (res.revokedCurrent) {
+        setSessionMeta(null);
+        setAuthPhase('login');
       }
-    } catch {}
+    } catch (err: unknown) {
+      setSessionActionMsg(err instanceof Error ? err.message : 'Could not revoke session.');
+    }
   };
 
   const handleRevokeOtherSessions = async () => {
     setSessionActionMsg('');
     try {
-      const res = await devFetch('/api/dev/sessions/revoke-all', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ keepCurrent: true }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (res.ok) {
-        setSessionActionMsg(`Revoked ${data.revokedCount ?? 0} other session(s).`);
-        await loadAuthenticatedDashboard();
-      }
-    } catch {}
+      const res = await authService.revokeOtherSessions();
+      setActiveSessions(res.sessions);
+      setSessionActionMsg(`Revoked ${res.revokedCount} other session(s).`);
+    } catch (err: unknown) {
+      setSessionActionMsg(err instanceof Error ? err.message : 'Could not revoke sessions.');
+    }
   };
 
   const handleRegenerateRecoveryCodes = async (e: React.FormEvent) => {
@@ -835,132 +687,43 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
     setRegenBusy(true);
     setSessionActionMsg('');
     try {
-      const res = await devFetch('/api/dev/recovery-codes/regenerate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code: regenTotpInput.trim() }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setSessionActionMsg(data.error || 'Could not regenerate recovery codes.');
-        return;
-      }
+      const res = await authService.regenerateRecoveryCodes(regenTotpInput.trim());
       setRegenTotpInput('');
-      if (Array.isArray(data.recoveryCodes)) {
-        setRevealedRecoveryCodes(data.recoveryCodes);
-        setAuthPhase('recovery_reveal');
-      }
+      setSessionMeta(res.session);
+      setActiveSessions(res.sessions);
+      setRevealedRecoveryCodes(res.recoveryCodes);
+      setAuthPhase('recovery_reveal');
+    } catch (err: unknown) {
+      setSessionActionMsg(
+        err instanceof Error ? err.message : 'Could not regenerate recovery codes.'
+      );
     } finally {
       setRegenBusy(false);
     }
   };
 
   const handleCheckAllWorkers = async () => {
-    setCheckingAllWorkers(true);
-    try {
-      const res = await devFetch('/api/dev/gateway/servers/check-all', { method: 'POST' });
-      const data = await res.json().catch(() => ({}));
-      if (res.ok && Array.isArray(data.servers)) {
-        syncWorkersIntoState(data.servers);
-        if (data.summary) setGatewaySummary(data.summary);
-      }
-    } finally {
-      setCheckingAllWorkers(false);
-    }
+    setCheckingAllWorkers(false);
   };
 
   const handleCheckSingleWorker = async (id: WorkerId) => {
-    setWorkerBusyId(id);
-    setWorkerStatusMsg((p) => ({ ...p, [id]: '' }));
-    try {
-      const res = await devFetch(`/api/dev/gateway/servers/${id}/check`, { method: 'POST' });
-      const data = await res.json().catch(() => ({}));
-      if (res.ok && data.server) {
-        setGatewayWorkers((prev) => prev.map((w) => (w.id === id ? data.server : w)));
-        if (data.summary) setGatewaySummary(data.summary);
-        setWorkerStatusMsg((p) => ({
-          ...p,
-          [id]:
-            data.server.healthStatus === 'healthy'
-              ? `Online (${data.server.lastLatencyMs ?? 0}ms)`
-              : data.server.lastErrorReason || data.server.healthStatus,
-        }));
-      } else {
-        setWorkerStatusMsg((p) => ({ ...p, [id]: data.error || 'Probe failed' }));
-      }
-    } finally {
-      setWorkerBusyId(null);
-    }
+    setWorkerStatusMsg((p) => ({
+      ...p,
+      [id]: 'Multi-node Gateway admin is not active in local standalone mode.',
+    }));
   };
 
   const handleSaveWorker = async (id: WorkerId) => {
-    const draft = workerDrafts[id];
-    if (!draft) return;
-    setWorkerBusyId(id);
-    setWorkerStatusMsg((p) => ({ ...p, [id]: '' }));
-    try {
-      const payload: Record<string, unknown> = {
-        name: draft.name.trim(),
-        url: draft.url.trim(),
-        enabled: draft.enabled,
-        priority: Number(draft.priority) || 1,
-        clearApiKey: draft.clearApiKey,
-      };
-      if (draft.apiKey.trim()) {
-        payload.apiKey = draft.apiKey.trim();
-      }
-      const res = await devFetch(`/api/dev/gateway/servers/${id}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setWorkerStatusMsg((p) => ({ ...p, [id]: data.error || 'Save failed' }));
-        return;
-      }
-      if (data.server) {
-        setGatewayWorkers((prev) => prev.map((w) => (w.id === id ? data.server : w)));
-        setWorkerDrafts((prev) => ({
-          ...prev,
-          [id]: {
-            name: data.server.name,
-            url: data.server.url || '',
-            apiKey: '',
-            clearApiKey: false,
-            enabled: data.server.enabled,
-            priority: data.server.priority,
-          },
-        }));
-      }
-      if (data.summary) setGatewaySummary(data.summary);
-      setWorkerStatusMsg((p) => ({ ...p, [id]: 'Saved node configuration' }));
-    } finally {
-      setWorkerBusyId(null);
-    }
+    setWorkerStatusMsg((p) => ({
+      ...p,
+      [id]: 'Multi-node Gateway admin is not active in local standalone mode.',
+    }));
   };
 
   const handleSaveGatewaySettings = async (e: React.FormEvent) => {
     e.preventDefault();
-    setSavingGatewaySettings(true);
-    setGatewaySettingsToast('');
-    try {
-      const res = await devFetch('/api/dev/gateway/settings', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(gatewaySettings),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (res.ok && data.settings) {
-        setGatewaySettings(data.settings);
-        if (data.summary) setGatewaySummary(data.summary);
-        setGatewaySettingsToast('Gateway routing rules saved.');
-      } else {
-        setGatewaySettingsToast(data.error || 'Failed to save gateway settings.');
-      }
-    } finally {
-      setSavingGatewaySettings(false);
-    }
+    setSavingGatewaySettings(false);
+    setGatewaySettingsToast('Gateway routing rules require an active Gateway node orchestrator.');
   };
 
   const handleRunSpeedTest = async () => {
@@ -1200,51 +963,57 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
             {authPhase === 'probing' && (
               <div className="rounded-2xl bg-[#161618] border border-white/[0.08] p-6 flex flex-col items-center text-center gap-3">
                 <Loader2 className="w-7 h-7 text-accent animate-spin" />
-                <div className="text-sm font-semibold text-white">Connecting to Gateway</div>
+                <div className="text-sm font-semibold text-white">Unlocking Local Owner Vault</div>
                 <p className="text-xs text-neutral-400">
-                  Verifying backend route, owner credentials state, and device session...
+                  Verifying encrypted on-device credentials and local session...
                 </p>
               </div>
             )}
 
-            {authPhase === 'unreachable' && (
+            {authPhase === 'corrupted' && (
               <div className="rounded-2xl bg-[#161618] border border-red-500/30 p-4 space-y-3">
                 <div className="flex items-start gap-2.5">
                   <AlertCircle className="w-5 h-5 text-red-400 shrink-0 mt-0.5" />
                   <div className="space-y-1 min-w-0">
-                    <div className="text-sm font-bold text-white">Gateway Unavailable</div>
+                    <div className="text-sm font-bold text-white">
+                      Local Owner Vault Unavailable
+                    </div>
                     <p className="text-xs text-red-200 leading-relaxed">
-                      {probeErrorMsg || 'Could not reach OmniDrop authentication endpoint.'}
+                      {corruptedMsg ||
+                        'The encrypted local owner vault could not be decrypted or is damaged.'}
                     </p>
                   </div>
                 </div>
 
-                {probeDiagnostics?.probes && probeDiagnostics.probes.length > 0 && (
-                  <div className="rounded-xl bg-black/70 border border-white/[0.06] p-3 space-y-1.5 text-[11px]">
-                    <div className="font-semibold text-neutral-300">Connection Probe Trace</div>
-                    {probeDiagnostics.probes.map((p, idx) => (
-                      <div
-                        key={idx}
-                        className="flex items-center justify-between text-neutral-400 tabular-nums"
-                      >
-                        <span className="truncate">{p.endpoint}</span>
-                        <span>
-                          {p.httpStatus !== null ? `HTTP ${p.httpStatus}` : p.outcome} •{' '}
-                          {p.elapsedMs}ms
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                <button
-                  type="button"
-                  onClick={initializeSessionFlow}
-                  className="vis-btn w-full min-h-[44px] py-2.5 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  <span>Retry Connection</span>
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={initializeSessionFlow}
+                    disabled={authBusy}
+                    className="vis-btn flex-1 min-h-[44px] py-2.5 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Retry Unlock</span>
+                  </button>
+                  {!confirmCorruptReset ? (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmCorruptReset(true)}
+                      className="vis-btn-secondary px-4 min-h-[44px] py-2.5 rounded-xl text-xs font-semibold text-red-300"
+                    >
+                      Reset Vault
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={handleResetCorruptedVault}
+                      disabled={authBusy}
+                      className="px-4 min-h-[44px] py-2.5 rounded-xl text-xs font-semibold bg-red-600 hover:bg-red-500 text-white"
+                    >
+                      Confirm Reset
+                    </button>
+                  )}
+                </div>
               </div>
             )}
 
@@ -1254,12 +1023,16 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
                 className="rounded-2xl bg-[#161618] border border-white/[0.08] p-4 space-y-3.5"
               >
                 <div className="space-y-1">
-                  <div className="flex items-center gap-2">
-                    <ShieldCheck className="w-4 h-4 text-accent" />
-                    <h3 className="text-sm font-bold text-white">First-Run Owner Setup</h3>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <ShieldCheck className="w-4 h-4 text-accent" />
+                      <h3 className="text-sm font-bold text-white">First-Run Owner Setup</h3>
+                    </div>
+                    <span className="text-[11px] text-neutral-400">On-Device Offline</span>
                   </div>
                   <p className="text-xs text-neutral-400 leading-relaxed">
-                    Claim owner access on this Gateway and pair a 6-digit authenticator app.
+                    Create your local owner account in encrypted device storage and pair a 6-digit
+                    authenticator app. No backend connection required.
                   </p>
                 </div>
 
@@ -1330,11 +1103,12 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
                       <h3 className="text-sm font-bold text-white">Owner Sign In</h3>
                     </div>
                     <span className="text-[11px] text-neutral-400">
-                      {persistenceMode === 'persistent_disk' ? 'Persistent State' : 'Ephemeral'}
+                      {formatStorageBackendLabel(storageBackend)}
                     </span>
                   </div>
                   <p className="text-xs text-neutral-400">
-                    Authenticate with your owner credentials and 2FA code to unlock gateway controls.
+                    Authenticate offline with your local owner credentials and 2FA code to unlock
+                    Developer Options.
                   </p>
                 </div>
 
@@ -1633,7 +1407,7 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
               </div>
             )}
 
-            {/* Collapsible Client Gateway Endpoint Config even before login */}
+            {/* Collapsible Client Gateway Endpoint Config accessible offline without backend auth */}
             <div className="pt-1">
               <button
                 type="button"
@@ -1648,16 +1422,7 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
                 )}
               </button>
               {showClientEndpointEditor && (
-                <div className="mt-3 space-y-3">
-                  {renderClientGatewayCard()}
-                  <button
-                    type="button"
-                    onClick={initializeSessionFlow}
-                    className="vis-btn-secondary w-full min-h-[44px] rounded-xl text-xs font-semibold"
-                  >
-                    Reconnect &amp; Re-probe Gateway
-                  </button>
-                </div>
+                <div className="mt-3 space-y-3">{renderClientGatewayCard()}</div>
               )}
             </div>
           </div>
@@ -1715,9 +1480,17 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
               <div className="rounded-2xl bg-[#161618] border border-white/[0.08] p-4 space-y-3.5">
                 <div className="flex items-center justify-between gap-2">
                   <div>
-                    <div className="text-xs text-neutral-400">Gateway Cluster Status</div>
+                    <div className="text-xs text-neutral-400">Downloader Endpoint Status</div>
                     <div className="text-lg font-bold text-white flex items-center gap-2 mt-0.5 capitalize">
-                      <span>{gatewaySummary?.overallStatus || (serverReachable === 'online' ? 'Online' : 'Offline')}</span>
+                      <span>
+                        {gatewaySummary?.overallStatus ||
+                          (serverReachable === 'online' ? 'Online' : 'Offline')}
+                      </span>
+                      {serverReachable === 'online' && serverPingMs !== null && (
+                        <span className="text-xs font-semibold text-emerald-400 tabular-nums">
+                          {serverPingMs}ms
+                        </span>
+                      )}
                       {gatewaySummary && (
                         <span className="text-xs font-semibold text-accent tabular-nums">
                           {gatewaySummary.onlineCount}/4 Active
@@ -1782,7 +1555,7 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
                   </>
                 ) : (
                   <p className="text-xs text-neutral-400">
-                    Connected directly to worker endpoint (4-node Gateway orchestrator unavailable on this URL).
+                    Developer Control Center unlocked locally ({formatStorageBackendLabel(storageBackend)}). Configure or test server URLs anytime in the Settings tab.
                   </p>
                 )}
               </div>
@@ -1928,32 +1701,20 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
           {/* -------------------- TAB 2: DIAGNOSTICS -------------------- */}
           {activeTab === 'diagnostics' && (
             <>
-              {/* Connection Probe Trace */}
-              {probeDiagnostics && probeDiagnostics.probes.length > 0 && (
-                <div className="rounded-2xl bg-[#161618] border border-white/[0.08] p-4 space-y-2.5">
+              {/* Local Owner Security Summary */}
+              {sessionMeta && (
+                <div className="rounded-2xl bg-[#161618] border border-white/[0.08] p-4 space-y-2 text-xs">
                   <div className="flex items-center justify-between">
-                    <h3 className="text-sm font-bold text-white">Gateway Auth Probe Trace</h3>
-                    <span className="text-xs text-neutral-400 capitalize">
-                      Role: {probeDiagnostics.serverRole}
-                    </span>
+                    <h3 className="text-sm font-bold text-white">Local Security Vault</h3>
+                    <span className="text-emerald-400 font-semibold">Unlocked Locally</span>
                   </div>
-                  <div className="space-y-1.5 text-xs tabular-nums">
-                    {probeDiagnostics.probes.map((p, i) => (
-                      <div
-                        key={i}
-                        className="px-3 py-2 rounded-xl bg-black/60 border border-white/[0.06] flex items-center justify-between"
-                      >
-                        <span className="text-neutral-200 font-mono">{p.endpoint}</span>
-                        <span
-                          className={
-                            p.outcome === 'ok' ? 'text-emerald-400' : 'text-amber-400'
-                          }
-                        >
-                          {p.httpStatus !== null ? `HTTP ${p.httpStatus}` : p.outcome} •{' '}
-                          {p.elapsedMs}ms
-                        </span>
-                      </div>
-                    ))}
+                  <div className="flex justify-between text-neutral-400">
+                    <span>Storage Protection</span>
+                    <span className="text-white">{formatStorageBackendLabel(sessionMeta.storageBackend)}</span>
+                  </div>
+                  <div className="flex justify-between text-neutral-400">
+                    <span>Owner Account</span>
+                    <span className="text-white">{sessionMeta.email}</span>
                   </div>
                 </div>
               )}

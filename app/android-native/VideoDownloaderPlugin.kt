@@ -96,6 +96,8 @@ class VideoDownloaderPlugin : Plugin() {
         private const val DEV_SECURE_PREFS_NAME = "omnidrop_dev_secure"
         private const val DEV_SECURE_TOKEN_KEY = "dev_session_enc_v1"
         private const val DEV_KEYSTORE_ALIAS = "omnidrop_dev_session_aes_key"
+        private const val DEV_LOCAL_VAULT_PREF_KEY = "local_dev_auth_vault_enc_v1"
+        private const val DEV_LOCAL_VAULT_KEYSTORE_ALIAS = "omnidrop_local_dev_vault_aes_key"
 
         const val REQUEST_CODE_DELETE = 7101
         const val REQUEST_CODE_RENAME = 7102
@@ -5446,10 +5448,10 @@ class VideoDownloaderPlugin : Plugin() {
         }.start()
     }
 
-    private fun getOrCreateDevKeystoreKey(): SecretKey {
+    private fun getOrCreateKeystoreSecretKey(alias: String): SecretKey {
         val keyStore = KeyStore.getInstance("AndroidKeyStore")
         keyStore.load(null)
-        val existing = keyStore.getKey(DEV_KEYSTORE_ALIAS, null) as? SecretKey
+        val existing = keyStore.getKey(alias, null) as? SecretKey
         if (existing != null) return existing
 
         val keyGenerator = KeyGenerator.getInstance(
@@ -5457,7 +5459,7 @@ class VideoDownloaderPlugin : Plugin() {
             "AndroidKeyStore"
         )
         val spec = KeyGenParameterSpec.Builder(
-            DEV_KEYSTORE_ALIAS,
+            alias,
             KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
         )
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
@@ -5467,6 +5469,86 @@ class VideoDownloaderPlugin : Plugin() {
             .build()
         keyGenerator.init(spec)
         return keyGenerator.generateKey()
+    }
+
+    private fun getOrCreateDevKeystoreKey(): SecretKey {
+        return getOrCreateKeystoreSecretKey(DEV_KEYSTORE_ALIAS)
+    }
+
+    @PluginMethod
+    fun saveLocalDevAuthVault(call: PluginCall) {
+        val vault = call.getString("vault")?.trim() ?: ""
+        if (vault.isBlank()) {
+            call.reject("Vault payload is required")
+            return
+        }
+        try {
+            val key = getOrCreateKeystoreSecretKey(DEV_LOCAL_VAULT_KEYSTORE_ALIAS)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, key)
+            val iv = cipher.iv
+            val encryptedBytes = cipher.doFinal(vault.toByteArray(Charsets.UTF_8))
+            val payload = Base64.encodeToString(iv, Base64.NO_WRAP) + ":" +
+                Base64.encodeToString(encryptedBytes, Base64.NO_WRAP)
+
+            val prefs = context.getSharedPreferences(DEV_SECURE_PREFS_NAME, Context.MODE_PRIVATE)
+            val committed = prefs.edit().putString(DEV_LOCAL_VAULT_PREF_KEY, payload).commit()
+            call.resolve(JSObject().apply { this.put("saved", committed) })
+        } catch (t: Throwable) {
+            call.reject("Failed to store local owner vault in Android Keystore: ${t.message}")
+        }
+    }
+
+    @PluginMethod
+    fun getLocalDevAuthVault(call: PluginCall) {
+        try {
+            val prefs = context.getSharedPreferences(DEV_SECURE_PREFS_NAME, Context.MODE_PRIVATE)
+            if (!prefs.contains(DEV_LOCAL_VAULT_PREF_KEY)) {
+                call.resolve(JSObject().apply {
+                    this.put("vault", JSONObject.NULL)
+                    this.put("corrupted", false)
+                })
+                return
+            }
+            val payload = prefs.getString(DEV_LOCAL_VAULT_PREF_KEY, null)
+            if (payload.isNullOrBlank() || !payload.contains(":")) {
+                call.resolve(JSObject().apply {
+                    this.put("vault", JSONObject.NULL)
+                    this.put("corrupted", true)
+                    this.put("error", "Encrypted local owner vault payload is malformed.")
+                })
+                return
+            }
+            val parts = payload.split(":", limit = 2)
+            val iv = Base64.decode(parts[0], Base64.NO_WRAP)
+            val cipherBytes = Base64.decode(parts[1], Base64.NO_WRAP)
+
+            val key = getOrCreateKeystoreSecretKey(DEV_LOCAL_VAULT_KEYSTORE_ALIAS)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+            val plain = String(cipher.doFinal(cipherBytes), Charsets.UTF_8)
+            call.resolve(JSObject().apply {
+                this.put("vault", plain)
+                this.put("corrupted", false)
+            })
+        } catch (t: Throwable) {
+            call.resolve(JSObject().apply {
+                this.put("vault", JSONObject.NULL)
+                this.put("corrupted", true)
+                this.put("error", "Unable to decrypt local owner vault (${t.javaClass.simpleName}).")
+            })
+        }
+    }
+
+    @PluginMethod
+    fun clearLocalDevAuthVault(call: PluginCall) {
+        try {
+            val committed = context.getSharedPreferences(DEV_SECURE_PREFS_NAME, Context.MODE_PRIVATE)
+                .edit().remove(DEV_LOCAL_VAULT_PREF_KEY).commit()
+            call.resolve(JSObject().apply { this.put("cleared", committed) })
+        } catch (t: Throwable) {
+            call.reject("Failed to clear local owner vault: ${t.message}")
+        }
     }
 
     @PluginMethod
@@ -5486,7 +5568,7 @@ class VideoDownloaderPlugin : Plugin() {
                 Base64.encodeToString(encryptedBytes, Base64.NO_WRAP)
 
             val prefs = context.getSharedPreferences(DEV_SECURE_PREFS_NAME, Context.MODE_PRIVATE)
-            prefs.edit().putString(DEV_SECURE_TOKEN_KEY, payload).apply()
+            prefs.edit().putString(DEV_SECURE_TOKEN_KEY, payload).commit()
             call.resolve(JSObject().apply { this.put("saved", true) })
         } catch (t: Throwable) {
             call.reject("Failed to store session in Android Keystore: ${t.message}")

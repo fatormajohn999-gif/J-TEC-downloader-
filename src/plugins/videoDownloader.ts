@@ -187,6 +187,9 @@ export interface VideoDownloaderPlugin {
   saveDevSessionToken(options: { token: string }): Promise<{ saved: boolean }>;
   getDevSessionToken(): Promise<{ token: string | null }>;
   clearDevSessionToken(): Promise<{ cleared: boolean }>;
+  saveLocalDevAuthVault(options: { vault: string }): Promise<{ saved: boolean }>;
+  getLocalDevAuthVault(): Promise<{ vault: string | null; corrupted?: boolean; error?: string }>;
+  clearLocalDevAuthVault(): Promise<{ cleared: boolean }>;
   getNativeServerConfig(): Promise<{
     gatewayUrl?: string;
     backendUrl: string;
@@ -704,6 +707,15 @@ const VideoDownloaderWeb: VideoDownloaderPlugin = {
     return { token: null };
   },
   async clearDevSessionToken() {
+    return { cleared: true };
+  },
+  async saveLocalDevAuthVault() {
+    return { saved: false };
+  },
+  async getLocalDevAuthVault() {
+    return { vault: null, corrupted: false };
+  },
+  async clearLocalDevAuthVault() {
     return { cleared: true };
   },
   async getNativeServerConfig() {

@@ -424,7 +424,7 @@ test('4. Origin isolation blocks untrusted origins and enforces CSRF check on co
   }
 });
 
-test('5. Hidden 7-tap entry preserved and DeveloperScreen uses memory/Keystore auth without localStorage or sessionStorage', () => {
+test('5. Hidden 7-tap entry preserved and DeveloperScreen uses encrypted local auth without backend auth routes or localStorage/sessionStorage', () => {
   const aboutPath = path.resolve(process.cwd(), 'src/components/AboutScreen.tsx');
   const aboutSrc = fs.readFileSync(aboutPath, 'utf8');
   assert.equal(aboutSrc.includes('handleVersionTap'), true);
@@ -436,14 +436,22 @@ test('5. Hidden 7-tap entry preserved and DeveloperScreen uses memory/Keystore a
   const devUiSrc = fs.readFileSync(devUiPath, 'utf8');
   assert.equal(devUiSrc.includes('localStorage'), false);
   assert.equal(devUiSrc.includes('sessionStorage'), false);
-  assert.equal(devUiSrc.includes('/api/dev/login'), true);
-  assert.equal(devUiSrc.includes('/api/dev/totp/enroll'), true);
-  assert.equal(devUiSrc.includes('/api/dev/totp/verify'), true);
-  assert.equal(devUiSrc.includes('/api/dev/recovery'), true);
-  assert.equal(devUiSrc.includes('/api/dev/session'), true);
-  assert.equal(devUiSrc.includes('/api/dev/claim'), true);
-  assert.equal(devUiSrc.includes('/api/dev/gateway/overview'), true);
-  assert.equal(devUiSrc.includes('saveDevSessionToken'), true);
-  assert.equal(devUiSrc.includes('getDevSessionToken'), true);
-  assert.equal(devUiSrc.includes('clearDevSessionToken'), true);
+  assert.equal(devUiSrc.includes('/api/dev/status'), false);
+  assert.equal(devUiSrc.includes('/dev/status'), false);
+  assert.equal(devUiSrc.includes('/api/dev/login'), false);
+  assert.equal(devUiSrc.includes('/api/dev/session'), false);
+  assert.equal(devUiSrc.includes('/api/dev/claim'), false);
+  assert.equal(devUiSrc.includes('/api/dev/totp/'), false);
+  assert.equal(devUiSrc.includes('/api/dev/recovery'), false);
+  assert.equal(devUiSrc.includes('localDevAuth'), true);
+  assert.equal(devUiSrc.includes('testBothServers'), true);
+
+  const localAuthPath = path.resolve(process.cwd(), 'src/services/localDevAuth.ts');
+  const localAuthSrc = fs.readFileSync(localAuthPath, 'utf8');
+  assert.equal(localAuthSrc.includes('localStorage'), false);
+  assert.equal(localAuthSrc.includes('sessionStorage'), false);
+  assert.equal(localAuthSrc.includes('saveLocalDevAuthVault'), true);
+  assert.equal(localAuthSrc.includes('getLocalDevAuthVault'), true);
+  assert.equal(localAuthSrc.includes('clearLocalDevAuthVault'), true);
 });
+
