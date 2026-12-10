@@ -617,7 +617,14 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
           setActiveServerRole('backup');
           setActiveRemainingMs(10 * 60 * 1000);
         }
-        void loadGatewayOverview();
+        const anyAdminMounted =
+          (both.primary.ok && both.primary.gatewayAdminMounted !== false) ||
+          (Boolean(both.backup?.ok) && both.backup?.gatewayAdminMounted !== false);
+        if (!anyAdminMounted) {
+          setGatewayEndpointMissing(true);
+        } else if (authPhase === 'authenticated') {
+          void loadGatewayOverview();
+        }
       } else {
         setTestStatus('error');
         setTestResult(both.primary.error || both.backup?.error || 'Gateway unreachable');
