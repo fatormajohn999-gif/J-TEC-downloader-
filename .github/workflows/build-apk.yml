@@ -240,7 +240,12 @@ jobs:
               <color name="colorPrimaryDark">#000000</color>
               <color name="colorAccent">#FF5722</color>
               <color name="omnidrop_black">#000000</color>
-              <color name="ic_launcher_background">#000000</color>
+          </resources>
+          """)
+
+          open(res + "/values/ic_launcher_background.xml", "w").write("""<?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="ic_launcher_background">#111214</color>
           </resources>
           """)
 
@@ -449,13 +454,38 @@ jobs:
       - name: Sync Capacitor
         run: npx cap sync android
 
+      - name: Verify Android Resources (No Duplicates)
+        run: |
+          python3 - <<'PY'
+          import glob, os, xml.etree.ElementTree as ET
+          seen = {}
+          ic_bg_files = []
+          for vdir in sorted(glob.glob("android/app/src/main/res/values*")):
+              qual = os.path.basename(vdir)
+              for xml_path in sorted(glob.glob(os.path.join(vdir, "*.xml"))):
+                  root = ET.parse(xml_path).getroot()
+                  for el in root:
+                      name = el.get("name")
+                      if not name:
+                          continue
+                      key = (qual, el.tag, name)
+                      if key in seen:
+                          raise SystemExit(f"Duplicate Android resource {key}: {seen[key]} vs {xml_path}")
+                      seen[key] = xml_path
+                      if el.tag == "color" and name == "ic_launcher_background":
+                          ic_bg_files.append(xml_path)
+          if len(ic_bg_files) != 1:
+              raise SystemExit(f"Expected exactly 1 color/ic_launcher_background definition, found {ic_bg_files}")
+          print(f"Verified Android XML resources: {len(seen)} entries, single ic_launcher_background in {ic_bg_files[0]}")
+          PY
+
       - name: Make Gradle Wrapper Executable
         run: chmod +x android/gradlew
 
       - name: Build Debug APK with Gradle
         run: |
           cd android
-          ./gradlew assembleDebug --console=plain > ../gradle-build.log 2>&1 || {
+          { ./gradlew :app:mergeDebugResources --console=plain && ./gradlew :app:assembleDebug --console=plain; } > ../gradle-build.log 2>&1 || {
             cd ..
             # Compact list of the real compile errors: file, line, message
             awk '/^e: /{p=1; print; next} p && /^[ \t]/{print; next} {p=0}' gradle-build.log | sed -E 's#file:///home/runner/work/[^/]+/[^/]+/##' | sed -E 's#android/app/src/main/java/com/omnidrop/app/##' | awk '!seen[$0]++' > compile-errors.txt || true

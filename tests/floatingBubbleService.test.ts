@@ -170,3 +170,78 @@ test('VideoDownloaderPlugin.kt and QuickTileService.kt propagate syncService sta
   assert.match(tileKt, /if \(newState && !syncRes\.started\)/);
   assert.match(tileKt, /Tile\.STATE_INACTIVE/);
 });
+
+test('Patched Capacitor Android resources have zero duplicate declarations and keep one canonical color/ic_launcher_background', () => {
+  const workflowPath = path.join(ROOT, '.github/workflows/build-apk.yml');
+  const workflow = fs.readFileSync(workflowPath, 'utf8');
+  const templateTar = path.join(ROOT, 'node_modules/@capacitor/cli/assets/android-template.tar.gz');
+  assert.ok(fs.existsSync(templateTar), 'Capacitor android-template.tar.gz must exist');
+
+  // Extract the exact resource-writing block from build-apk.yml (# ---- Dark System Bar Theme & Colors ... # ---- Kotlin support in Gradle ----)
+  const blockMatch = workflow.match(
+    /\n([ \t]*# ---- Dark System Bar Theme & Colors[\s\S]*?)(?=\n\s+# ---- Kotlin support in Gradle ----)/
+  );
+  assert.ok(blockMatch, 'build-apk.yml must contain Dark System Bar Theme & Colors patch block');
+
+  // Extract the verification python block as well to test it end-to-end
+  const verifyMatch = workflow.match(
+    /- name: Verify Android Resources \(No Duplicates\)\n\s+run: \|\n\s+python3 - <<'PY'\n([\s\S]*?)\n\s+PY/
+  );
+  assert.ok(verifyMatch, 'build-apk.yml must contain Verify Android Resources (No Duplicates) step');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnidrop-res-test-'));
+  try {
+    const androidDir = path.join(tmpDir, 'android');
+    fs.mkdirSync(androidDir, { recursive: true });
+    execFileSync('tar', ['-xzf', templateTar, '-C', androidDir, 'app/src/main/res']);
+
+    const dedent = (text: string) => {
+      const lines = text.split('\n');
+      const nonEmpty = lines.filter((l) => l.trim().length > 0);
+      const minIndent = Math.min(...nonEmpty.map((l) => l.match(/^\s*/)?.[0].length ?? 0));
+      return lines.map((l) => l.slice(minIndent)).join('\n');
+    };
+
+    const patchScript = `
+import os, glob, xml.etree.ElementTree as ET
+os.chdir(${JSON.stringify(tmpDir)})
+${dedent(blockMatch[1])}
+${dedent(verifyMatch[1])}
+
+# Confirm adaptive launcher icon XMLs and styles resolve every referenced @color
+res_root = "android/app/src/main/res"
+declared_colors = set()
+for xml_path in glob.glob(os.path.join(res_root, "values*", "*.xml")):
+    root = ET.parse(xml_path).getroot()
+    for el in root:
+        if el.tag == "color" and el.get("name"):
+            declared_colors.add(el.get("name"))
+
+assert "ic_launcher_background" in declared_colors, "Missing color/ic_launcher_background"
+colors_xml_root = ET.parse(os.path.join(res_root, "values/colors.xml")).getroot()
+colors_xml_names = {el.get("name") for el in colors_xml_root if el.tag == "color"}
+assert "ic_launcher_background" not in colors_xml_names, "values/colors.xml must NOT redefine ic_launcher_background"
+
+bg_xml_root = ET.parse(os.path.join(res_root, "values/ic_launcher_background.xml")).getroot()
+bg_color_els = [el for el in bg_xml_root if el.tag == "color" and el.get("name") == "ic_launcher_background"]
+assert len(bg_color_els) == 1
+assert (bg_color_els[0].text or "").strip().upper() == "#111214"
+
+import re
+for check_xml in (
+    "values/styles.xml",
+    "mipmap-anydpi-v26/ic_launcher.xml",
+    "mipmap-anydpi-v26/ic_launcher_round.xml",
+):
+    raw = open(os.path.join(res_root, check_xml)).read()
+    for ref in re.findall(r"@color/([A-Za-z0-9_]+)", raw):
+        assert ref in declared_colors, f"Unresolved @color/{ref} in {check_xml}"
+`;
+
+    const res = spawnSync('python3', ['-c', patchScript], { encoding: 'utf8' });
+    assert.equal(res.status, 0, `Android resource validation failed:\n${res.stderr || res.stdout}`);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
