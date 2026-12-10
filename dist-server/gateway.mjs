@@ -1,6 +1,6 @@
 // gateway.ts
 import "dotenv/config";
-import express2 from "express";
+import express3 from "express";
 import http3 from "node:http";
 import crypto3 from "node:crypto";
 import cors from "cors";
@@ -17,6 +17,7 @@ import QRCode from "qrcode";
 
 // server/gateway/types.ts
 var WORKER_SLOTS = [1, 2, 3, 4];
+var MAX_HEALTH_HISTORY = 20;
 function slotToWorkerId(slot) {
   return `server-${slot}`;
 }
@@ -427,7 +428,7 @@ function createDevAuthController(options = {}) {
       res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
       res.setHeader(
         "Access-Control-Allow-Headers",
-        "Content-Type, Authorization, X-Requested-With, x-api-key"
+        "Content-Type, Authorization, X-Requested-With, x-api-key, x-gateway-admin-key, x-idempotency-key, x-request-id"
       );
       res.setHeader("Access-Control-Max-Age", "600");
     }
@@ -530,6 +531,14 @@ function createDevAuthController(options = {}) {
     });
     return { sessionToken, session: record };
   }
+  function verifyGatewayAdminKey(req) {
+    const configuredAdminKey = (env.GATEWAY_ADMIN_KEY || "").trim();
+    if (!configuredAdminKey) return false;
+    const raw = req.headers["x-gateway-admin-key"];
+    const provided = typeof raw === "string" ? raw.trim() : "";
+    if (!provided) return false;
+    return timingSafeEqualStr(provided, configuredAdminKey);
+  }
   function requireOwnerSession(req, res, next) {
     const active = resolveActiveSession(req);
     if (!active) {
@@ -541,6 +550,20 @@ function createDevAuthController(options = {}) {
     req.devSession = active.record;
     next();
   }
+  function requireGatewayAccess(req, res, next) {
+    const active = resolveActiveSession(req);
+    if (active) {
+      req.devSession = active.record;
+      return next();
+    }
+    if (verifyGatewayAdminKey(req)) {
+      return next();
+    }
+    return res.status(401).json({
+      error: "Gateway admin authentication required (owner session or valid x-gateway-admin-key).",
+      code: "GATEWAY_AUTH_REQUIRED"
+    });
+  }
   const router = express.Router();
   router.use(devCorsMiddleware);
   router.use((_req, res, next) => {
@@ -548,7 +571,12 @@ function createDevAuthController(options = {}) {
     res.setHeader("Pragma", "no-cache");
     next();
   });
-  router.use(requireApiKey);
+  router.use((req, res, next) => {
+    if (req.path.startsWith("/gateway") && verifyGatewayAdminKey(req)) {
+      return next();
+    }
+    return requireApiKey(req, res, next);
+  });
   router.use(requireCsrfOnMutation);
   router.get("/status", (req, res) => {
     const creds = getEffectiveOwnerCredentials();
@@ -915,7 +943,7 @@ function createDevAuthController(options = {}) {
   });
   if (options.gateway) {
     const gw = options.gateway;
-    router.get("/gateway/overview", requireOwnerSession, (_req, res) => {
+    router.get("/gateway/overview", requireGatewayAccess, (_req, res) => {
       return res.json({
         summary: gw.store.getGatewaySummary(),
         servers: gw.store.getPublicServers(),
@@ -926,31 +954,31 @@ function createDevAuthController(options = {}) {
         }
       });
     });
-    router.get("/gateway/servers", requireOwnerSession, (_req, res) => {
+    router.get("/gateway/servers", requireGatewayAccess, (_req, res) => {
       return res.json({
         summary: gw.store.getGatewaySummary(),
         servers: gw.store.getPublicServers()
       });
     });
-    router.post("/gateway/servers/check-all", requireOwnerSession, async (_req, res) => {
-      const servers = await gw.health.checkAllServers();
+    router.post("/gateway/servers/check-all", requireGatewayAccess, async (_req, res) => {
+      const servers = await gw.health.checkAllServers({ force: true });
       return res.json({
         servers,
         summary: gw.store.getGatewaySummary()
       });
     });
-    router.post("/gateway/servers/:id/check", requireOwnerSession, async (req, res) => {
+    router.post("/gateway/servers/:id/check", requireGatewayAccess, async (req, res) => {
       const id = String(req.params.id || "").trim();
       if (!isValidWorkerId(id)) {
         return res.status(404).json({ error: "Unknown worker node id" });
       }
-      const server = await gw.health.checkServer(id);
+      const server = await gw.health.checkServer(id, { force: true });
       return res.json({
         server,
         summary: gw.store.getGatewaySummary()
       });
     });
-    router.post("/gateway/servers/:id", requireOwnerSession, (req, res) => {
+    router.post("/gateway/servers/:id", requireGatewayAccess, (req, res) => {
       const id = String(req.params.id || "").trim();
       if (!isValidWorkerId(id)) {
         return res.status(404).json({ error: "Unknown worker node id" });
@@ -962,7 +990,8 @@ function createDevAuthController(options = {}) {
           apiKey: typeof req.body?.apiKey === "string" ? req.body.apiKey : void 0,
           clearApiKey: Boolean(req.body?.clearApiKey),
           enabled: typeof req.body?.enabled === "boolean" ? req.body.enabled : void 0,
-          priority: typeof req.body?.priority === "number" ? req.body.priority : void 0
+          priority: typeof req.body?.priority === "number" ? req.body.priority : void 0,
+          maxConcurrentRequests: typeof req.body?.maxConcurrentRequests === "number" ? req.body.maxConcurrentRequests : void 0
         });
         return res.json({
           server: updated,
@@ -974,7 +1003,7 @@ function createDevAuthController(options = {}) {
         });
       }
     });
-    router.post("/gateway/settings", requireOwnerSession, (req, res) => {
+    router.post("/gateway/settings", requireGatewayAccess, (req, res) => {
       const nextSettings = gw.store.updateSettings(req.body || {});
       gw.onSettingsUpdated?.();
       return res.json({
@@ -982,13 +1011,45 @@ function createDevAuthController(options = {}) {
         summary: gw.store.getGatewaySummary()
       });
     });
+    router.get("/gateway/config-bundle", requireGatewayAccess, (_req, res) => {
+      return res.json({
+        instanceId: gw.store.meta.instanceId,
+        bundle: gw.store.exportEncryptedSyncBundle(),
+        exportedAt: nowFn()
+      });
+    });
+    router.post("/gateway/config-bundle", requireGatewayAccess, async (req, res) => {
+      const bundle = typeof req.body?.bundle === "string" ? req.body.bundle.trim() : "";
+      if (!bundle) {
+        return res.status(400).json({ error: "Encrypted config bundle is required." });
+      }
+      try {
+        const imported = gw.store.importEncryptedSyncBundle(bundle);
+        gw.onSettingsUpdated?.();
+        const servers = req.body?.checkNow ? await gw.health.checkAllServers({ force: true }) : imported.servers;
+        return res.json({
+          synced: true,
+          instanceId: gw.store.meta.instanceId,
+          servers,
+          settings: imported.settings,
+          summary: gw.store.getGatewaySummary()
+        });
+      } catch (err) {
+        return res.status(400).json({
+          error: err instanceof Error ? err.message : "Failed to import encrypted config bundle"
+        });
+      }
+    });
   }
   router.use((_req, res) => {
     return res.status(404).json({ error: "Not found" });
   });
   return {
     router,
-    validation
+    validation,
+    devCorsMiddleware,
+    requireGatewayAccess,
+    resolveActiveSession
   };
 }
 
@@ -999,7 +1060,7 @@ import path2 from "node:path";
 // server/gateway/crypto.ts
 import crypto2 from "node:crypto";
 import net from "node:net";
-function deriveGatewayKey(env = process.env) {
+function deriveGatewayKey(env = process.env, options = {}) {
   const gwRaw = (env.GATEWAY_CONFIG_KEY || "").trim();
   if (gwRaw) {
     if (/^[0-9a-fA-F]{64}$/.test(gwRaw)) {
@@ -1009,6 +1070,11 @@ function deriveGatewayKey(env = process.env) {
       key: crypto2.createHash("sha256").update(`omnidrop-gw-cfg:${gwRaw}`, "utf8").digest(),
       source: "GATEWAY_CONFIG_KEY"
     };
+  }
+  if (options.requireConfigKeyInProduction && env.NODE_ENV === "production") {
+    throw new Error(
+      "GATEWAY_CONFIG_KEY is required in production so worker API keys remain decryptable across restarts and shared Gateway A/B instances."
+    );
   }
   const totpRaw = (env.DEV_TOTP_ENCRYPTION_KEY || "").trim();
   if (totpRaw) {
@@ -1053,6 +1119,19 @@ function decryptGatewaySecret(payload, key) {
     return decrypted.toString("utf8");
   } catch {
     return "";
+  }
+}
+function encryptGatewayBundle(payload, key) {
+  const serialized = JSON.stringify(payload);
+  return encryptGatewaySecret(serialized, key);
+}
+function decryptGatewayBundle(bundle, key) {
+  const plain = decryptGatewaySecret(bundle, key);
+  if (!plain) return null;
+  try {
+    return JSON.parse(plain);
+  } catch {
+    return null;
   }
 }
 function maskApiKeyHint(plaintext) {
@@ -1113,7 +1192,7 @@ function normalizeAndValidateWorkerUrl(rawUrl, options = {}) {
   if (!host) {
     throw new Error("Worker URL hostname is required");
   }
-  if (host === "169.254.169.254" || host === "metadata.google.internal") {
+  if (host === "169.254.169.254" || host === "metadata.google.internal" || host === "metadata.goog") {
     throw new Error("Worker URL cannot target cloud metadata endpoints");
   }
   if (!options.allowPrivateWorkers) {
@@ -1139,14 +1218,28 @@ var DEFAULT_GATEWAY_SETTINGS = {
   responseTimeoutMs: 45e3,
   failoverEnabled: true,
   maxRetryAttempts: 4,
-  routingStrategy: "latency",
+  routingStrategy: "adaptive",
   circuitBreakerThreshold: 3,
-  circuitCooldownMs: 3e4
+  circuitCooldownMs: 3e4,
+  halfOpenMaxProbes: 1,
+  halfOpenSuccessThreshold: 2,
+  requestDeadlineMs: 12e4,
+  retryBaseDelayMs: 60,
+  retryMaxDelayMs: 800,
+  perWorkerMaxConcurrent: 0
 };
 function createInitialRuntime() {
   return {
     healthStatus: "disabled",
+    circuitState: "closed",
+    activeRequests: 0,
+    halfOpenInFlight: 0,
+    workerActiveDownloads: null,
+    workerMaxDownloads: null,
+    workerActiveInfo: null,
+    workerMaxInfo: null,
     lastSuccessfulHealthCheck: null,
+    lastFailureAt: null,
     lastCheckedAt: null,
     lastLatencyMs: null,
     avgResponseTimeMs: null,
@@ -1157,8 +1250,15 @@ function createInitialRuntime() {
     consecutiveSuccesses: 0,
     circuitOpenUntil: null,
     lastErrorCode: null,
-    lastErrorReason: null
+    lastErrorReason: null,
+    healthHistory: []
   };
+}
+function sanitizeStrategy(raw, fallback) {
+  if (raw === "adaptive" || raw === "latency" || raw === "least_loaded" || raw === "round_robin" || raw === "priority") {
+    return raw;
+  }
+  return fallback;
 }
 function sanitizeGatewaySettings(raw, base = DEFAULT_GATEWAY_SETTINGS) {
   const clamp = (val, fallback, min, max) => {
@@ -1167,14 +1267,20 @@ function sanitizeGatewaySettings(raw, base = DEFAULT_GATEWAY_SETTINGS) {
     return Math.min(max, Math.max(min, Math.round(num)));
   };
   return {
-    healthCheckIntervalMs: clamp(raw?.healthCheckIntervalMs, base.healthCheckIntervalMs, 5e3, 3e5),
-    connectTimeoutMs: clamp(raw?.connectTimeoutMs, base.connectTimeoutMs, 1e3, 6e4),
-    responseTimeoutMs: clamp(raw?.responseTimeoutMs, base.responseTimeoutMs, 3e3, 3e5),
+    healthCheckIntervalMs: clamp(raw?.healthCheckIntervalMs, base.healthCheckIntervalMs, 1e3, 3e5),
+    connectTimeoutMs: clamp(raw?.connectTimeoutMs, base.connectTimeoutMs, 200, 6e4),
+    responseTimeoutMs: clamp(raw?.responseTimeoutMs, base.responseTimeoutMs, 500, 3e5),
     failoverEnabled: typeof raw?.failoverEnabled === "boolean" ? raw.failoverEnabled : base.failoverEnabled,
     maxRetryAttempts: clamp(raw?.maxRetryAttempts, base.maxRetryAttempts, 1, 4),
-    routingStrategy: raw?.routingStrategy === "priority" || raw?.routingStrategy === "latency" ? raw.routingStrategy : base.routingStrategy,
+    routingStrategy: sanitizeStrategy(raw?.routingStrategy, base.routingStrategy),
     circuitBreakerThreshold: clamp(raw?.circuitBreakerThreshold, base.circuitBreakerThreshold, 1, 10),
-    circuitCooldownMs: clamp(raw?.circuitCooldownMs, base.circuitCooldownMs, 5e3, 6e5)
+    circuitCooldownMs: clamp(raw?.circuitCooldownMs, base.circuitCooldownMs, 500, 6e5),
+    halfOpenMaxProbes: clamp(raw?.halfOpenMaxProbes, base.halfOpenMaxProbes, 1, 5),
+    halfOpenSuccessThreshold: clamp(raw?.halfOpenSuccessThreshold, base.halfOpenSuccessThreshold, 1, 5),
+    requestDeadlineMs: clamp(raw?.requestDeadlineMs, base.requestDeadlineMs, 1e3, 3e5),
+    retryBaseDelayMs: clamp(raw?.retryBaseDelayMs, base.retryBaseDelayMs, 0, 5e3),
+    retryMaxDelayMs: clamp(raw?.retryMaxDelayMs, base.retryMaxDelayMs, 0, 1e4),
+    perWorkerMaxConcurrent: clamp(raw?.perWorkerMaxConcurrent, base.perWorkerMaxConcurrent, 0, 100)
   };
 }
 function parseBoolEnv(val, fallback) {
@@ -1188,22 +1294,26 @@ function createGatewayStore(options = {}) {
   const env = options.env || process.env;
   const nowFn = options.nowFn || (() => Date.now());
   const allowPrivateWorkers = options.allowPrivateWorkers ?? (env.GATEWAY_ALLOW_PRIVATE_WORKERS === "true" || env.NODE_ENV === "test");
+  const instanceId = (env.GATEWAY_INSTANCE_ID || "gateway").trim().slice(0, 32) || "gateway";
   const rawStateDir = (options.stateDir || env.GATEWAY_STATE_DIR || env.DEV_AUTH_STATE_DIR || env.DEV_STATE_DIR || "").trim();
   const hasPersistentDisk = Boolean(rawStateDir);
   const stateDir = rawStateDir ? path2.resolve(rawStateDir) : path2.resolve(process.cwd(), ".omnidrop-dev-state");
   const configFilePath = path2.resolve(stateDir, "gateway-config.json");
-  const keyInfo = deriveGatewayKey(env);
+  const keyInfo = deriveGatewayKey(env, {
+    requireConfigKeyInProduction: options.requireConfigKeyInProduction
+  });
   let settings = { ...DEFAULT_GATEWAY_SETTINGS };
   const serversMap = /* @__PURE__ */ new Map();
   const runtimeMap = /* @__PURE__ */ new Map();
   const keyCache = /* @__PURE__ */ new Map();
   let persistenceWritable = false;
   let lastPersistenceError = null;
+  let roundRobinCursor = 0;
   function makeDefaultNode(slot) {
     return {
       slot,
       id: slotToWorkerId(slot),
-      name: `Server ${slot}`,
+      name: `Worker ${slot}`,
       url: "",
       encryptedApiKey: "",
       enabled: true,
@@ -1214,10 +1324,13 @@ function createGatewayStore(options = {}) {
     const rt = runtimeMap.get(cfg.id) || createInitialRuntime();
     if (!cfg.enabled || !cfg.url) {
       rt.healthStatus = "disabled";
+      rt.circuitState = "closed";
       rt.circuitOpenUntil = null;
       rt.consecutiveFailures = 0;
+      rt.halfOpenInFlight = 0;
     } else if (rt.healthStatus === "disabled") {
       rt.healthStatus = "recovering";
+      rt.circuitState = "closed";
       rt.circuitOpenUntil = null;
       rt.consecutiveFailures = 0;
       rt.consecutiveSuccesses = 0;
@@ -1256,7 +1369,10 @@ function createGatewayStore(options = {}) {
       responseTimeoutMs: env.GATEWAY_RESPONSE_TIMEOUT_MS ? Number(env.GATEWAY_RESPONSE_TIMEOUT_MS) : void 0,
       failoverEnabled: env.GATEWAY_FAILOVER_ENABLED ? parseBoolEnv(env.GATEWAY_FAILOVER_ENABLED, true) : void 0,
       maxRetryAttempts: env.GATEWAY_MAX_RETRY_ATTEMPTS ? Number(env.GATEWAY_MAX_RETRY_ATTEMPTS) : void 0,
-      routingStrategy: env.GATEWAY_ROUTING_STRATEGY === "priority" || env.GATEWAY_ROUTING_STRATEGY === "latency" ? env.GATEWAY_ROUTING_STRATEGY : void 0
+      routingStrategy: env.GATEWAY_ROUTING_STRATEGY ? sanitizeStrategy(env.GATEWAY_ROUTING_STRATEGY, DEFAULT_GATEWAY_SETTINGS.routingStrategy) : void 0,
+      circuitBreakerThreshold: env.GATEWAY_CIRCUIT_THRESHOLD ? Number(env.GATEWAY_CIRCUIT_THRESHOLD) : void 0,
+      circuitCooldownMs: env.GATEWAY_CIRCUIT_COOLDOWN_MS ? Number(env.GATEWAY_CIRCUIT_COOLDOWN_MS) : void 0,
+      perWorkerMaxConcurrent: env.GATEWAY_PER_WORKER_MAX_CONCURRENT ? Number(env.GATEWAY_PER_WORKER_MAX_CONCURRENT) : void 0
     });
     let loadedFromDisk = false;
     if (fs2.existsSync(configFilePath)) {
@@ -1282,11 +1398,12 @@ function createGatewayStore(options = {}) {
             const nodeCfg = {
               slot: slotNum,
               id: slotToWorkerId(slotNum),
-              name: typeof item.name === "string" && item.name.trim() ? item.name.trim().slice(0, 48) : `Server ${slotNum}`,
+              name: typeof item.name === "string" && item.name.trim() ? item.name.trim().slice(0, 48) : `Worker ${slotNum}`,
               url: safeUrl,
               encryptedApiKey: decryptedKey ? encKey : "",
               enabled: typeof item.enabled === "boolean" ? item.enabled : true,
-              priority: typeof item.priority === "number" && Number.isFinite(item.priority) ? Math.min(10, Math.max(1, Math.round(item.priority))) : slotNum
+              priority: typeof item.priority === "number" && Number.isFinite(item.priority) ? Math.min(10, Math.max(1, Math.round(item.priority))) : slotNum,
+              maxConcurrentRequests: typeof item.maxConcurrentRequests === "number" && Number.isFinite(item.maxConcurrentRequests) && item.maxConcurrentRequests > 0 ? Math.min(100, Math.max(1, Math.round(item.maxConcurrentRequests))) : void 0
             };
             serversMap.set(nodeCfg.id, nodeCfg);
             keyCache.set(nodeCfg.id, decryptedKey);
@@ -1315,7 +1432,9 @@ function createGatewayStore(options = {}) {
             envApplied = true;
           }
         } catch (err) {
-          console.warn(`[OmniDrop Gateway] Ignored invalid GATEWAY_SERVER_${slot}_URL: ${err instanceof Error ? err.message : "invalid"}`);
+          console.warn(
+            `[OmniDrop Gateway] Ignored invalid GATEWAY_SERVER_${slot}_URL: ${err instanceof Error ? err.message : "invalid"}`
+          );
         }
       }
       if (!keyCache.get(id) && envKeyRaw) {
@@ -1323,7 +1442,7 @@ function createGatewayStore(options = {}) {
         keyCache.set(id, envKeyRaw);
         envApplied = true;
       }
-      if (envNameRaw && current.name === `Server ${slot}`) {
+      if (envNameRaw && (current.name === `Worker ${slot}` || current.name === `Server ${slot}`)) {
         current.name = envNameRaw.slice(0, 48);
         envApplied = true;
       }
@@ -1341,11 +1460,20 @@ function createGatewayStore(options = {}) {
     }
   }
   loadAndBootstrap();
+  function effectiveCircuitState(cfg, rt, now) {
+    if (!cfg.enabled || !cfg.url) return "closed";
+    if (rt.circuitState === "open" && rt.circuitOpenUntil !== null && now >= rt.circuitOpenUntil) {
+      return "half_open";
+    }
+    return rt.circuitState;
+  }
   function toPublicView(id) {
     const cfg = serversMap.get(id);
     const rt = runtimeMap.get(id) || createInitialRuntime();
     const plainKey = keyCache.get(id) || "";
+    const now = nowFn();
     const effectiveStatus = !cfg.enabled || !cfg.url ? "disabled" : rt.healthStatus;
+    const effCircuit = effectiveCircuitState(cfg, rt, now);
     return {
       slot: cfg.slot,
       id: cfg.id,
@@ -1355,8 +1483,16 @@ function createGatewayStore(options = {}) {
       apiKeyHint: maskApiKeyHint(plainKey),
       enabled: cfg.enabled,
       priority: cfg.priority,
+      maxConcurrentRequests: cfg.maxConcurrentRequests,
       healthStatus: effectiveStatus,
+      circuitState: effCircuit,
+      activeRequests: rt.activeRequests,
+      workerActiveDownloads: rt.workerActiveDownloads,
+      workerMaxDownloads: rt.workerMaxDownloads,
+      workerActiveInfo: rt.workerActiveInfo,
+      workerMaxInfo: rt.workerMaxInfo,
       lastSuccessfulHealthCheck: rt.lastSuccessfulHealthCheck,
+      lastFailureAt: rt.lastFailureAt,
       lastCheckedAt: rt.lastCheckedAt,
       lastLatencyMs: rt.lastLatencyMs,
       avgResponseTimeMs: rt.avgResponseTimeMs,
@@ -1366,7 +1502,8 @@ function createGatewayStore(options = {}) {
       consecutiveFailures: rt.consecutiveFailures,
       circuitOpenUntil: rt.circuitOpenUntil,
       lastErrorCode: rt.lastErrorCode,
-      lastErrorReason: rt.lastErrorReason
+      lastErrorReason: rt.lastErrorReason,
+      healthHistory: [...rt.healthHistory]
     };
   }
   function getPublicServers() {
@@ -1385,35 +1522,141 @@ function createGatewayStore(options = {}) {
       apiKey: keyCache.get(id) || ""
     };
   }
-  function scoreNode(node) {
-    if (settings.routingStrategy === "priority") {
-      return node.priority * 1e4 + (node.avgResponseTimeMs ?? node.lastLatencyMs ?? 1e3);
+  function getEffectiveConcurrencyLimit(node, isLongDownload) {
+    if (typeof node.maxConcurrentRequests === "number" && node.maxConcurrentRequests > 0) {
+      return node.maxConcurrentRequests;
     }
-    const latency = node.avgResponseTimeMs ?? node.lastLatencyMs ?? 500;
-    return latency * 100 + node.priority;
+    if (settings.perWorkerMaxConcurrent > 0) {
+      return settings.perWorkerMaxConcurrent;
+    }
+    if (isLongDownload && typeof node.workerMaxDownloads === "number" && node.workerMaxDownloads > 0) {
+      return node.workerMaxDownloads;
+    }
+    if (!isLongDownload && typeof node.workerMaxInfo === "number" && node.workerMaxInfo > 0) {
+      return node.workerMaxInfo;
+    }
+    return Number.POSITIVE_INFINITY;
   }
-  function getInternalRankedCandidates() {
+  function getNodeCurrentLoad(node, isLongDownload) {
+    const workerReported = isLongDownload ? node.workerActiveDownloads ?? 0 : node.workerActiveInfo ?? 0;
+    return Math.max(node.activeRequests, workerReported);
+  }
+  function scoreNode(node, cursor, isLongDownload) {
+    const rrRank = (node.slot - 1 - cursor % 4 + 4) % 4;
+    const activeLoad = getNodeCurrentLoad(node, isLongDownload);
+    const latency = node.avgResponseTimeMs ?? node.lastLatencyMs ?? 120;
+    switch (settings.routingStrategy) {
+      case "priority":
+        return node.priority * 1e5 + activeLoad * 1e3 + latency;
+      case "round_robin":
+        return rrRank * 1e4 + activeLoad * 1e3 + latency;
+      case "least_loaded":
+        return activeLoad * 1e5 + latency * 10 + rrRank;
+      case "latency":
+        return activeLoad * 1e4 + latency * 50 + rrRank * 5;
+      case "adaptive":
+      default: {
+        const latencyBucket = Math.floor(latency / 25) * 25;
+        const cap = getEffectiveConcurrencyLimit(node, isLongDownload);
+        const utilizationPenalty = Number.isFinite(cap) && cap > 0 ? Math.round(activeLoad / cap * 1e3) : activeLoad * 400;
+        return utilizationPenalty * 10 + latencyBucket + rrRank * 40;
+      }
+    }
+  }
+  function getInternalRankedCandidates(options2) {
     const now = nowFn();
+    const isLongDownload = Boolean(options2?.isLongDownload);
+    const cursor = options2?.advanceCursor ? roundRobinCursor++ : roundRobinCursor;
     const healthy = [];
     const recovering = [];
-    const cooledDown = [];
+    const halfOpenOrCooledDown = [];
     for (const slot of WORKER_SLOTS) {
       const node = getInternalServer(slotToWorkerId(slot));
       if (!node || !node.enabled || !node.url) continue;
+      const cap = getEffectiveConcurrencyLimit(node, isLongDownload);
+      const currentLoad = getNodeCurrentLoad(node, isLongDownload);
+      const isAtCap = Number.isFinite(cap) && currentLoad >= cap;
+      if (node.circuitState === "open") {
+        if (node.circuitOpenUntil === null || now >= node.circuitOpenUntil) {
+          if (node.halfOpenInFlight < settings.halfOpenMaxProbes && !isAtCap) {
+            halfOpenOrCooledDown.push(node);
+          }
+        }
+        continue;
+      }
+      if (node.circuitState === "half_open") {
+        if (node.halfOpenInFlight < settings.halfOpenMaxProbes && !isAtCap) {
+          halfOpenOrCooledDown.push(node);
+        }
+        continue;
+      }
+      if (isAtCap) continue;
       if (node.healthStatus === "healthy") {
         healthy.push(node);
       } else if (node.healthStatus === "recovering") {
         recovering.push(node);
       } else if (node.healthStatus === "unhealthy") {
         if (node.circuitOpenUntil === null || now >= node.circuitOpenUntil) {
-          cooledDown.push(node);
+          if (node.halfOpenInFlight < settings.halfOpenMaxProbes) {
+            halfOpenOrCooledDown.push(node);
+          }
         }
       }
     }
-    healthy.sort((a, b) => scoreNode(a) - scoreNode(b));
-    recovering.sort((a, b) => scoreNode(a) - scoreNode(b));
-    cooledDown.sort((a, b) => a.priority - b.priority);
-    return [...healthy, ...recovering, ...cooledDown];
+    healthy.sort((a, b) => scoreNode(a, cursor, isLongDownload) - scoreNode(b, cursor, isLongDownload));
+    recovering.sort((a, b) => scoreNode(a, cursor, isLongDownload) - scoreNode(b, cursor, isLongDownload));
+    halfOpenOrCooledDown.sort((a, b) => a.priority - b.priority || (a.lastFailureAt ?? 0) - (b.lastFailureAt ?? 0));
+    return [...healthy, ...recovering, ...halfOpenOrCooledDown];
+  }
+  function tryAcquireWorkerSlot(id, options2) {
+    const cfg = serversMap.get(id);
+    const rt = runtimeMap.get(id);
+    if (!cfg || !rt || !cfg.enabled || !cfg.url) {
+      return { acquired: false, isHalfOpenProbe: false, reason: "NOT_CONFIGURED" };
+    }
+    const now = nowFn();
+    const isLongDownload = Boolean(options2?.isLongDownload);
+    let isHalfOpenProbe = false;
+    if (rt.circuitState === "open") {
+      if (rt.circuitOpenUntil !== null && now < rt.circuitOpenUntil) {
+        return { acquired: false, isHalfOpenProbe: false, reason: "CIRCUIT_OPEN" };
+      }
+      if (rt.halfOpenInFlight >= settings.halfOpenMaxProbes) {
+        return { acquired: false, isHalfOpenProbe: false, reason: "HALF_OPEN_PROBE_LIMIT" };
+      }
+      rt.circuitState = "half_open";
+      rt.healthStatus = "recovering";
+      rt.circuitOpenUntil = null;
+      rt.halfOpenInFlight += 1;
+      isHalfOpenProbe = true;
+    } else if (rt.circuitState === "half_open") {
+      if (rt.halfOpenInFlight >= settings.halfOpenMaxProbes) {
+        return { acquired: false, isHalfOpenProbe: false, reason: "HALF_OPEN_PROBE_LIMIT" };
+      }
+      rt.halfOpenInFlight += 1;
+      isHalfOpenProbe = true;
+    }
+    const node = { ...cfg, ...rt, apiKey: keyCache.get(id) || "" };
+    const cap = getEffectiveConcurrencyLimit(node, isLongDownload);
+    const load = getNodeCurrentLoad(node, isLongDownload);
+    if (Number.isFinite(cap) && load >= cap) {
+      if (isHalfOpenProbe) {
+        rt.halfOpenInFlight = Math.max(0, rt.halfOpenInFlight - 1);
+      }
+      return { acquired: false, isHalfOpenProbe: false, reason: "WORKER_AT_CAPACITY" };
+    }
+    rt.activeRequests += 1;
+    runtimeMap.set(id, rt);
+    return { acquired: true, isHalfOpenProbe };
+  }
+  function releaseWorkerSlot(id, isHalfOpenProbe = false) {
+    const rt = runtimeMap.get(id);
+    if (!rt) return;
+    rt.activeRequests = Math.max(0, rt.activeRequests - 1);
+    if (isHalfOpenProbe) {
+      rt.halfOpenInFlight = Math.max(0, rt.halfOpenInFlight - 1);
+    }
+    runtimeMap.set(id, rt);
   }
   function getGatewaySummary() {
     const views = getPublicServers();
@@ -1424,6 +1667,9 @@ function createGatewayStore(options = {}) {
     const recoveringCount = enabled.filter((v) => v.healthStatus === "recovering").length;
     const unhealthyCount = enabled.filter((v) => v.healthStatus === "unhealthy").length;
     const disabledCount = views.filter((v) => !v.enabled || !v.url).length;
+    const openCircuitsCount = enabled.filter((v) => v.circuitState === "open").length;
+    const halfOpenCircuitsCount = enabled.filter((v) => v.circuitState === "half_open").length;
+    const activeRequests = views.reduce((s, v) => s + v.activeRequests, 0);
     let overallStatus = "unconfigured";
     if (configured.length === 0 || enabled.length === 0) {
       overallStatus = "unconfigured";
@@ -1441,12 +1687,17 @@ function createGatewayStore(options = {}) {
     const latencies = enabled.map((v) => v.avgResponseTimeMs ?? v.lastLatencyMs).filter((x) => typeof x === "number" && Number.isFinite(x));
     const avgLatencyMs = latencies.length > 0 ? Math.round(latencies.reduce((a, b) => a + b, 0) / latencies.length) : null;
     return {
+      instanceId,
       overallStatus,
+      strategy: settings.routingStrategy,
       onlineCount,
       recoveringCount,
       unhealthyCount,
       disabledCount,
       configuredCount: configured.length,
+      openCircuitsCount,
+      halfOpenCircuitsCount,
+      activeRequests,
       activeServerId: active ? active.id : null,
       activeServerName: active ? active.name : null,
       totalRequests,
@@ -1464,14 +1715,13 @@ function createGatewayStore(options = {}) {
     const next = { ...existing };
     if (typeof input.name === "string") {
       const cleanName = input.name.trim().slice(0, 48);
-      if (!cleanName) throw new Error("Server name cannot be empty");
+      if (!cleanName) throw new Error("Worker name cannot be empty");
       next.name = cleanName;
     }
     if (typeof input.url === "string") {
       const normalized = input.url.trim() ? normalizeAndValidateWorkerUrl(input.url, { allowPrivateWorkers }) : "";
       if (normalized !== next.url) {
-        const rt = createInitialRuntime();
-        runtimeMap.set(id, rt);
+        runtimeMap.set(id, createInitialRuntime());
       }
       next.url = normalized;
     }
@@ -1489,6 +1739,9 @@ function createGatewayStore(options = {}) {
     if (typeof input.priority === "number" && Number.isFinite(input.priority)) {
       next.priority = Math.min(10, Math.max(1, Math.round(input.priority)));
     }
+    if (typeof input.maxConcurrentRequests === "number") {
+      next.maxConcurrentRequests = Number.isFinite(input.maxConcurrentRequests) && input.maxConcurrentRequests > 0 ? Math.min(100, Math.max(1, Math.round(input.maxConcurrentRequests))) : void 0;
+    }
     serversMap.set(id, next);
     syncRuntimeStatusOnConfigChange(next);
     persistConfig();
@@ -1504,16 +1757,36 @@ function createGatewayStore(options = {}) {
     rt.lastLatencyMs = clean;
     rt.avgResponseTimeMs = rt.avgResponseTimeMs === null ? clean : Math.round(rt.avgResponseTimeMs * 0.7 + clean * 0.3);
   }
+  function appendHealthHistory(rt, entry) {
+    rt.healthHistory.push(entry);
+    if (rt.healthHistory.length > MAX_HEALTH_HISTORY) {
+      rt.healthHistory.splice(0, rt.healthHistory.length - MAX_HEALTH_HISTORY);
+    }
+  }
   function recordHealthProbeResult(id, result) {
     const cfg = serversMap.get(id);
     const rt = runtimeMap.get(id) || createInitialRuntime();
     const now = nowFn();
     if (!cfg || !cfg.enabled || !cfg.url) {
       rt.healthStatus = "disabled";
+      rt.circuitState = "closed";
       runtimeMap.set(id, rt);
       return toPublicView(id);
     }
     rt.lastCheckedAt = now;
+    if (result.capacity) {
+      rt.workerActiveDownloads = result.capacity.activeDownloadJobs;
+      rt.workerMaxDownloads = result.capacity.maxConcurrentDownloads;
+      rt.workerActiveInfo = result.capacity.activeInfoJobs;
+      rt.workerMaxInfo = result.capacity.maxConcurrentInfo;
+    }
+    appendHealthHistory(rt, {
+      timestamp: now,
+      ok: result.ok,
+      latencyMs: Math.max(0, Math.round(result.latencyMs)),
+      statusCode: result.statusCode ?? null,
+      errorCode: result.ok ? null : result.errorCode || "HEALTH_FAILED"
+    });
     if (result.ok) {
       updateEmaLatency(rt, result.latencyMs);
       rt.lastSuccessfulHealthCheck = now;
@@ -1522,18 +1795,27 @@ function createGatewayStore(options = {}) {
       rt.circuitOpenUntil = null;
       rt.lastErrorCode = null;
       rt.lastErrorReason = null;
-      if (rt.healthStatus === "unhealthy") {
-        rt.healthStatus = rt.consecutiveSuccesses >= 2 ? "healthy" : "recovering";
+      if (rt.circuitState === "open" || rt.circuitState === "half_open" || rt.healthStatus === "unhealthy") {
+        if (rt.consecutiveSuccesses >= settings.halfOpenSuccessThreshold) {
+          rt.circuitState = "closed";
+          rt.healthStatus = "healthy";
+        } else {
+          rt.circuitState = "half_open";
+          rt.healthStatus = "recovering";
+        }
       } else {
+        rt.circuitState = "closed";
         rt.healthStatus = "healthy";
       }
     } else {
       rt.consecutiveSuccesses = 0;
       rt.consecutiveFailures += 1;
+      rt.lastFailureAt = now;
       rt.lastLatencyMs = Math.max(0, Math.round(result.latencyMs));
       rt.lastErrorCode = result.errorCode || "HEALTH_FAILED";
       rt.lastErrorReason = result.errorReason || "Health check failed";
       rt.healthStatus = "unhealthy";
+      rt.circuitState = "open";
       rt.circuitOpenUntil = now + settings.circuitCooldownMs;
     }
     runtimeMap.set(id, rt);
@@ -1553,7 +1835,12 @@ function createGatewayStore(options = {}) {
     rt.lastSuccessfulHealthCheck = now;
     updateEmaLatency(rt, latencyMs);
     if (cfg && cfg.enabled && cfg.url) {
-      rt.healthStatus = "healthy";
+      if (rt.circuitState === "half_open" && rt.consecutiveSuccesses < settings.halfOpenSuccessThreshold) {
+        rt.healthStatus = "recovering";
+      } else {
+        rt.circuitState = "closed";
+        rt.healthStatus = "healthy";
+      }
     }
     runtimeMap.set(id, rt);
   }
@@ -1565,10 +1852,12 @@ function createGatewayStore(options = {}) {
     rt.errorCount += 1;
     rt.consecutiveSuccesses = 0;
     rt.consecutiveFailures += 1;
+    rt.lastFailureAt = now;
     rt.lastErrorCode = errorCode;
     rt.lastErrorReason = errorReason;
     if (cfg && cfg.enabled && cfg.url) {
-      if (openCircuitImmediately || rt.consecutiveFailures >= settings.circuitBreakerThreshold) {
+      if (rt.circuitState === "half_open" || openCircuitImmediately || rt.consecutiveFailures >= settings.circuitBreakerThreshold) {
+        rt.circuitState = "open";
         rt.healthStatus = "unhealthy";
         rt.circuitOpenUntil = now + settings.circuitCooldownMs;
       } else if (rt.healthStatus === "healthy") {
@@ -1577,19 +1866,85 @@ function createGatewayStore(options = {}) {
     }
     runtimeMap.set(id, rt);
   }
+  function exportEncryptedSyncBundle() {
+    const payload = {
+      version: 1,
+      exportedAt: nowFn(),
+      settings,
+      servers: WORKER_SLOTS.map((slot) => {
+        const id = slotToWorkerId(slot);
+        const cfg = serversMap.get(id) || makeDefaultNode(slot);
+        return {
+          slot: cfg.slot,
+          id: cfg.id,
+          name: cfg.name,
+          url: cfg.url,
+          apiKey: keyCache.get(id) || "",
+          enabled: cfg.enabled,
+          priority: cfg.priority,
+          maxConcurrentRequests: cfg.maxConcurrentRequests
+        };
+      })
+    };
+    return encryptGatewayBundle(payload, keyInfo.key);
+  }
+  function importEncryptedSyncBundle(bundle) {
+    const parsed = decryptGatewayBundle(bundle, keyInfo.key);
+    if (!parsed || parsed.version !== 1 || !Array.isArray(parsed.servers)) {
+      throw new Error("Invalid or mismatched encrypted gateway config bundle (check GATEWAY_CONFIG_KEY parity).");
+    }
+    if (parsed.settings) {
+      settings = sanitizeGatewaySettings(parsed.settings, settings);
+    }
+    for (const item of parsed.servers) {
+      if (!item || !isValidWorkerId(String(item.id || ""))) continue;
+      const id = item.id;
+      const existing = serversMap.get(id);
+      if (!existing) continue;
+      const cleanUrl = item.url ? normalizeAndValidateWorkerUrl(String(item.url), { allowPrivateWorkers }) : "";
+      if (cleanUrl !== existing.url) {
+        runtimeMap.set(id, createInitialRuntime());
+      }
+      const cleanKey = typeof item.apiKey === "string" ? item.apiKey.trim() : "";
+      const updatedCfg = {
+        slot: existing.slot,
+        id,
+        name: typeof item.name === "string" && item.name.trim() ? item.name.trim().slice(0, 48) : existing.name,
+        url: cleanUrl,
+        encryptedApiKey: cleanKey ? encryptGatewaySecret(cleanKey, keyInfo.key) : "",
+        enabled: typeof item.enabled === "boolean" ? item.enabled : existing.enabled,
+        priority: typeof item.priority === "number" && Number.isFinite(item.priority) ? Math.min(10, Math.max(1, Math.round(item.priority))) : existing.priority,
+        maxConcurrentRequests: typeof item.maxConcurrentRequests === "number" && Number.isFinite(item.maxConcurrentRequests) && item.maxConcurrentRequests > 0 ? Math.min(100, Math.max(1, Math.round(item.maxConcurrentRequests))) : void 0
+      };
+      serversMap.set(id, updatedCfg);
+      keyCache.set(id, cleanKey);
+      syncRuntimeStatusOnConfigChange(updatedCfg);
+    }
+    persistConfig();
+    return {
+      servers: getPublicServers(),
+      settings: getPublicSettings()
+    };
+  }
   return {
     getPublicServers,
     getPublicServer: (id) => toPublicView(id),
     getPublicSettings,
     getInternalServer,
     getInternalRankedCandidates,
+    tryAcquireWorkerSlot,
+    releaseWorkerSlot,
     getGatewaySummary,
     updateServer,
     updateSettings,
     recordHealthProbeResult,
     recordProxySuccess,
     recordProxyFailure,
+    exportEncryptedSyncBundle,
+    importEncryptedSyncBundle,
+    nowFn,
     meta: {
+      instanceId,
       hasPersistentDisk,
       persistenceWritable,
       lastPersistenceError,
@@ -1622,7 +1977,7 @@ function probeHttpHealth(baseUrl, apiKey, timeoutMs) {
     const transport = target.protocol === "https:" ? https : http;
     const headers = {
       Accept: "application/json",
-      "User-Agent": "OmniDrop-Gateway-Health/1.0"
+      "User-Agent": "OmniDrop-Gateway-Health/2.0"
     };
     if (apiKey) {
       headers["x-api-key"] = apiKey;
@@ -1641,22 +1996,66 @@ function probeHttpHealth(baseUrl, apiKey, timeoutMs) {
         const chunks = [];
         let bytes = 0;
         res.on("data", (chunk) => {
-          if (bytes < 4096) {
+          if (bytes < 16384) {
             chunks.push(chunk);
             bytes += chunk.length;
           }
         });
         res.on("end", () => {
           const status = res.statusCode || 0;
-          if (status >= 200 && status < 300) {
-            finish({ ok: true });
-          } else {
+          if (status < 200 || status >= 300) {
             finish({
               ok: false,
+              statusCode: status,
               errorCode: `HTTP_${status}`,
               errorReason: `Health endpoint returned HTTP ${status}`
             });
+            return;
           }
+          const rawText = Buffer.concat(chunks).toString("utf8").trim();
+          const cType = String(res.headers["content-type"] || "").toLowerCase();
+          if (cType && !cType.includes("json")) {
+            finish({
+              ok: false,
+              statusCode: status,
+              errorCode: "INVALID_HEALTH_CONTENT_TYPE",
+              errorReason: "Health endpoint did not return JSON"
+            });
+            return;
+          }
+          let parsed;
+          try {
+            parsed = JSON.parse(rawText);
+          } catch {
+            finish({
+              ok: false,
+              statusCode: status,
+              errorCode: "INVALID_HEALTH_JSON",
+              errorReason: "Health endpoint returned malformed JSON"
+            });
+            return;
+          }
+          if (!parsed || typeof parsed !== "object" || parsed.status !== "ok") {
+            finish({
+              ok: false,
+              statusCode: status,
+              errorCode: "UNHEALTHY_PAYLOAD",
+              errorReason: "Worker health JSON status was not ok"
+            });
+            return;
+          }
+          let capacity = null;
+          if (parsed.capacity && typeof parsed.capacity === "object") {
+            const cap = parsed.capacity;
+            const numOrNull = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null;
+            capacity = {
+              activeInfoJobs: numOrNull(cap.activeInfoJobs),
+              maxConcurrentInfo: numOrNull(cap.maxConcurrentInfo),
+              activeDownloadJobs: numOrNull(cap.activeDownloadJobs),
+              maxConcurrentDownloads: numOrNull(cap.maxConcurrentDownloads)
+            };
+          }
+          finish({ ok: true, statusCode: status, capacity });
         });
         res.on("error", (err) => {
           finish({
@@ -1684,23 +2083,27 @@ function probeHttpHealth(baseUrl, apiKey, timeoutMs) {
 function createGatewayHealthManager(store) {
   let timer = null;
   let runningCheckAll = false;
-  async function checkServer(id) {
+  async function checkServer(id, options) {
     const node = store.getInternalServer(id);
     if (!node || !node.enabled || !node.url) {
+      return store.getPublicServer(id);
+    }
+    const now = store.nowFn();
+    if (!options?.force && node.circuitState === "open" && node.circuitOpenUntil !== null && now < node.circuitOpenUntil) {
       return store.getPublicServer(id);
     }
     const cfg = store.getPublicSettings();
     const probe = await probeHttpHealth(node.url, node.apiKey, cfg.connectTimeoutMs);
     return store.recordHealthProbeResult(id, probe);
   }
-  async function checkAllServers() {
+  async function checkAllServers(options) {
     if (runningCheckAll) {
       return store.getPublicServers();
     }
     runningCheckAll = true;
     try {
       const results = await Promise.all(
-        WORKER_SLOTS.map((slot) => checkServer(slotToWorkerId(slot)))
+        WORKER_SLOTS.map((slot) => checkServer(slotToWorkerId(slot), options))
       );
       return results;
     } finally {
@@ -1715,7 +2118,7 @@ function createGatewayHealthManager(store) {
     const intervalMs = store.getPublicSettings().healthCheckIntervalMs;
     timer = setTimeout(async () => {
       try {
-        await checkAllServers();
+        await checkAllServers({ force: false });
       } catch {
       } finally {
         if (timer !== null) {
@@ -1728,7 +2131,7 @@ function createGatewayHealthManager(store) {
   function startScheduler(runImmediate = true) {
     stopScheduler();
     if (runImmediate) {
-      void checkAllServers().catch(() => {
+      void checkAllServers({ force: true }).catch(() => {
       });
     }
     scheduleNext();
@@ -1776,6 +2179,27 @@ function serializeRequestBody(req) {
   }
   return Buffer.from(JSON.stringify(req.body), "utf8");
 }
+function computeBackoffWithJitterMs(attemptIndex, baseMs, maxMs) {
+  if (baseMs <= 0 || maxMs <= 0) return 0;
+  const exp = Math.min(maxMs, baseMs * Math.pow(2, attemptIndex));
+  const jitter = Math.floor(Math.random() * Math.max(1, Math.round(exp * 0.35)));
+  return Math.min(maxMs, Math.round(exp * 0.75) + jitter);
+}
+function sleepAbortable(ms, signal) {
+  if (ms <= 0 || signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(t);
+      signal.offAbort(done);
+      resolve();
+    };
+    const t = setTimeout(done, ms);
+    signal.onAbort(done);
+  });
+}
 function dispatchWorkerPreHeader(options) {
   const {
     worker,
@@ -1784,6 +2208,7 @@ function dispatchWorkerPreHeader(options) {
     bodyBuffer,
     connectTimeoutMs,
     responseTimeoutMs,
+    idempotencyKey,
     clientSignal
   } = options;
   return new Promise((resolve) => {
@@ -1802,10 +2227,13 @@ function dispatchWorkerPreHeader(options) {
     const transport = target.protocol === "https:" ? https2 : http2;
     const headers = {
       Accept: "*/*",
-      "User-Agent": "OmniDrop-Gateway/1.0"
+      "User-Agent": "OmniDrop-Gateway/2.0"
     };
     if (worker.apiKey) {
       headers["x-api-key"] = worker.apiKey;
+    }
+    if (idempotencyKey) {
+      headers["x-request-id"] = idempotencyKey;
     }
     if (bodyBuffer !== null) {
       headers["Content-Type"] = "application/json";
@@ -1897,6 +2325,17 @@ function dispatchWorkerPreHeader(options) {
       }
       settled = true;
       const status = upstreamRes.statusCode || 502;
+      if (status === 401) {
+        upstreamRes.resume();
+        resolve({
+          kind: "retryable_failure",
+          statusCode: 502,
+          errorCode: "WORKER_AUTH_401",
+          errorReason: "Worker rejected gateway credentials",
+          openCircuit: true
+        });
+        return;
+      }
       if (RETRYABLE_UPSTREAM_STATUSES.has(status)) {
         upstreamRes.resume();
         resolve({
@@ -1932,7 +2371,7 @@ function dispatchWorkerPreHeader(options) {
       resolve({
         kind: "retryable_failure",
         errorCode: err.code || "UPSTREAM_ERROR",
-        errorReason: err.message || "Worker connection failed",
+        errorReason: "Worker connection failed",
         openCircuit: true
       });
     });
@@ -1943,17 +2382,21 @@ function dispatchWorkerPreHeader(options) {
   });
 }
 function createGatewayProxy(store) {
+  const activeIdempotencyKeys = /* @__PURE__ */ new Set();
   async function handleProxyRequest(req, res, options) {
-    const gatewaySettings = store.getPublicSettings();
-    const candidates = store.getInternalRankedCandidates();
-    if (candidates.length === 0) {
-      return res.status(503).json({
-        error: "No healthy backend workers are currently available. Please try again shortly.",
-        code: "NO_AVAILABLE_WORKERS"
-      });
+    const isLongDownload = Boolean(options.isLongDownload);
+    const idempotencyHeader = String(
+      req.headers["x-idempotency-key"] || req.headers["x-request-id"] || ""
+    ).trim();
+    if (isLongDownload && idempotencyHeader) {
+      if (activeIdempotencyKeys.has(idempotencyHeader)) {
+        return res.status(409).json({
+          error: "A download job with this request identifier is already in progress.",
+          code: "DUPLICATE_JOB_IN_PROGRESS"
+        });
+      }
+      activeIdempotencyKeys.add(idempotencyHeader);
     }
-    const bodyBuffer = serializeRequestBody(req);
-    const maxAttempts = gatewaySettings.failoverEnabled ? Math.min(candidates.length, gatewaySettings.maxRetryAttempts) : 1;
     const abortListeners = /* @__PURE__ */ new Set();
     const clientSignal = {
       aborted: res.destroyed || res.writableEnded,
@@ -1972,145 +2415,398 @@ function createGatewayProxy(store) {
       }
     };
     res.on("close", handlePreHeaderClose);
-    const responseWaitTimeoutMs = options.isLongDownload ? Math.max(gatewaySettings.responseTimeoutMs, 15e4) : gatewaySettings.responseTimeoutMs;
-    let lastFailureMessage = "Backend workers failed to respond.";
-    let lastStatus = 502;
     try {
-      for (let i = 0; i < maxAttempts; i++) {
-        if (clientSignal.aborted || res.headersSent) return;
-        const worker = candidates[i];
-        const attemptStartNs = process.hrtime.bigint();
-        const attempt = await dispatchWorkerPreHeader({
-          worker,
-          upstreamPath: options.upstreamPath,
-          method: req.method,
-          bodyBuffer,
-          connectTimeoutMs: gatewaySettings.connectTimeoutMs,
-          responseTimeoutMs: responseWaitTimeoutMs,
-          clientSignal
-        });
-        if (clientSignal.aborted) {
-          attempt.upstreamRes?.destroy();
-          attempt.workerReq?.destroy();
-          return;
+      const gatewaySettings = store.getPublicSettings();
+      const candidates = store.getInternalRankedCandidates({
+        isLongDownload,
+        advanceCursor: true
+      });
+      if (candidates.length === 0) {
+        const allServers = store.getPublicServers().filter((s) => s.enabled && Boolean(s.url));
+        const anyClosedHealthy = allServers.some((s) => s.circuitState === "closed" && s.healthStatus !== "unhealthy");
+        if (anyClosedHealthy) {
+          res.setHeader("Retry-After", "3");
+          return res.status(503).json({
+            error: "All healthy workers are currently at maximum concurrent capacity. Please retry shortly.",
+            code: "WORKERS_AT_CAPACITY"
+          });
         }
-        if (attempt.kind === "retryable_failure") {
-          store.recordProxyFailure(
-            worker.id,
-            attempt.errorCode || "UPSTREAM_ERROR",
-            attempt.errorReason || "Worker failed before headers",
-            Boolean(attempt.openCircuit)
-          );
-          lastFailureMessage = attempt.errorReason || lastFailureMessage;
-          if (attempt.statusCode) {
-            lastStatus = attempt.statusCode;
+        return res.status(503).json({
+          error: "No healthy backend workers are currently available. Please try again shortly.",
+          code: "NO_AVAILABLE_WORKERS"
+        });
+      }
+      const bodyBuffer = serializeRequestBody(req);
+      const maxAttempts = gatewaySettings.failoverEnabled ? Math.min(candidates.length, gatewaySettings.maxRetryAttempts) : 1;
+      const baseResponseTimeoutMs = isLongDownload ? Math.max(gatewaySettings.responseTimeoutMs, 15e4) : gatewaySettings.responseTimeoutMs;
+      const totalDeadlineMs = isLongDownload ? Math.max(gatewaySettings.requestDeadlineMs, 18e4) : gatewaySettings.requestDeadlineMs;
+      const deadlineAt = store.nowFn() + totalDeadlineMs;
+      let lastFailureMessage = "Backend workers failed to respond.";
+      let lastStatus = 502;
+      let attemptsMade = 0;
+      for (let i = 0; i < candidates.length && attemptsMade < maxAttempts; i++) {
+        if (clientSignal.aborted || res.headersSent) return;
+        const remainingBudgetMs = deadlineAt - store.nowFn();
+        if (remainingBudgetMs <= 100 && attemptsMade > 0) {
+          lastFailureMessage = "Request failover budget exceeded";
+          lastStatus = 504;
+          break;
+        }
+        const worker = candidates[i];
+        const slot = store.tryAcquireWorkerSlot(worker.id, { isLongDownload });
+        if (!slot.acquired) {
+          if (slot.reason === "WORKER_AT_CAPACITY") {
+            lastFailureMessage = "Workers are currently busy";
+            lastStatus = 503;
           }
           continue;
         }
-        const upstreamRes = attempt.upstreamRes;
-        const workerReq = attempt.workerReq;
-        const statusCode = attempt.statusCode || 200;
-        if (attempt.kind === "direct_http_response") {
-          if (statusCode >= 500) {
-            store.recordProxyFailure(worker.id, `HTTP_${statusCode}`, `Worker returned HTTP ${statusCode}`, false);
-          } else {
-            const elapsedMs = Number(process.hrtime.bigint() - attemptStartNs) / 1e6;
-            store.recordProxySuccess(worker.id, elapsedMs);
+        if (attemptsMade > 0 && gatewaySettings.retryBaseDelayMs > 0) {
+          const backoffMs = computeBackoffWithJitterMs(
+            attemptsMade - 1,
+            gatewaySettings.retryBaseDelayMs,
+            gatewaySettings.retryMaxDelayMs
+          );
+          const boundedSleepMs = Math.min(backoffMs, Math.max(0, deadlineAt - store.nowFn() - 150));
+          if (boundedSleepMs > 0) {
+            await sleepAbortable(boundedSleepMs, clientSignal);
+            if (clientSignal.aborted || res.headersSent) {
+              store.releaseWorkerSlot(worker.id, slot.isHalfOpenProbe);
+              return;
+            }
           }
+        }
+        attemptsMade += 1;
+        const attemptStartNs = process.hrtime.bigint();
+        const effectiveResponseTimeoutMs = Math.max(
+          250,
+          Math.min(baseResponseTimeoutMs, Math.max(250, deadlineAt - store.nowFn()))
+        );
+        const effectiveConnectTimeoutMs = Math.min(
+          gatewaySettings.connectTimeoutMs,
+          effectiveResponseTimeoutMs
+        );
+        let slotReleased = false;
+        const releaseSlotOnce = () => {
+          if (!slotReleased) {
+            slotReleased = true;
+            store.releaseWorkerSlot(worker.id, slot.isHalfOpenProbe);
+          }
+        };
+        try {
+          const attempt = await dispatchWorkerPreHeader({
+            worker,
+            upstreamPath: options.upstreamPath,
+            method: req.method,
+            bodyBuffer,
+            connectTimeoutMs: effectiveConnectTimeoutMs,
+            responseTimeoutMs: effectiveResponseTimeoutMs,
+            idempotencyKey: idempotencyHeader || void 0,
+            clientSignal
+          });
+          if (clientSignal.aborted) {
+            attempt.upstreamRes?.destroy();
+            attempt.workerReq?.destroy();
+            releaseSlotOnce();
+            return;
+          }
+          if (attempt.kind === "retryable_failure") {
+            releaseSlotOnce();
+            store.recordProxyFailure(
+              worker.id,
+              attempt.errorCode || "UPSTREAM_ERROR",
+              attempt.errorReason || "Worker failed before headers",
+              Boolean(attempt.openCircuit)
+            );
+            lastFailureMessage = attempt.errorReason || lastFailureMessage;
+            if (attempt.statusCode) {
+              lastStatus = attempt.statusCode;
+            } else if (attempt.errorCode === "RESPONSE_TIMEOUT" || attempt.errorCode === "CONNECT_TIMEOUT") {
+              lastStatus = 504;
+            }
+            continue;
+          }
+          const upstreamRes = attempt.upstreamRes;
+          const workerReq = attempt.workerReq;
+          const statusCode = attempt.statusCode || 200;
+          if (attempt.kind === "direct_http_response") {
+            if (statusCode >= 500) {
+              store.recordProxyFailure(worker.id, `HTTP_${statusCode}`, `Worker returned HTTP ${statusCode}`, false);
+            } else {
+              const elapsedMs = Number(process.hrtime.bigint() - attemptStartNs) / 1e6;
+              store.recordProxySuccess(worker.id, elapsedMs);
+            }
+            res.status(statusCode);
+            for (const hdr of SAFE_RESPONSE_HEADERS) {
+              const val = upstreamRes.headers[hdr];
+              if (val !== void 0) res.setHeader(hdr, val);
+            }
+            res.setHeader("X-OmniDrop-Worker", worker.id);
+            upstreamRes.on("end", releaseSlotOnce);
+            upstreamRes.on("close", releaseSlotOnce);
+            upstreamRes.on("error", () => {
+              releaseSlotOnce();
+              if (!res.writableEnded) res.destroy();
+            });
+            res.once("close", releaseSlotOnce);
+            upstreamRes.pipe(res);
+            res.off("close", handlePreHeaderClose);
+            return;
+          }
+          res.off("close", handlePreHeaderClose);
           res.status(statusCode);
           for (const hdr of SAFE_RESPONSE_HEADERS) {
             const val = upstreamRes.headers[hdr];
             if (val !== void 0) res.setHeader(hdr, val);
           }
           res.setHeader("X-OmniDrop-Worker", worker.id);
-          upstreamRes.pipe(res);
-          upstreamRes.on("error", () => {
-            if (!res.writableEnded) res.destroy();
-          });
-          res.off("close", handlePreHeaderClose);
-          return;
-        }
-        res.off("close", handlePreHeaderClose);
-        res.status(statusCode);
-        for (const hdr of SAFE_RESPONSE_HEADERS) {
-          const val = upstreamRes.headers[hdr];
-          if (val !== void 0) res.setHeader(hdr, val);
-        }
-        res.setHeader("X-OmniDrop-Worker", worker.id);
-        let streamFinishedCleanly = false;
-        let streamFailed = false;
-        await new Promise((resolveStream) => {
-          const onClientCloseDuringStream = () => {
-            if (!streamFinishedCleanly) {
+          let streamFinishedCleanly = false;
+          let streamFailed = false;
+          await new Promise((resolveStream) => {
+            const finalize = () => {
+              releaseSlotOnce();
+              resolveStream();
+            };
+            const onClientCloseDuringStream = () => {
+              if (!streamFinishedCleanly) {
+                workerReq.destroy();
+                upstreamRes.destroy();
+                finalize();
+              }
+            };
+            res.once("close", onClientCloseDuringStream);
+            upstreamRes.on("end", () => {
+              if (!upstreamRes.complete) {
+                streamFailed = true;
+                store.recordProxyFailure(
+                  worker.id,
+                  "MID_STREAM_TRUNCATED",
+                  "Upstream stream ended before completion",
+                  false
+                );
+                if (!res.writableEnded) {
+                  res.destroy(new Error("Upstream stream terminated early"));
+                }
+                res.off("close", onClientCloseDuringStream);
+                finalize();
+                return;
+              }
+              streamFinishedCleanly = true;
+              const elapsedMs = Number(process.hrtime.bigint() - attemptStartNs) / 1e6;
+              store.recordProxySuccess(worker.id, elapsedMs);
+              res.off("close", onClientCloseDuringStream);
+              finalize();
+            });
+            const abortMidStream = (err) => {
+              if (streamFinishedCleanly || streamFailed) return;
+              streamFailed = true;
+              store.recordProxyFailure(
+                worker.id,
+                err?.code || "MID_STREAM_ERROR",
+                "Stream error after response headers were sent",
+                false
+              );
               workerReq.destroy();
               upstreamRes.destroy();
-              resolveStream();
-            }
-          };
-          res.once("close", onClientCloseDuringStream);
-          upstreamRes.on("end", () => {
-            if (!upstreamRes.complete) {
-              streamFailed = true;
-              store.recordProxyFailure(worker.id, "MID_STREAM_TRUNCATED", "Upstream stream ended before completion", false);
               if (!res.writableEnded) {
-                res.destroy(new Error("Upstream stream terminated early"));
+                res.destroy(err);
               }
               res.off("close", onClientCloseDuringStream);
-              resolveStream();
-              return;
-            }
-            streamFinishedCleanly = true;
-            const elapsedMs = Number(process.hrtime.bigint() - attemptStartNs) / 1e6;
-            store.recordProxySuccess(worker.id, elapsedMs);
-            res.off("close", onClientCloseDuringStream);
-            resolveStream();
+              finalize();
+            };
+            upstreamRes.on("error", abortMidStream);
+            upstreamRes.once("aborted", () => abortMidStream(new Error("Upstream aborted mid-stream")));
+            upstreamRes.once("close", () => {
+              if (!streamFinishedCleanly && !streamFailed) {
+                abortMidStream(new Error("Upstream connection closed before completion"));
+              }
+            });
+            workerReq.on("error", abortMidStream);
+            res.on("error", () => {
+              workerReq.destroy();
+              upstreamRes.destroy();
+              finalize();
+            });
+            upstreamRes.pipe(res);
           });
-          const abortMidStream = (err) => {
-            if (streamFinishedCleanly || streamFailed) return;
-            streamFailed = true;
-            store.recordProxyFailure(
-              worker.id,
-              err?.code || "MID_STREAM_ERROR",
-              err.message || "Stream error after response headers were sent",
-              false
-            );
-            workerReq.destroy();
-            upstreamRes.destroy();
-            if (!res.writableEnded) {
-              res.destroy(err);
-            }
-            res.off("close", onClientCloseDuringStream);
-            resolveStream();
-          };
-          upstreamRes.on("error", abortMidStream);
-          upstreamRes.once("aborted", () => abortMidStream(new Error("Upstream aborted mid-stream")));
-          upstreamRes.once("close", () => {
-            if (!streamFinishedCleanly && !streamFailed) {
-              abortMidStream(new Error("Upstream connection closed before completion"));
-            }
-          });
-          workerReq.on("error", abortMidStream);
-          res.on("error", () => {
-            workerReq.destroy();
-            upstreamRes.destroy();
-            resolveStream();
-          });
-          upstreamRes.pipe(res);
-        });
-        return;
+          return;
+        } catch {
+          releaseSlotOnce();
+        }
       }
       if (!res.headersSent) {
+        if (lastStatus === 503) {
+          res.setHeader("Retry-After", "3");
+        }
         res.status(lastStatus).json({
-          error: `All backend workers failed to respond (${lastFailureMessage}).`,
-          code: "ALL_WORKERS_UNAVAILABLE"
+          error: `Backend workers unavailable (${lastFailureMessage}).`,
+          code: attemptsMade === 0 ? "WORKERS_AT_CAPACITY" : "ALL_WORKERS_UNAVAILABLE"
         });
       }
     } finally {
+      if (isLongDownload && idempotencyHeader) {
+        activeIdempotencyKeys.delete(idempotencyHeader);
+      }
       res.off("close", handlePreHeaderClose);
     }
   }
   return {
     handleProxyRequest
+  };
+}
+
+// server/gateway/adminRouter.ts
+import express2 from "express";
+function createGatewayAdminRouter(options) {
+  const { store, health, corsMiddleware, requireGatewayAccess, rateLimiter, onSettingsUpdated } = options;
+  const router = express2.Router();
+  router.use(corsMiddleware);
+  router.use((_req, res, next) => {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
+    res.setHeader("Pragma", "no-cache");
+    next();
+  });
+  if (rateLimiter) {
+    router.use(rateLimiter);
+  }
+  router.use(requireGatewayAccess);
+  router.get("/overview", (_req, res) => {
+    return res.json({
+      summary: store.getGatewaySummary(),
+      servers: store.getPublicServers(),
+      settings: store.getPublicSettings(),
+      persistence: {
+        mode: store.meta.hasPersistentDisk ? "persistent_disk" : "ephemeral",
+        writable: store.meta.persistenceWritable
+      }
+    });
+  });
+  router.get("/servers", (_req, res) => {
+    return res.json({
+      summary: store.getGatewaySummary(),
+      servers: store.getPublicServers()
+    });
+  });
+  router.post("/servers/check-all", async (_req, res) => {
+    const servers = await health.checkAllServers({ force: true });
+    return res.json({
+      servers,
+      summary: store.getGatewaySummary()
+    });
+  });
+  router.post("/servers/:id/check", async (req, res) => {
+    const id = String(req.params.id || "").trim();
+    if (!isValidWorkerId(id)) {
+      return res.status(404).json({ error: "Unknown worker node id" });
+    }
+    const server = await health.checkServer(id, { force: true });
+    return res.json({
+      server,
+      summary: store.getGatewaySummary()
+    });
+  });
+  router.post("/servers/:id", (req, res) => {
+    const id = String(req.params.id || "").trim();
+    if (!isValidWorkerId(id)) {
+      return res.status(404).json({ error: "Unknown worker node id" });
+    }
+    try {
+      const updated = store.updateServer(id, {
+        name: typeof req.body?.name === "string" ? req.body.name : void 0,
+        url: typeof req.body?.url === "string" ? req.body.url : void 0,
+        apiKey: typeof req.body?.apiKey === "string" ? req.body.apiKey : void 0,
+        clearApiKey: Boolean(req.body?.clearApiKey),
+        enabled: typeof req.body?.enabled === "boolean" ? req.body.enabled : void 0,
+        priority: typeof req.body?.priority === "number" ? req.body.priority : void 0,
+        maxConcurrentRequests: typeof req.body?.maxConcurrentRequests === "number" ? req.body.maxConcurrentRequests : void 0
+      });
+      return res.json({
+        server: updated,
+        summary: store.getGatewaySummary()
+      });
+    } catch (err) {
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : "Invalid server configuration"
+      });
+    }
+  });
+  router.post("/settings", (req, res) => {
+    const nextSettings = store.updateSettings(req.body || {});
+    onSettingsUpdated?.();
+    return res.json({
+      settings: nextSettings,
+      summary: store.getGatewaySummary()
+    });
+  });
+  router.get("/config-bundle", (_req, res) => {
+    return res.json({
+      instanceId: store.meta.instanceId,
+      bundle: store.exportEncryptedSyncBundle(),
+      exportedAt: store.nowFn()
+    });
+  });
+  router.post("/config-bundle", async (req, res) => {
+    const bundle = typeof req.body?.bundle === "string" ? req.body.bundle.trim() : "";
+    if (!bundle) {
+      return res.status(400).json({ error: "Encrypted config bundle is required." });
+    }
+    try {
+      const imported = store.importEncryptedSyncBundle(bundle);
+      onSettingsUpdated?.();
+      const servers = req.body?.checkNow ? await health.checkAllServers({ force: true }) : imported.servers;
+      return res.json({
+        synced: true,
+        instanceId: store.meta.instanceId,
+        servers,
+        settings: imported.settings,
+        summary: store.getGatewaySummary()
+      });
+    } catch (err) {
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : "Failed to import encrypted config bundle"
+      });
+    }
+  });
+  router.use((_req, res) => {
+    return res.status(404).json({ error: "Not found" });
+  });
+  return router;
+}
+
+// server/rateLimit.ts
+function createSlidingRateLimiter(options = {}) {
+  const windowMs = Math.max(1e3, options.windowMs ?? 6e4);
+  const maxRequests = Math.max(1, options.maxRequests ?? 120);
+  const enabled = options.enabled ?? true;
+  const bucket = options.bucket || "default";
+  const hits = /* @__PURE__ */ new Map();
+  return function rateLimitMiddleware(req, res, next) {
+    if (!enabled) return next();
+    const ip = (req.ip || req.socket?.remoteAddress || "unknown").trim();
+    const key = `${bucket}:${ip}`;
+    const now = Date.now();
+    const cutoff = now - windowMs;
+    const existing = hits.get(key) || [];
+    const recent = existing.filter((ts) => ts > cutoff);
+    if (recent.length >= maxRequests) {
+      const oldest = recent[0] ?? now;
+      const retryAfterSec = Math.max(1, Math.ceil((oldest + windowMs - now) / 1e3));
+      res.setHeader("Retry-After", String(retryAfterSec));
+      return res.status(429).json({
+        error: `Rate limit exceeded. Retry in ${retryAfterSec}s.`,
+        code: "RATE_LIMITED"
+      });
+    }
+    recent.push(now);
+    hits.set(key, recent);
+    if (hits.size > 5e3) {
+      for (const [k, list] of hits.entries()) {
+        if (list.length === 0 || list[list.length - 1] <= cutoff) {
+          hits.delete(k);
+        }
+      }
+    }
+    next();
   };
 }
 
@@ -2120,13 +2816,14 @@ var __dirname = path3.dirname(__filename);
 var ROOT_DIR = path3.basename(__dirname) === "dist-server" ? path3.resolve(__dirname, "..") : __dirname;
 function createGatewayApp(options) {
   const env = options?.env || process.env;
-  const app = express2();
+  const app = express3();
   app.set("trust proxy", 1);
   const APP_API_KEY = (env.APP_API_KEY || "").trim();
   const store = createGatewayStore({
     env,
     stateDir: options?.stateDir,
-    allowPrivateWorkers: options?.allowPrivateWorkers
+    allowPrivateWorkers: options?.allowPrivateWorkers,
+    requireConfigKeyInProduction: options?.requireConfigKeyInProduction ?? true
   });
   const health = createGatewayHealthManager(store);
   const proxy = createGatewayProxy(store);
@@ -2146,9 +2843,51 @@ function createGatewayApp(options) {
       }
     }
   });
-  app.use("/api/dev", express2.json({ limit: "64kb" }), devAuth.router);
-  app.use("/dev", express2.json({ limit: "64kb" }), devAuth.router);
-  app.use(cors());
+  const envRateMax = env.RATE_LIMIT_MAX ? parseInt(env.RATE_LIMIT_MAX, 10) : NaN;
+  const rateLimitEnabled = options?.rateLimitMax !== void 0 || Number.isFinite(envRateMax) || env.NODE_ENV !== "test";
+  const resolvedRateMax = options?.rateLimitMax ?? (Number.isFinite(envRateMax) && envRateMax > 0 ? envRateMax : 120);
+  const resolvedRateWindow = options?.rateLimitWindowMs ?? 6e4;
+  const proxyRateLimiter = createSlidingRateLimiter({
+    enabled: rateLimitEnabled,
+    maxRequests: resolvedRateMax,
+    windowMs: resolvedRateWindow,
+    bucket: "gw-proxy"
+  });
+  const adminRateLimiter = createSlidingRateLimiter({
+    enabled: rateLimitEnabled,
+    maxRequests: Math.min(resolvedRateMax, 120),
+    windowMs: resolvedRateWindow,
+    bucket: "gw-admin"
+  });
+  app.use("/api/dev", express3.json({ limit: "64kb" }), devAuth.router);
+  app.use("/dev", express3.json({ limit: "64kb" }), devAuth.router);
+  const gatewayAdminRouter = createGatewayAdminRouter({
+    store,
+    health,
+    corsMiddleware: devAuth.devCorsMiddleware,
+    requireGatewayAccess: devAuth.requireGatewayAccess,
+    rateLimiter: adminRateLimiter,
+    onSettingsUpdated: () => {
+      if (options?.startHealthScheduler !== false) {
+        health.startScheduler(false);
+      }
+    }
+  });
+  app.use("/gateway-admin", express3.json({ limit: "64kb" }), gatewayAdminRouter);
+  app.use("/api/gateway-admin", express3.json({ limit: "64kb" }), gatewayAdminRouter);
+  app.use(
+    cors({
+      allowedHeaders: [
+        "Content-Type",
+        "Authorization",
+        "X-Requested-With",
+        "x-api-key",
+        "x-gateway-admin-key",
+        "x-idempotency-key",
+        "x-request-id"
+      ]
+    })
+  );
   function verifyClientApiKey(req, res, next) {
     if (APP_API_KEY) {
       const key = typeof req.headers["x-api-key"] === "string" ? req.headers["x-api-key"].trim() : "";
@@ -2167,8 +2906,9 @@ function createGatewayApp(options) {
       status: "ok",
       service: "omnidrop-gateway",
       role: "gateway",
-      version: "2.0.0",
-      buildId: "omnidrop-gateway-4node",
+      instanceId: summary.instanceId,
+      version: "2.1.0",
+      buildId: "omnidrop-gateway-4node-enterprise",
       timestamp: (/* @__PURE__ */ new Date()).toISOString(),
       routes: {
         health: true,
@@ -2176,22 +2916,29 @@ function createGatewayApp(options) {
         download: true,
         speedtest: true,
         devStatus: true,
-        gateway: true
+        gateway: true,
+        gatewayAdmin: true
       },
       gateway: {
+        instanceId: summary.instanceId,
+        strategy: summary.strategy,
         overallStatus: summary.overallStatus,
         onlineCount: summary.onlineCount,
         recoveringCount: summary.recoveringCount,
         unhealthyCount: summary.unhealthyCount,
         configuredCount: summary.configuredCount,
+        openCircuitsCount: summary.openCircuitsCount,
+        halfOpenCircuitsCount: summary.halfOpenCircuitsCount,
+        activeRequests: summary.activeRequests,
         activeServerId: summary.activeServerId
       },
       devAuth: {
         mounted: true,
-        routes: ["/api/dev", "/dev"],
+        routes: ["/api/dev", "/dev", "/gateway-admin"],
         configured: devAuth.validation.ready,
         authRequired: true,
-        apiKeyProtected: Boolean(APP_API_KEY)
+        apiKeyProtected: Boolean(APP_API_KEY),
+        adminKeyConfigured: Boolean((env.GATEWAY_ADMIN_KEY || "").trim())
       }
     });
     const elapsedMs = Number(process.hrtime.bigint() - startNs) / 1e6;
@@ -2206,25 +2953,29 @@ function createGatewayApp(options) {
   app.post(
     "/info",
     verifyClientApiKey,
-    express2.json({ limit: "64kb" }),
+    proxyRateLimiter,
+    express3.json({ limit: "64kb" }),
     (req, res) => proxy.handleProxyRequest(req, res, { upstreamPath: "/info", isLongDownload: false })
   );
   app.post(
     "/api/info",
     verifyClientApiKey,
-    express2.json({ limit: "64kb" }),
+    proxyRateLimiter,
+    express3.json({ limit: "64kb" }),
     (req, res) => proxy.handleProxyRequest(req, res, { upstreamPath: "/info", isLongDownload: false })
   );
   app.post(
     "/download",
     verifyClientApiKey,
-    express2.json({ limit: "64kb" }),
+    proxyRateLimiter,
+    express3.json({ limit: "64kb" }),
     (req, res) => proxy.handleProxyRequest(req, res, { upstreamPath: "/download", isLongDownload: true })
   );
   app.post(
     "/api/download",
     verifyClientApiKey,
-    express2.json({ limit: "64kb" }),
+    proxyRateLimiter,
+    express3.json({ limit: "64kb" }),
     (req, res) => proxy.handleProxyRequest(req, res, { upstreamPath: "/download", isLongDownload: true })
   );
   const handleSpeedtestProxy = (req, res) => {
@@ -2245,13 +2996,13 @@ function createGatewayApp(options) {
       isLongDownload: false
     });
   };
-  app.get("/speedtest", verifyClientApiKey, handleSpeedtestProxy);
-  app.get("/api/speedtest", verifyClientApiKey, handleSpeedtestProxy);
+  app.get("/speedtest", verifyClientApiKey, proxyRateLimiter, handleSpeedtestProxy);
+  app.get("/api/speedtest", verifyClientApiKey, proxyRateLimiter, handleSpeedtestProxy);
   return { app, store, health, proxy, devAuth };
 }
 async function startGatewayServer() {
   const PORT = parseInt(process.env.PORT || "3000", 10);
-  const { app, store, health } = createGatewayApp();
+  const { app, store, health } = createGatewayApp({ requireConfigKeyInProduction: true });
   const httpServer = http3.createServer(app);
   httpServer.requestTimeout = 3e5;
   httpServer.headersTimeout = 3e4;
@@ -2260,10 +3011,10 @@ async function startGatewayServer() {
     const distPath = path3.resolve(ROOT_DIR, "dist");
     const indexPath = path3.resolve(distPath, "index.html");
     if (fs3.existsSync(distPath)) {
-      app.use(express2.static(distPath));
+      app.use(express3.static(distPath));
     }
     app.get("*", (req, res) => {
-      if (req.path.startsWith("/api/") || req.path.startsWith("/dev/")) {
+      if (req.path.startsWith("/api/") || req.path.startsWith("/dev/") || req.path.startsWith("/gateway-admin")) {
         return res.status(404).json({ error: "Not found" });
       }
       if (fs3.existsSync(indexPath)) {
@@ -2288,7 +3039,7 @@ async function startGatewayServer() {
   const summary = store.getGatewaySummary();
   httpServer.listen(PORT, "0.0.0.0", () => {
     console.log(
-      `[OmniDrop Gateway] Listening on 0.0.0.0:${PORT} | configuredWorkers=${summary.configuredCount}/4 | persistenceWritable=${store.meta.persistenceWritable}`
+      `[OmniDrop Gateway] (${summary.instanceId}) listening on 0.0.0.0:${PORT} | configuredWorkers=${summary.configuredCount}/4 | persistenceWritable=${store.meta.persistenceWritable}`
     );
   });
 }

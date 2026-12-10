@@ -1,14 +1,16 @@
 services:
-  # Public 4-Node Streaming API Gateway + Developer Control Center
+  # =========================================================================
+  # Redundant API Gateways (Gateway A & Gateway B — shared 4-worker pool)
+  # =========================================================================
   - type: web
-    name: omnidrop-gateway
+    name: omnidrop-gateway-a
     runtime: docker
     plan: starter
     dockerfilePath: ./Dockerfile
     dockerContext: .
     healthCheckPath: /health
     disk:
-      name: omnidrop-gateway-state
+      name: omnidrop-gateway-a-state
       mountPath: /var/data
       sizeGB: 1
     envVars:
@@ -16,19 +18,17 @@ services:
         value: production
       - key: OMNIDROP_ROLE
         value: gateway
+      - key: GATEWAY_INSTANCE_ID
+        value: gateway-a
+      - key: GATEWAY_ROUTING_STRATEGY
+        value: adaptive
       - key: GATEWAY_STATE_DIR
         value: /var/data/omnidrop-gateway
       - key: DEV_AUTH_STATE_DIR
         value: /var/data/omnidrop-dev-auth
-      - key: DEV_OWNER_EMAIL
-        value: fatormajohn999@gmail.com
-      - key: DEV_OWNER_PASSWORD_HASH
-        sync: false
-      - key: DEV_TOTP_ENCRYPTION_KEY
-        sync: false
-      - key: DEV_SESSION_SECRET
-        sync: false
       - key: GATEWAY_CONFIG_KEY
+        sync: false
+      - key: GATEWAY_ADMIN_KEY
         sync: false
       - key: APP_API_KEY
         sync: false
@@ -49,9 +49,115 @@ services:
       - key: GATEWAY_SERVER_4_KEY
         sync: false
 
-  # Worker Service Template (deploy up to 4 independent instances as Server 1..4)
+  - type: web
+    name: omnidrop-gateway-b
+    runtime: docker
+    plan: starter
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    disk:
+      name: omnidrop-gateway-b-state
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: OMNIDROP_ROLE
+        value: gateway
+      - key: GATEWAY_INSTANCE_ID
+        value: gateway-b
+      - key: GATEWAY_ROUTING_STRATEGY
+        value: adaptive
+      - key: GATEWAY_STATE_DIR
+        value: /var/data/omnidrop-gateway
+      - key: DEV_AUTH_STATE_DIR
+        value: /var/data/omnidrop-dev-auth
+      - key: GATEWAY_CONFIG_KEY
+        sync: false
+      - key: GATEWAY_ADMIN_KEY
+        sync: false
+      - key: APP_API_KEY
+        sync: false
+      - key: GATEWAY_SERVER_1_URL
+        sync: false
+      - key: GATEWAY_SERVER_1_KEY
+        sync: false
+      - key: GATEWAY_SERVER_2_URL
+        sync: false
+      - key: GATEWAY_SERVER_2_KEY
+        sync: false
+      - key: GATEWAY_SERVER_3_URL
+        sync: false
+      - key: GATEWAY_SERVER_3_KEY
+        sync: false
+      - key: GATEWAY_SERVER_4_URL
+        sync: false
+      - key: GATEWAY_SERVER_4_KEY
+        sync: false
+
+  # =========================================================================
+  # Four Equal Independent Peer Download Workers (same codebase, separate processes/keys)
+  # =========================================================================
   - type: web
     name: omnidrop-worker-1
+    runtime: docker
+    plan: starter
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: OMNIDROP_ROLE
+        value: worker
+      - key: MAX_CONCURRENT_INFO
+        value: "4"
+      - key: MAX_CONCURRENT_DOWNLOADS
+        value: "2"
+      - key: APP_API_KEY
+        sync: false
+
+  - type: web
+    name: omnidrop-worker-2
+    runtime: docker
+    plan: starter
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: OMNIDROP_ROLE
+        value: worker
+      - key: MAX_CONCURRENT_INFO
+        value: "4"
+      - key: MAX_CONCURRENT_DOWNLOADS
+        value: "2"
+      - key: APP_API_KEY
+        sync: false
+
+  - type: web
+    name: omnidrop-worker-3
+    runtime: docker
+    plan: starter
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: OMNIDROP_ROLE
+        value: worker
+      - key: MAX_CONCURRENT_INFO
+        value: "4"
+      - key: MAX_CONCURRENT_DOWNLOADS
+        value: "2"
+      - key: APP_API_KEY
+        sync: false
+
+  - type: web
+    name: omnidrop-worker-4
     runtime: docker
     plan: starter
     dockerfilePath: ./Dockerfile

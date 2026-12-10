@@ -1,9 +1,16 @@
 export type WorkerSlot = 1 | 2 | 3 | 4;
 export type WorkerId = 'server-1' | 'server-2' | 'server-3' | 'server-4';
 export type WorkerHealthStatus = 'healthy' | 'unhealthy' | 'recovering' | 'disabled';
-export type GatewayRoutingStrategy = 'latency' | 'priority';
+export type CircuitBreakerState = 'closed' | 'open' | 'half_open';
+export type GatewayRoutingStrategy =
+  | 'adaptive'
+  | 'latency'
+  | 'least_loaded'
+  | 'round_robin'
+  | 'priority';
 
 export const WORKER_SLOTS: readonly WorkerSlot[] = [1, 2, 3, 4] as const;
+export const MAX_HEALTH_HISTORY = 20;
 
 export function slotToWorkerId(slot: WorkerSlot): WorkerId {
   return `server-${slot}` as WorkerId;
@@ -11,6 +18,21 @@ export function slotToWorkerId(slot: WorkerSlot): WorkerId {
 
 export function isValidWorkerId(id: string): id is WorkerId {
   return id === 'server-1' || id === 'server-2' || id === 'server-3' || id === 'server-4';
+}
+
+export interface HealthHistoryEntry {
+  timestamp: number;
+  ok: boolean;
+  latencyMs: number;
+  statusCode?: number | null;
+  errorCode?: string | null;
+}
+
+export interface WorkerCapacityTelemetry {
+  activeInfoJobs: number | null;
+  maxConcurrentInfo: number | null;
+  activeDownloadJobs: number | null;
+  maxConcurrentDownloads: number | null;
 }
 
 export interface GatewaySettings {
@@ -22,6 +44,12 @@ export interface GatewaySettings {
   routingStrategy: GatewayRoutingStrategy;
   circuitBreakerThreshold: number;
   circuitCooldownMs: number;
+  halfOpenMaxProbes: number;
+  halfOpenSuccessThreshold: number;
+  requestDeadlineMs: number;
+  retryBaseDelayMs: number;
+  retryMaxDelayMs: number;
+  perWorkerMaxConcurrent: number;
 }
 
 export interface WorkerNodeConfig {
@@ -32,11 +60,20 @@ export interface WorkerNodeConfig {
   encryptedApiKey: string;
   enabled: boolean;
   priority: number;
+  maxConcurrentRequests?: number;
 }
 
 export interface WorkerNodeRuntime {
   healthStatus: WorkerHealthStatus;
+  circuitState: CircuitBreakerState;
+  activeRequests: number;
+  halfOpenInFlight: number;
+  workerActiveDownloads: number | null;
+  workerMaxDownloads: number | null;
+  workerActiveInfo: number | null;
+  workerMaxInfo: number | null;
   lastSuccessfulHealthCheck: number | null;
+  lastFailureAt: number | null;
   lastCheckedAt: number | null;
   lastLatencyMs: number | null;
   avgResponseTimeMs: number | null;
@@ -48,6 +85,7 @@ export interface WorkerNodeRuntime {
   circuitOpenUntil: number | null;
   lastErrorCode: string | null;
   lastErrorReason: string | null;
+  healthHistory: HealthHistoryEntry[];
 }
 
 export interface WorkerNodeInternal extends WorkerNodeConfig, WorkerNodeRuntime {
@@ -63,8 +101,16 @@ export interface WorkerNodePublicView {
   apiKeyHint: string;
   enabled: boolean;
   priority: number;
+  maxConcurrentRequests?: number;
   healthStatus: WorkerHealthStatus;
+  circuitState: CircuitBreakerState;
+  activeRequests: number;
+  workerActiveDownloads: number | null;
+  workerMaxDownloads: number | null;
+  workerActiveInfo: number | null;
+  workerMaxInfo: number | null;
   lastSuccessfulHealthCheck: number | null;
+  lastFailureAt: number | null;
   lastCheckedAt: number | null;
   lastLatencyMs: number | null;
   avgResponseTimeMs: number | null;
@@ -75,6 +121,7 @@ export interface WorkerNodePublicView {
   circuitOpenUntil: number | null;
   lastErrorCode: string | null;
   lastErrorReason: string | null;
+  healthHistory: HealthHistoryEntry[];
 }
 
 export interface WorkerNodeUpdateInput {
@@ -84,15 +131,21 @@ export interface WorkerNodeUpdateInput {
   clearApiKey?: boolean;
   enabled?: boolean;
   priority?: number;
+  maxConcurrentRequests?: number;
 }
 
 export interface GatewaySummary {
+  instanceId: string;
   overallStatus: 'healthy' | 'degraded' | 'offline' | 'unconfigured';
+  strategy: GatewayRoutingStrategy;
   onlineCount: number;
   recoveringCount: number;
   unhealthyCount: number;
   disabledCount: number;
   configuredCount: number;
+  openCircuitsCount: number;
+  halfOpenCircuitsCount: number;
+  activeRequests: number;
   activeServerId: WorkerId | null;
   activeServerName: string | null;
   totalRequests: number;

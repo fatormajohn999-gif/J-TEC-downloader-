@@ -29,8 +29,10 @@ import {
 import { Capacitor } from '@capacitor/core';
 import {
   AppSettings,
+  CircuitBreakerState,
   DevSessionSummary,
   GatewayConfigSettings,
+  GatewayRoutingStrategy,
   GatewaySummaryData,
   GatewayWorkerView,
   ServerHealthProbe,
@@ -40,6 +42,7 @@ import {
 import {
   checkServerHealth,
   cleanBackendUrl,
+  fetchGatewayAdminOverview,
   getEffectivePrimaryUrl,
   getSpeedTestHistory,
   getStickyActiveServer,
@@ -47,8 +50,13 @@ import {
   performServerSpeedTest,
   resolveAuthoritativeServerConfig,
   ResolvedAuthoritativeServerConfig,
+  saveGatewayClusterSettings,
+  saveGatewayWorkerConfig,
   setStickyActiveServer,
+  syncGatewayConfigBundle,
   testBothServers,
+  triggerGatewayCheckAll,
+  triggerGatewayCheckServer,
 } from '../services/api';
 import {
   LocalActiveSessionMeta,
@@ -100,17 +108,24 @@ interface WorkerDraftState {
   clearApiKey: boolean;
   enabled: boolean;
   priority: number;
+  maxConcurrentRequests: number;
 }
 
 const DEFAULT_GATEWAY_SETTINGS: GatewayConfigSettings = {
   healthCheckIntervalMs: 30000,
-  connectTimeoutMs: 5000,
-  responseTimeoutMs: 12000,
+  connectTimeoutMs: 10000,
+  responseTimeoutMs: 45000,
   failoverEnabled: true,
-  maxRetryAttempts: 3,
-  routingStrategy: 'latency',
+  maxRetryAttempts: 4,
+  routingStrategy: 'adaptive',
   circuitBreakerThreshold: 3,
-  circuitCooldownMs: 60000,
+  circuitCooldownMs: 30000,
+  halfOpenMaxProbes: 1,
+  halfOpenSuccessThreshold: 2,
+  requestDeadlineMs: 120000,
+  retryBaseDelayMs: 60,
+  retryMaxDelayMs: 800,
+  perWorkerMaxConcurrent: 0,
 };
 
 function getHealthBadgeStyle(status: GatewayWorkerView['healthStatus']) {
@@ -124,6 +139,18 @@ function getHealthBadgeStyle(status: GatewayWorkerView['healthStatus']) {
     case 'disabled':
     default:
       return 'bg-white/[0.06] text-neutral-400 border-white/[0.1]';
+  }
+}
+
+function getCircuitBadgeStyle(state?: CircuitBreakerState) {
+  switch (state) {
+    case 'open':
+      return 'bg-red-500/15 text-red-300 border-red-500/30';
+    case 'half_open':
+      return 'bg-amber-500/15 text-amber-300 border-amber-500/30';
+    case 'closed':
+    default:
+      return 'bg-emerald-500/10 text-emerald-300 border-emerald-500/25';
   }
 }
 
@@ -182,14 +209,18 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
   const [regenBusy, setRegenBusy] = useState<boolean>(false);
   const [sessionActionMsg, setSessionActionMsg] = useState<string>('');
 
-  // Gateway Control Center State
+  // Gateway Control Center State (gatewayAdminKey kept strictly in memory)
+  const [gatewayAdminKey, setGatewayAdminKey] = useState<string>('');
   const [gatewaySupported, setGatewaySupported] = useState<boolean>(false);
+  const [gatewayClusterError, setGatewayClusterError] = useState<string>('');
+  const [activeGatewayLabel, setActiveGatewayLabel] = useState<'Gateway A' | 'Gateway B'>('Gateway A');
   const [gatewaySummary, setGatewaySummary] = useState<GatewaySummaryData | null>(null);
   const [gatewayWorkers, setGatewayWorkers] = useState<GatewayWorkerView[]>([]);
   const [workerDrafts, setWorkerDrafts] = useState<Record<string, WorkerDraftState>>({});
   const [workerBusyId, setWorkerBusyId] = useState<string | null>(null);
   const [workerStatusMsg, setWorkerStatusMsg] = useState<Record<string, string>>({});
   const [checkingAllWorkers, setCheckingAllWorkers] = useState<boolean>(false);
+  const [syncingGateways, setSyncingGateways] = useState<boolean>(false);
   const [gatewaySettings, setGatewaySettings] = useState<GatewayConfigSettings>(DEFAULT_GATEWAY_SETTINGS);
   const [savingGatewaySettings, setSavingGatewaySettings] = useState<boolean>(false);
   const [gatewaySettingsToast, setGatewaySettingsToast] = useState<string>('');
@@ -284,17 +315,68 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
           clearApiKey: false,
           enabled: w.enabled,
           priority: w.priority,
+          maxConcurrentRequests: w.maxConcurrentRequests ?? 0,
         };
       }
       return next;
     });
   }, []);
 
+  const buildCurrentSettingsSnapshot = useCallback((): AppSettings => {
+    const cleanPrimary = gatewayUrlInput.trim() || getEffectivePrimaryUrl(settings);
+    const cleanBackup = backupBackendUrl.trim();
+    return {
+      ...effectiveSettingsRef.current,
+      gatewayUrl: cleanPrimary,
+      backendUrl: cleanPrimary,
+      apiKey: apiKey.trim(),
+      backupBackendUrl: cleanBackup,
+      backupApiKey: backupApiKey.trim(),
+      autoSwitchToBackup,
+      keepBackupAwake,
+    };
+  }, [gatewayUrlInput, settings, apiKey, backupBackendUrl, backupApiKey, autoSwitchToBackup, keepBackupAwake]);
+
+  const loadGatewayOverview = useCallback(
+    async (overrideAdminKey?: string) => {
+      const snapshot = buildCurrentSettingsSnapshot();
+      const keyToUse = (overrideAdminKey ?? gatewayAdminKey).trim();
+      try {
+        const overview = await fetchGatewayAdminOverview(snapshot, {
+          gatewayAdminKey: keyToUse || undefined,
+        });
+        setGatewaySupported(true);
+        setGatewayClusterError('');
+        setGatewaySummary(overview.summary);
+        syncWorkersIntoState(overview.servers);
+        setGatewaySettings(overview.settings);
+        setActiveGatewayLabel(overview.activeGatewayRole === 'backup' ? 'Gateway B' : 'Gateway A');
+        setGatewayPersistenceInfo(
+          overview.persistence
+            ? {
+                mode: overview.persistence.mode || 'ephemeral',
+                writable: Boolean(overview.persistence.writable),
+              }
+            : null
+        );
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'Gateway cluster control unavailable.';
+        setGatewaySupported(false);
+        setGatewayClusterError(msg);
+        setGatewaySummary(null);
+        setGatewayWorkers([]);
+        setGatewayPersistenceInfo(null);
+      }
+    },
+    [buildCurrentSettingsSnapshot, gatewayAdminKey, syncWorkersIntoState]
+  );
+
   const loadLocalDiagnostics = useCallback(async () => {
     setIsRunningChecks(true);
     try {
       const resolvedUrl = cleanBackendUrl(gatewayUrlInput || getEffectivePrimaryUrl(settings));
-      const [checksRes, healthRes, kaRes, activeRes, crashRes, netLogRes, verRes] =
+      const snapshot = buildCurrentSettingsSnapshot();
+      const [checksRes, healthRes, bothProbesRes, kaRes, activeRes, crashRes, netLogRes, verRes] =
         await Promise.all([
           VideoDownloader.getSystemChecks().catch(() => null),
           checkServerHealth({
@@ -303,6 +385,7 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
             backendUrl: resolvedUrl,
             apiKey: apiKey.trim(),
           }).catch(() => null),
+          testBothServers(snapshot).catch(() => null),
           VideoDownloader.getKeepAliveStatus().catch(() => null),
           isNative ? VideoDownloader.getActiveServerStatus().catch(() => null) : Promise.resolve(null),
           VideoDownloader.getLastCrash().catch(() => ({ crash: '' })),
@@ -311,6 +394,10 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
         ]);
 
       if (checksRes) setSystemChecks(checksRes);
+      if (bothProbesRes) {
+        setServerProbes(bothProbesRes);
+        setActiveGatewayLabel(bothProbesRes.activeServer === 'backup' ? 'Gateway B' : 'Gateway A');
+      }
       if (healthRes) {
         setServerReachable(healthRes.ok ? 'online' : 'offline');
         setServerPingMs(healthRes.ok ? healthRes.latencyMs : null);
@@ -342,7 +429,7 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
     } finally {
       setIsRunningChecks(false);
     }
-  }, [settings, gatewayUrlInput, apiKey, backupBackendUrl, autoSwitchToBackup, isNative]);
+  }, [settings, gatewayUrlInput, apiKey, backupBackendUrl, autoSwitchToBackup, isNative, buildCurrentSettingsSnapshot]);
 
   const loadAuthenticatedDashboard = useCallback(async () => {
     try {
@@ -353,13 +440,10 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
     } catch {
       // Never lock dashboard if snapshot refresh fails; local diagnostics stay available
     }
-    setGatewaySupported(false);
-    setGatewaySummary(null);
-    setGatewayWorkers([]);
-    setGatewayPersistenceInfo(null);
     setServerDiagnostics(null);
     loadLocalDiagnostics();
-  }, [authService, loadLocalDiagnostics]);
+    void loadGatewayOverview();
+  }, [authService, loadLocalDiagnostics, loadGatewayOverview]);
 
   const initializeSessionFlow = useCallback(async () => {
     setAuthPhase('probing');
@@ -398,6 +482,7 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
         setActiveSessions(initRes.sessions);
         setAuthPhase('authenticated');
         loadLocalDiagnostics();
+        void loadGatewayOverview();
         return;
       }
 
@@ -469,14 +554,15 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
       const both = await testBothServers(updated);
       setServerProbes(both);
       setActiveServerRole(both.activeServer);
+      setActiveGatewayLabel(both.activeServer === 'backup' ? 'Gateway B' : 'Gateway A');
       if (both.primary.ok || both.backup?.ok) {
         setTestStatus('success');
         const parts: string[] = [];
         if (both.primary.configured) {
-          parts.push(`Gateway ${both.primary.ok ? `${both.primary.latencyMs}ms` : 'ERR'}`);
+          parts.push(`Gateway A ${both.primary.ok ? `${both.primary.latencyMs}ms` : 'ERR'}`);
         }
         if (both.backup?.configured) {
-          parts.push(`Fallback ${both.backup.ok ? `${both.backup.latencyMs}ms` : 'ERR'}`);
+          parts.push(`Gateway B ${both.backup.ok ? `${both.backup.latencyMs}ms` : 'ERR'}`);
         }
         setTestResult(parts.join(' • '));
         if (both.primary.ok) {
@@ -488,6 +574,7 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
           setActiveServerRole('backup');
           setActiveRemainingMs(10 * 60 * 1000);
         }
+        void loadGatewayOverview();
       } else {
         setTestStatus('error');
         setTestResult(both.primary.error || both.backup?.error || 'Gateway unreachable');
@@ -703,27 +790,149 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
   };
 
   const handleCheckAllWorkers = async () => {
-    setCheckingAllWorkers(false);
+    setCheckingAllWorkers(true);
+    try {
+      const snapshot = buildCurrentSettingsSnapshot();
+      const res = await triggerGatewayCheckAll(snapshot, {
+        gatewayAdminKey: gatewayAdminKey.trim() || undefined,
+      });
+      syncWorkersIntoState(res.servers);
+      setGatewaySummary(res.summary);
+      setActiveGatewayLabel(res.activeGatewayRole === 'backup' ? 'Gateway B' : 'Gateway A');
+      setGatewayClusterError('');
+    } catch (err: unknown) {
+      setGatewayClusterError(
+        err instanceof Error ? err.message : 'Failed to probe all worker peers.'
+      );
+    } finally {
+      setCheckingAllWorkers(false);
+    }
   };
 
   const handleCheckSingleWorker = async (id: WorkerId) => {
-    setWorkerStatusMsg((p) => ({
-      ...p,
-      [id]: 'Multi-node Gateway admin is not active in local standalone mode.',
-    }));
+    setWorkerBusyId(id);
+    setWorkerStatusMsg((p) => ({ ...p, [id]: '' }));
+    try {
+      const snapshot = buildCurrentSettingsSnapshot();
+      const res = await triggerGatewayCheckServer(snapshot, id, {
+        gatewayAdminKey: gatewayAdminKey.trim() || undefined,
+      });
+      setGatewayWorkers((prev) => prev.map((w) => (w.id === id ? res.server : w)));
+      setGatewaySummary(res.summary);
+      setActiveGatewayLabel(res.activeGatewayRole === 'backup' ? 'Gateway B' : 'Gateway A');
+      setWorkerStatusMsg((p) => ({
+        ...p,
+        [id]: `${res.server.healthStatus.toUpperCase()} (${res.server.lastLatencyMs ?? '—'}ms • circuit=${res.server.circuitState || 'closed'})`,
+      }));
+    } catch (err: unknown) {
+      setWorkerStatusMsg((p) => ({
+        ...p,
+        [id]: err instanceof Error ? err.message : 'Health check failed.',
+      }));
+    } finally {
+      setWorkerBusyId(null);
+    }
   };
 
   const handleSaveWorker = async (id: WorkerId) => {
-    setWorkerStatusMsg((p) => ({
-      ...p,
-      [id]: 'Multi-node Gateway admin is not active in local standalone mode.',
-    }));
+    const draft = workerDrafts[id];
+    if (!draft) return;
+    setWorkerBusyId(id);
+    setWorkerStatusMsg((p) => ({ ...p, [id]: '' }));
+    try {
+      const snapshot = buildCurrentSettingsSnapshot();
+      const res = await saveGatewayWorkerConfig(
+        snapshot,
+        id,
+        {
+          name: draft.name.trim(),
+          url: draft.url.trim(),
+          apiKey: draft.apiKey.trim() ? draft.apiKey.trim() : undefined,
+          clearApiKey: draft.clearApiKey,
+          enabled: draft.enabled,
+          priority: draft.priority,
+          maxConcurrentRequests: draft.maxConcurrentRequests,
+        },
+        {
+          gatewayAdminKey: gatewayAdminKey.trim() || undefined,
+        }
+      );
+      setGatewayWorkers((prev) => prev.map((w) => (w.id === id ? res.server : w)));
+      setGatewaySummary(res.summary);
+      setActiveGatewayLabel(res.activeGatewayRole === 'backup' ? 'Gateway B' : 'Gateway A');
+      setWorkerDrafts((prev) => ({
+        ...prev,
+        [id]: {
+          ...prev[id],
+          apiKey: '',
+          clearApiKey: false,
+        },
+      }));
+      setWorkerStatusMsg((p) => ({
+        ...p,
+        [id]: `Saved on ${res.activeGatewayRole === 'backup' ? 'Gateway B' : 'Gateway A'}.`,
+      }));
+      // Probe immediately after saving URL/key changes
+      const probe = await triggerGatewayCheckServer(snapshot, id, {
+        gatewayAdminKey: gatewayAdminKey.trim() || undefined,
+      }).catch(() => null);
+      if (probe) {
+        setGatewayWorkers((prev) => prev.map((w) => (w.id === id ? probe.server : w)));
+        setGatewaySummary(probe.summary);
+      }
+    } catch (err: unknown) {
+      setWorkerStatusMsg((p) => ({
+        ...p,
+        [id]: err instanceof Error ? err.message : 'Failed to save worker config.',
+      }));
+    } finally {
+      setWorkerBusyId(null);
+    }
   };
 
   const handleSaveGatewaySettings = async (e: React.FormEvent) => {
     e.preventDefault();
-    setSavingGatewaySettings(false);
-    setGatewaySettingsToast('Gateway routing rules require an active Gateway node orchestrator.');
+    setSavingGatewaySettings(true);
+    setGatewaySettingsToast('');
+    try {
+      const snapshot = buildCurrentSettingsSnapshot();
+      const res = await saveGatewayClusterSettings(snapshot, gatewaySettings, {
+        gatewayAdminKey: gatewayAdminKey.trim() || undefined,
+      });
+      setGatewaySettings(res.settings);
+      setGatewaySummary(res.summary);
+      setActiveGatewayLabel(res.activeGatewayRole === 'backup' ? 'Gateway B' : 'Gateway A');
+      setGatewaySettingsToast(
+        `Rules saved on ${res.activeGatewayRole === 'backup' ? 'Gateway B' : 'Gateway A'}.`
+      );
+    } catch (err: unknown) {
+      setGatewaySettingsToast(
+        err instanceof Error ? err.message : 'Failed to save Gateway routing rules.'
+      );
+    } finally {
+      setSavingGatewaySettings(false);
+    }
+  };
+
+  const handleSyncGateways = async () => {
+    setSyncingGateways(true);
+    setGatewaySettingsToast('');
+    try {
+      const snapshot = buildCurrentSettingsSnapshot();
+      const sourceRole = activeGatewayLabel === 'Gateway B' ? 'backup' : 'primary';
+      const res = await syncGatewayConfigBundle(snapshot, {
+        gatewayAdminKey: gatewayAdminKey.trim() || undefined,
+        sourceRole,
+      });
+      setGatewaySettingsToast(res.message);
+      await loadGatewayOverview();
+    } catch (err: unknown) {
+      setGatewaySettingsToast(
+        err instanceof Error ? err.message : 'Failed to synchronize Gateway A & Gateway B.'
+      );
+    } finally {
+      setSyncingGateways(false);
+    }
   };
 
   const handleRunSpeedTest = async () => {
@@ -770,11 +979,11 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <Server className="w-4 h-4 text-accent" />
-          <h3 className="text-sm font-bold text-white">Client Gateway Endpoint</h3>
+          <h3 className="text-sm font-bold text-white">Dual Gateway Connection (A &amp; B)</h3>
         </div>
         {authPhase === 'authenticated' && (
           <span className="text-xs text-neutral-400">
-            Active: {activeServerRole === 'backup' ? 'Fallback' : 'Gateway'}
+            Active: {activeServerRole === 'backup' ? 'Gateway B' : 'Gateway A'}
             {activeServerRole === 'backup' && activeRemainingMs > 0
               ? ` (${Math.ceil(activeRemainingMs / 60000)}m)`
               : ''}
@@ -783,19 +992,19 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
       </div>
 
       <div>
-        <label className="block text-xs text-neutral-400 mb-1">Gateway URL</label>
+        <label className="block text-xs text-neutral-400 mb-1">Gateway A URL (Primary)</label>
         <input
           type="url"
           value={gatewayUrlInput}
           onChange={(e) => setGatewayUrlInput(e.target.value)}
-          placeholder="https://omnidrop-gateway.onrender.com"
+          placeholder="https://omnidrop-gateway-a.onrender.com"
           className="vis-input w-full px-3.5 py-2.5 rounded-xl text-xs min-h-[44px]"
         />
       </div>
 
       <div>
         <label className="block text-xs text-neutral-400 mb-1">
-          Client Access Key (memory + device keystore only)
+          Gateway A Client Access Key (memory + device keystore only)
         </label>
         <input
           type="password"
@@ -806,39 +1015,59 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
         />
       </div>
 
+      <div className="pt-2 border-t border-white/[0.06] space-y-2.5">
+        <div>
+          <label className="block text-xs text-neutral-400 mb-1">
+            Gateway B URL (Redundant Failover Gateway)
+          </label>
+          <input
+            type="url"
+            value={backupBackendUrl}
+            onChange={(e) => setBackupBackendUrl(e.target.value)}
+            placeholder="https://omnidrop-gateway-b.onrender.com"
+            className="vis-input w-full px-3.5 py-2.5 rounded-xl text-xs min-h-[44px]"
+          />
+        </div>
+        <div>
+          <label className="block text-xs text-neutral-400 mb-1">Gateway B Client Access Key</label>
+          <input
+            type="password"
+            value={backupApiKey}
+            onChange={(e) => setBackupApiKey(e.target.value)}
+            placeholder="••••••••••••••••"
+            className="vis-input w-full px-3.5 py-2.5 rounded-xl text-xs min-h-[44px]"
+          />
+        </div>
+      </div>
+
+      {authPhase === 'authenticated' && (
+        <div className="pt-2 border-t border-white/[0.06]">
+          <label className="block text-xs text-neutral-400 mb-1">
+            Gateway Admin Key (memory-only, unlocks Worker 1–4 orchestration)
+          </label>
+          <input
+            type="password"
+            value={gatewayAdminKey}
+            onChange={(e) => setGatewayAdminKey(e.target.value)}
+            placeholder="Enter GATEWAY_ADMIN_KEY"
+            className="vis-input w-full px-3.5 py-2.5 rounded-xl text-xs min-h-[44px]"
+          />
+        </div>
+      )}
+
       <button
         type="button"
         onClick={() => setShowLegacyFallback((v) => !v)}
         className="w-full py-2 px-3 rounded-xl bg-white/[0.04] hover:bg-white/[0.07] text-xs text-neutral-300 flex items-center justify-between"
       >
-        <span>Legacy Direct Backup Override (optional)</span>
+        <span>Failover &amp; Keep-Awake Options</span>
         {showLegacyFallback ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
       </button>
 
       {showLegacyFallback && (
         <div className="space-y-2.5 pt-1 border-t border-white/[0.06]">
-          <div>
-            <label className="block text-xs text-neutral-400 mb-1">Fallback URL</label>
-            <input
-              type="url"
-              value={backupBackendUrl}
-              onChange={(e) => setBackupBackendUrl(e.target.value)}
-              placeholder="https://backup-node.example.com"
-              className="vis-input w-full px-3.5 py-2.5 rounded-xl text-xs min-h-[44px]"
-            />
-          </div>
-          <div>
-            <label className="block text-xs text-neutral-400 mb-1">Fallback Access Key</label>
-            <input
-              type="password"
-              value={backupApiKey}
-              onChange={(e) => setBackupApiKey(e.target.value)}
-              placeholder="••••••••••••••••"
-              className="vis-input w-full px-3.5 py-2.5 rounded-xl text-xs min-h-[44px]"
-            />
-          </div>
           <label className="flex items-center justify-between py-1.5 cursor-pointer">
-            <span className="text-xs text-neutral-200">Auto-switch to fallback URL</span>
+            <span className="text-xs text-neutral-200">Auto-failover to Gateway B</span>
             <input
               type="checkbox"
               checked={autoSwitchToBackup}
@@ -856,7 +1085,7 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
             />
           </label>
           <label className="flex items-center justify-between py-1.5 cursor-pointer">
-            <span className="text-xs text-neutral-200">Keep fallback awake with floating button</span>
+            <span className="text-xs text-neutral-200">Keep Gateway B awake with floating button</span>
             <input
               type="checkbox"
               checked={keepBackupAwake}
@@ -909,27 +1138,35 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
       {serverProbes && (
         <div className="grid grid-cols-2 gap-2">
           <div className="p-2.5 rounded-xl bg-black/50 border border-white/[0.06]">
-            <div className="text-xs font-semibold text-white">Gateway</div>
+            <div className="text-xs font-semibold text-white">Gateway A</div>
             <div
               className={`text-xs mt-0.5 tabular-nums ${
                 serverProbes.primary.ok ? 'text-emerald-400' : 'text-red-400'
               }`}
             >
               {serverProbes.primary.ok
-                ? `${serverProbes.primary.latencyMs}ms`
+                ? `${serverProbes.primary.latencyMs}ms${
+                    serverProbes.primary.gateway?.configuredCount
+                      ? ` • ${serverProbes.primary.gateway.onlineCount ?? 0}/${serverProbes.primary.gateway.configuredCount} peers`
+                      : ''
+                  }`
                 : serverProbes.primary.error}
             </div>
           </div>
           {serverProbes.backup && serverProbes.backup.configured && (
             <div className="p-2.5 rounded-xl bg-black/50 border border-white/[0.06]">
-              <div className="text-xs font-semibold text-white">Fallback</div>
+              <div className="text-xs font-semibold text-white">Gateway B</div>
               <div
                 className={`text-xs mt-0.5 tabular-nums ${
                   serverProbes.backup.ok ? 'text-emerald-400' : 'text-red-400'
                 }`}
               >
                 {serverProbes.backup.ok
-                  ? `${serverProbes.backup.latencyMs}ms`
+                  ? `${serverProbes.backup.latencyMs}ms${
+                      serverProbes.backup.gateway?.configuredCount
+                        ? ` • ${serverProbes.backup.gateway.onlineCount ?? 0}/${serverProbes.backup.gateway.configuredCount} peers`
+                        : ''
+                    }`
                   : serverProbes.backup.error}
               </div>
             </div>
@@ -1480,7 +1717,13 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
               <div className="rounded-2xl bg-[#161618] border border-white/[0.08] p-4 space-y-3.5">
                 <div className="flex items-center justify-between gap-2">
                   <div>
-                    <div className="text-xs text-neutral-400">Downloader Endpoint Status</div>
+                    <div className="text-xs text-neutral-400">
+                      Current Active Gateway:{' '}
+                      <span className="text-white font-semibold">
+                        {activeGatewayLabel}
+                        {gatewaySummary?.instanceId ? ` (${gatewaySummary.instanceId})` : ''}
+                      </span>
+                    </div>
                     <div className="text-lg font-bold text-white flex items-center gap-2 mt-0.5 capitalize">
                       <span>
                         {gatewaySummary?.overallStatus ||
@@ -1509,6 +1752,67 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
                     </button>
                   </div>
                 </div>
+
+                {/* Gateway A & Gateway B Redundancy Status */}
+                {serverProbes && (
+                  <div className="grid grid-cols-2 gap-2 text-xs">
+                    <div className="p-2.5 rounded-xl bg-black/60 border border-white/[0.06]">
+                      <div className="flex items-center justify-between">
+                        <span className="font-semibold text-white">Gateway A</span>
+                        <span
+                          className={`text-[10px] px-1.5 py-0.5 rounded border ${
+                            serverProbes.primary.ok
+                              ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                              : 'bg-red-500/15 text-red-300 border-red-500/30'
+                          }`}
+                        >
+                          {serverProbes.primary.ok ? 'Online' : 'Offline'}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-neutral-400 mt-1 tabular-nums">
+                        {serverProbes.primary.ok
+                          ? `${serverProbes.primary.latencyMs}ms${
+                              serverProbes.primary.gateway?.configuredCount
+                                ? ` • ${serverProbes.primary.gateway.onlineCount ?? 0}/${serverProbes.primary.gateway.configuredCount} peers`
+                                : ''
+                            }`
+                          : serverProbes.primary.error || 'Unreachable'}
+                      </div>
+                    </div>
+
+                    <div className="p-2.5 rounded-xl bg-black/60 border border-white/[0.06]">
+                      <div className="flex items-center justify-between">
+                        <span className="font-semibold text-white">Gateway B</span>
+                        <span
+                          className={`text-[10px] px-1.5 py-0.5 rounded border ${
+                            !serverProbes.backup?.configured
+                              ? 'bg-white/[0.05] text-neutral-400 border-white/[0.1]'
+                              : serverProbes.backup.ok
+                              ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                              : 'bg-red-500/15 text-red-300 border-red-500/30'
+                          }`}
+                        >
+                          {!serverProbes.backup?.configured
+                            ? 'Unset'
+                            : serverProbes.backup.ok
+                            ? 'Standby OK'
+                            : 'Offline'}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-neutral-400 mt-1 tabular-nums">
+                        {!serverProbes.backup?.configured
+                          ? 'Optional failover'
+                          : serverProbes.backup.ok
+                          ? `${serverProbes.backup.latencyMs}ms${
+                              serverProbes.backup.gateway?.configuredCount
+                                ? ` • ${serverProbes.backup.gateway.onlineCount ?? 0}/${serverProbes.backup.gateway.configuredCount} peers`
+                                : ''
+                            }`
+                          : serverProbes.backup.error || 'Unreachable'}
+                      </div>
+                    </div>
+                  </div>
+                )}
 
                 {gatewaySupported && gatewaySummary ? (
                   <>
@@ -1539,32 +1843,36 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
                       </div>
                     </div>
 
-                    <div className="flex items-center justify-between text-xs text-neutral-400 pt-1">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-neutral-400 pt-1">
                       <span>
-                        Primary Active:{' '}
+                        Top Peer:{' '}
                         <strong className="text-white">
                           {gatewaySummary.activeServerName || 'None'}
                         </strong>
+                        {gatewaySummary.strategy ? ` (${gatewaySummary.strategy})` : ''}
                       </span>
-                      <span>
-                        {gatewayPersistenceInfo?.mode === 'persistent_disk'
-                          ? 'Persistent Disk'
-                          : 'Ephemeral Config'}
+                      <span className="tabular-nums">
+                        In-Flight: <strong className="text-white">{gatewaySummary.activeRequests ?? 0}</strong>
+                        {typeof gatewaySummary.openCircuitsCount === 'number' &&
+                        gatewaySummary.openCircuitsCount > 0
+                          ? ` • ${gatewaySummary.openCircuitsCount} open circuit`
+                          : ''}
                       </span>
                     </div>
                   </>
                 ) : (
                   <p className="text-xs text-neutral-400">
-                    Developer Control Center unlocked locally ({formatStorageBackendLabel(storageBackend)}). Configure or test server URLs anytime in the Settings tab.
+                    Developer Control Center unlocked locally ({formatStorageBackendLabel(storageBackend)}).
+                    {gatewayClusterError ? ` ${gatewayClusterError}` : ' Configure Gateway URLs and Admin Key in Settings to inspect all 4 worker peers.'}
                   </p>
                 )}
               </div>
 
-              {/* Quick 4-Node Grid */}
+              {/* Quick 4 Equal Peer Worker Pool Grid */}
               {gatewaySupported && gatewayWorkers.length > 0 && (
                 <div className="rounded-2xl bg-[#161618] border border-white/[0.08] p-4 space-y-3">
                   <div className="flex items-center justify-between">
-                    <h3 className="text-sm font-bold text-white">Worker Nodes (1–4)</h3>
+                    <h3 className="text-sm font-bold text-white">Equal Peer Workers (1–4)</h3>
                     <button
                       type="button"
                       onClick={handleCheckAllWorkers}
@@ -1594,13 +1902,21 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
                           </span>
                         </div>
                         <div className="text-[11px] text-neutral-400 tabular-nums flex items-center justify-between">
-                          <span>{w.url ? 'Configured' : 'Unset'}</span>
+                          <span>
+                            DL {w.workerActiveDownloads ?? 0}/{w.workerMaxDownloads ?? '—'}
+                          </span>
                           <span>
                             {w.avgResponseTimeMs !== null
                               ? `${w.avgResponseTimeMs}ms`
                               : w.lastLatencyMs !== null
                               ? `${w.lastLatencyMs}ms`
                               : '—'}
+                          </span>
+                        </div>
+                        <div className="text-[10px] text-neutral-500 flex items-center justify-between">
+                          <span>Circuit: {w.circuitState || 'closed'}</span>
+                          <span className="tabular-nums">
+                            {w.successCount} ok / {w.errorCount} err
                           </span>
                         </div>
                       </button>
@@ -2053,40 +2369,69 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
             </>
           )}
 
-          {/* -------------------- TAB 3: SERVERS (4-NODE ORCHESTRATION) -------------------- */}
+          {/* -------------------- TAB 3: SERVERS (4 EQUAL PEER WORKERS) -------------------- */}
           {activeTab === 'servers' && (
             <>
               <div className="flex items-center justify-between gap-2">
                 <div>
-                  <h3 className="text-sm font-bold text-white">Backend Worker Pool</h3>
+                  <h3 className="text-sm font-bold text-white">4 Equal Peer Download Workers</h3>
                   <p className="text-xs text-neutral-400">
-                    Manage up to 4 worker instances. Worker API keys stay encrypted on the Gateway.
+                    Global fallback pool via {activeGatewayLabel}. Worker API keys stay encrypted on the Gateway.
                   </p>
                 </div>
                 {gatewaySupported && (
-                  <button
-                    type="button"
-                    onClick={handleCheckAllWorkers}
-                    disabled={checkingAllWorkers}
-                    className="vis-btn px-3.5 min-h-[40px] rounded-xl text-xs font-semibold flex items-center gap-1.5 shrink-0 disabled:opacity-50"
-                  >
-                    {checkingAllWorkers ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <RefreshCw className="w-3.5 h-3.5" />
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {backupBackendUrl.trim() && (
+                      <button
+                        type="button"
+                        onClick={handleSyncGateways}
+                        disabled={syncingGateways}
+                        className="vis-btn-secondary px-3 min-h-[40px] rounded-xl text-xs font-semibold flex items-center gap-1 disabled:opacity-50"
+                      >
+                        {syncingGateways && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                        <span>Sync A↔B</span>
+                      </button>
                     )}
-                    <span>Test All</span>
-                  </button>
+                    <button
+                      type="button"
+                      onClick={handleCheckAllWorkers}
+                      disabled={checkingAllWorkers}
+                      className="vis-btn px-3.5 min-h-[40px] rounded-xl text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50"
+                    >
+                      {checkingAllWorkers ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <RefreshCw className="w-3.5 h-3.5" />
+                      )}
+                      <span>Test All</span>
+                    </button>
+                  </div>
                 )}
               </div>
 
               {!gatewaySupported || gatewayWorkers.length === 0 ? (
-                <div className="rounded-2xl bg-[#161618] border border-white/[0.08] p-4 space-y-2 text-xs text-neutral-300">
-                  <div className="font-semibold text-white">4-Node Gateway Unavailable</div>
+                <div className="rounded-2xl bg-[#161618] border border-white/[0.08] p-4 space-y-3 text-xs text-neutral-300">
+                  <div className="font-semibold text-white">Unlock Gateway Cluster Control</div>
                   <p className="text-neutral-400 leading-relaxed">
-                    Connect the Client Gateway Endpoint in the Settings tab to a running OmniDrop
-                    Gateway service to orchestrate Server 1–4.
+                    {gatewayClusterError ||
+                      'Connect Gateway A (or B) in Settings and enter your Gateway Admin Key to manage all 4 independent worker peers.'}
                   </p>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="password"
+                      value={gatewayAdminKey}
+                      onChange={(e) => setGatewayAdminKey(e.target.value)}
+                      placeholder="Enter GATEWAY_ADMIN_KEY (memory-only)"
+                      className="vis-input flex-1 px-3 py-2 rounded-xl text-xs min-h-[42px]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => loadGatewayOverview()}
+                      className="vis-btn px-4 min-h-[42px] rounded-xl text-xs font-semibold shrink-0"
+                    >
+                      Connect
+                    </button>
+                  </div>
                 </div>
               ) : (
                 <div className="space-y-4">
@@ -2098,8 +2443,10 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
                       clearApiKey: false,
                       enabled: w.enabled,
                       priority: w.priority,
+                      maxConcurrentRequests: w.maxConcurrentRequests ?? 0,
                     };
                     const isBusy = workerBusyId === w.id;
+                    const circuitState = w.circuitState || 'closed';
                     return (
                       <div
                         key={w.id}
@@ -2113,17 +2460,26 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
                             <div className="min-w-0">
                               <div className="text-sm font-bold text-white truncate">{w.name}</div>
                               <div className="text-[11px] text-neutral-400 tabular-nums">
-                                Priority #{w.priority} • {w.requestCount} req • {w.errorCount} err
+                                Peer Weight #{w.priority} • {w.successCount} ok / {w.errorCount} err
                               </div>
                             </div>
                           </div>
-                          <span
-                            className={`text-[11px] px-2 py-0.5 rounded-lg border capitalize ${getHealthBadgeStyle(
-                              w.healthStatus
-                            )}`}
-                          >
-                            {w.healthStatus}
-                          </span>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <span
+                              className={`text-[10px] px-2 py-0.5 rounded-lg border uppercase font-semibold ${getCircuitBadgeStyle(
+                                circuitState
+                              )}`}
+                            >
+                              {circuitState.replace('_', '-')}
+                            </span>
+                            <span
+                              className={`text-[11px] px-2 py-0.5 rounded-lg border capitalize ${getHealthBadgeStyle(
+                                w.healthStatus
+                              )}`}
+                            >
+                              {w.healthStatus}
+                            </span>
+                          </div>
                         </div>
 
                         <div className="grid grid-cols-2 gap-2 text-xs tabular-nums">
@@ -2134,14 +2490,43 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
                             </span>
                           </div>
                           <div className="p-2 rounded-xl bg-black/60 border border-white/[0.06]">
-                            <span className="text-neutral-500">Last Check:</span>{' '}
+                            <span className="text-neutral-500">Downloads / Cap:</span>{' '}
                             <span className="text-white font-semibold">
-                              {w.lastCheckedAt ? formatClock(w.lastCheckedAt) : 'Never'}
+                              {w.workerActiveDownloads ?? 0}/{w.workerMaxDownloads ?? '—'} (req {w.activeRequests ?? 0})
+                            </span>
+                          </div>
+                          <div className="p-2 rounded-xl bg-black/60 border border-white/[0.06]">
+                            <span className="text-neutral-500">Last OK:</span>{' '}
+                            <span className="text-white font-semibold">
+                              {w.lastSuccessfulHealthCheck ? formatClock(w.lastSuccessfulHealthCheck) : 'Never'}
+                            </span>
+                          </div>
+                          <div className="p-2 rounded-xl bg-black/60 border border-white/[0.06]">
+                            <span className="text-neutral-500">Last Fail:</span>{' '}
+                            <span className="text-white font-semibold">
+                              {w.lastFailureAt ? formatClock(w.lastFailureAt) : 'None'}
                             </span>
                           </div>
                         </div>
 
-                        {w.lastErrorReason && w.healthStatus !== 'healthy' && (
+                        {Array.isArray(w.healthHistory) && w.healthHistory.length > 0 && (
+                          <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-black/50 border border-white/[0.05]">
+                            <span className="text-[10px] text-neutral-500">Recent Checks</span>
+                            <div className="flex items-center gap-1 flex-wrap justify-end">
+                              {w.healthHistory.slice(-15).map((entry, idx) => (
+                                <span
+                                  key={`${w.id}-hh-${idx}`}
+                                  title={`${entry.ok ? 'OK' : entry.errorCode || 'ERR'} (${entry.latencyMs}ms)`}
+                                  className={`w-2 h-2 rounded-full ${
+                                    entry.ok ? 'bg-emerald-400' : 'bg-red-400'
+                                  }`}
+                                />
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        {w.lastErrorReason && (w.healthStatus !== 'healthy' || circuitState !== 'closed') && (
                           <div className="p-2 rounded-xl bg-red-500/10 border border-red-500/20 text-[11px] text-red-200">
                             {w.lastErrorCode ? `${w.lastErrorCode}: ` : ''}
                             {w.lastErrorReason}
@@ -2149,10 +2534,10 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
                         )}
 
                         <div className="space-y-2.5 text-xs">
-                          <div className="grid grid-cols-3 gap-2">
+                          <div className="grid grid-cols-4 gap-2">
                             <div className="col-span-2">
                               <label className="block text-[11px] text-neutral-400 mb-1">
-                                Node Name
+                                Peer Name
                               </label>
                               <input
                                 type="text"
@@ -2168,7 +2553,7 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
                             </div>
                             <div>
                               <label className="block text-[11px] text-neutral-400 mb-1">
-                                Priority
+                                Weight
                               </label>
                               <select
                                 value={draft.priority}
@@ -2178,7 +2563,7 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
                                     [w.id]: { ...draft, priority: Number(e.target.value) },
                                   }))
                                 }
-                                className="vis-input w-full px-2.5 py-2 rounded-xl text-xs min-h-[42px]"
+                                className="vis-input w-full px-2 py-2 rounded-xl text-xs min-h-[42px]"
                               >
                                 {[1, 2, 3, 4].map((n) => (
                                   <option key={n} value={n}>
@@ -2186,6 +2571,30 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
                                   </option>
                                 ))}
                               </select>
+                            </div>
+                            <div>
+                              <label className="block text-[11px] text-neutral-400 mb-1">
+                                Max Req
+                              </label>
+                              <input
+                                type="number"
+                                min={0}
+                                max={100}
+                                value={draft.maxConcurrentRequests}
+                                onChange={(e) =>
+                                  setWorkerDrafts((p) => ({
+                                    ...p,
+                                    [w.id]: {
+                                      ...draft,
+                                      maxConcurrentRequests: Math.min(
+                                        100,
+                                        Math.max(0, Number(e.target.value) || 0)
+                                      ),
+                                    },
+                                  }))
+                                }
+                                className="vis-input w-full px-2 py-2 rounded-xl text-xs tabular-nums min-h-[42px]"
+                              />
                             </div>
                           </div>
 
@@ -2252,7 +2661,7 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
                           </div>
 
                           <label className="flex items-center justify-between py-1 cursor-pointer">
-                            <span className="text-xs text-neutral-200">Node Enabled in Rotation</span>
+                            <span className="text-xs text-neutral-200">Peer Enabled in Global Pool</span>
                             <input
                               type="checkbox"
                               checked={draft.enabled}
@@ -2309,9 +2718,16 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
                   onSubmit={handleSaveGatewaySettings}
                   className="rounded-2xl bg-[#161618] border border-white/[0.08] p-4 space-y-3"
                 >
-                  <div className="flex items-center gap-2 pb-2 border-b border-white/[0.06]">
-                    <SlidersHorizontal className="w-4 h-4 text-accent" />
-                    <h3 className="text-sm font-bold text-white">Gateway Routing &amp; Failover</h3>
+                  <div className="flex items-center justify-between gap-2 pb-2 border-b border-white/[0.06]">
+                    <div className="flex items-center gap-2">
+                      <SlidersHorizontal className="w-4 h-4 text-accent" />
+                      <h3 className="text-sm font-bold text-white">Gateway Routing &amp; Failover</h3>
+                    </div>
+                    <span className="text-[11px] text-neutral-400">
+                      {gatewayPersistenceInfo?.mode === 'persistent_disk'
+                        ? 'Persistent Disk'
+                        : 'Ephemeral'}
+                    </span>
                   </div>
 
                   <div className="grid grid-cols-2 gap-2.5 text-xs">
@@ -2324,14 +2740,16 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
                         onChange={(e) =>
                           setGatewaySettings((s) => ({
                             ...s,
-                            routingStrategy:
-                              e.target.value === 'priority' ? 'priority' : 'latency',
+                            routingStrategy: e.target.value as GatewayRoutingStrategy,
                           }))
                         }
                         className="vis-input w-full px-3 py-2 rounded-xl text-xs min-h-[42px]"
                       >
+                        <option value="adaptive">Adaptive (Load + Latency)</option>
+                        <option value="least_loaded">Least Loaded</option>
                         <option value="latency">Lowest Latency</option>
-                        <option value="priority">Priority Order (1→4)</option>
+                        <option value="round_robin">Round Robin</option>
+                        <option value="priority">Priority Weight (1→4)</option>
                       </select>
                     </div>
                     <div>
@@ -2384,7 +2802,7 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
                           setGatewaySettings((s) => ({
                             ...s,
                             connectTimeoutMs:
-                              Math.min(60, Math.max(1, Number(e.target.value) || 5)) * 1000,
+                              Math.min(60, Math.max(1, Number(e.target.value) || 10)) * 1000,
                           }))
                         }
                         className="vis-input w-full px-3 py-2 rounded-xl text-xs tabular-nums min-h-[42px]"
@@ -2403,7 +2821,7 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
                           setGatewaySettings((s) => ({
                             ...s,
                             responseTimeoutMs:
-                              Math.min(120, Math.max(3, Number(e.target.value) || 12)) * 1000,
+                              Math.min(120, Math.max(3, Number(e.target.value) || 45)) * 1000,
                           }))
                         }
                         className="vis-input w-full px-3 py-2 rounded-xl text-xs tabular-nums min-h-[42px]"
@@ -2422,7 +2840,46 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
                           setGatewaySettings((s) => ({
                             ...s,
                             circuitCooldownMs:
-                              Math.min(600, Math.max(5, Number(e.target.value) || 60)) * 1000,
+                              Math.min(600, Math.max(5, Number(e.target.value) || 30)) * 1000,
+                          }))
+                        }
+                        className="vis-input w-full px-3 py-2 rounded-xl text-xs tabular-nums min-h-[42px]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-neutral-400 mb-1">
+                        Per-Worker Max Concurrent
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={100}
+                        value={gatewaySettings.perWorkerMaxConcurrent ?? 0}
+                        onChange={(e) =>
+                          setGatewaySettings((s) => ({
+                            ...s,
+                            perWorkerMaxConcurrent: Math.min(
+                              100,
+                              Math.max(0, Number(e.target.value) || 0)
+                            ),
+                          }))
+                        }
+                        className="vis-input w-full px-3 py-2 rounded-xl text-xs tabular-nums min-h-[42px]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-neutral-400 mb-1">
+                        Half-Open Probes Limit
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={5}
+                        value={gatewaySettings.halfOpenMaxProbes ?? 1}
+                        onChange={(e) =>
+                          setGatewaySettings((s) => ({
+                            ...s,
+                            halfOpenMaxProbes: Math.min(5, Math.max(1, Number(e.target.value) || 1)),
                           }))
                         }
                         className="vis-input w-full px-3 py-2 rounded-xl text-xs tabular-nums min-h-[42px]"
@@ -2450,13 +2907,25 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
                     </div>
                   )}
 
-                  <button
-                    type="submit"
-                    disabled={savingGatewaySettings}
-                    className="vis-btn w-full min-h-[44px] rounded-xl text-xs font-semibold disabled:opacity-50"
-                  >
-                    {savingGatewaySettings ? 'Saving Rules...' : 'Save Gateway Rules'}
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="submit"
+                      disabled={savingGatewaySettings}
+                      className="vis-btn flex-1 min-h-[44px] rounded-xl text-xs font-semibold disabled:opacity-50"
+                    >
+                      {savingGatewaySettings ? 'Saving Rules...' : 'Save Gateway Rules'}
+                    </button>
+                    {backupBackendUrl.trim() && (
+                      <button
+                        type="button"
+                        onClick={handleSyncGateways}
+                        disabled={syncingGateways}
+                        className="vis-btn-secondary px-4 min-h-[44px] rounded-xl text-xs font-semibold disabled:opacity-50"
+                      >
+                        {syncingGateways ? 'Syncing...' : 'Sync A ↔ B'}
+                      </button>
+                    )}
+                  </div>
                 </form>
               )}
 

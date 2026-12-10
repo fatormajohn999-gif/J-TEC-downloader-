@@ -114,6 +114,21 @@ export interface AppSettings {
 
 export type WorkerId = 'server-1' | 'server-2' | 'server-3' | 'server-4';
 export type WorkerHealthStatus = 'healthy' | 'unhealthy' | 'recovering' | 'disabled';
+export type CircuitBreakerState = 'closed' | 'open' | 'half_open';
+export type GatewayRoutingStrategy =
+  | 'adaptive'
+  | 'latency'
+  | 'least_loaded'
+  | 'round_robin'
+  | 'priority';
+
+export interface WorkerHealthHistoryEntry {
+  timestamp: number;
+  ok: boolean;
+  latencyMs: number;
+  statusCode?: number | null;
+  errorCode?: string | null;
+}
 
 export interface GatewayWorkerView {
   slot: 1 | 2 | 3 | 4;
@@ -124,8 +139,16 @@ export interface GatewayWorkerView {
   apiKeyHint: string;
   enabled: boolean;
   priority: number;
+  maxConcurrentRequests?: number;
   healthStatus: WorkerHealthStatus;
+  circuitState?: CircuitBreakerState;
+  activeRequests?: number;
+  workerActiveDownloads?: number | null;
+  workerMaxDownloads?: number | null;
+  workerActiveInfo?: number | null;
+  workerMaxInfo?: number | null;
   lastSuccessfulHealthCheck: number | null;
+  lastFailureAt?: number | null;
   lastCheckedAt: number | null;
   lastLatencyMs: number | null;
   avgResponseTimeMs: number | null;
@@ -136,6 +159,7 @@ export interface GatewayWorkerView {
   circuitOpenUntil: number | null;
   lastErrorCode: string | null;
   lastErrorReason: string | null;
+  healthHistory?: WorkerHealthHistoryEntry[];
 }
 
 export interface GatewayConfigSettings {
@@ -144,18 +168,29 @@ export interface GatewayConfigSettings {
   responseTimeoutMs: number;
   failoverEnabled: boolean;
   maxRetryAttempts: number;
-  routingStrategy: 'latency' | 'priority';
+  routingStrategy: GatewayRoutingStrategy;
   circuitBreakerThreshold: number;
   circuitCooldownMs: number;
+  halfOpenMaxProbes?: number;
+  halfOpenSuccessThreshold?: number;
+  requestDeadlineMs?: number;
+  retryBaseDelayMs?: number;
+  retryMaxDelayMs?: number;
+  perWorkerMaxConcurrent?: number;
 }
 
 export interface GatewaySummaryData {
+  instanceId?: string;
   overallStatus: 'healthy' | 'degraded' | 'offline' | 'unconfigured';
+  strategy?: GatewayRoutingStrategy;
   onlineCount: number;
   recoveringCount: number;
   unhealthyCount: number;
   disabledCount: number;
   configuredCount: number;
+  openCircuitsCount?: number;
+  halfOpenCircuitsCount?: number;
+  activeRequests?: number;
   activeServerId: WorkerId | null;
   activeServerName: string | null;
   totalRequests: number;
@@ -175,11 +210,26 @@ export interface DevSessionSummary {
   isCurrent: boolean;
 }
 
+export interface GatewayHealthClusterMeta {
+  instanceId?: string;
+  strategy?: GatewayRoutingStrategy;
+  overallStatus?: 'healthy' | 'degraded' | 'offline' | 'unconfigured';
+  onlineCount?: number;
+  recoveringCount?: number;
+  unhealthyCount?: number;
+  configuredCount?: number;
+  openCircuitsCount?: number;
+  halfOpenCircuitsCount?: number;
+  activeRequests?: number;
+  activeServerId?: WorkerId | null;
+}
+
 export interface ServerHealthProbe {
   configured: boolean;
   ok: boolean;
   latencyMs: number;
   error?: string;
+  gateway?: GatewayHealthClusterMeta | null;
 }
 
 export interface SpeedTestResult {

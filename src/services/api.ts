@@ -5,6 +5,12 @@ import {
   PlatformType,
   ServerHealthProbe,
   SpeedTestResult,
+  GatewayWorkerView,
+  GatewayConfigSettings,
+  GatewaySummaryData,
+  GatewayHealthClusterMeta,
+  GatewayRoutingStrategy,
+  WorkerId,
 } from '../types';
 import { VideoDownloader } from '../plugins/videoDownloader';
 
@@ -1233,6 +1239,46 @@ export function getActiveServerTarget(settings: AppSettings): ServerTarget {
   };
 }
 
+function extractGatewayClusterMeta(parsed: unknown): GatewayHealthClusterMeta | null {
+  if (!parsed || typeof parsed !== 'object') return null;
+  const root = parsed as Record<string, any>;
+  if (!root.gateway || typeof root.gateway !== 'object') return null;
+  const gw = root.gateway as Record<string, any>;
+  const validStrategies: GatewayRoutingStrategy[] = [
+    'adaptive',
+    'least_loaded',
+    'latency',
+    'round_robin',
+    'priority',
+  ];
+  const validStatuses: Array<'healthy' | 'degraded' | 'offline' | 'unconfigured'> = [
+    'healthy',
+    'degraded',
+    'offline',
+    'unconfigured',
+  ];
+  return {
+    instanceId: typeof gw.instanceId === 'string' ? gw.instanceId : typeof root.instanceId === 'string' ? root.instanceId : undefined,
+    strategy:
+      typeof gw.strategy === 'string' && validStrategies.includes(gw.strategy as GatewayRoutingStrategy)
+        ? (gw.strategy as GatewayRoutingStrategy)
+        : undefined,
+    overallStatus:
+      typeof gw.overallStatus === 'string' &&
+      validStatuses.includes(gw.overallStatus as 'healthy' | 'degraded' | 'offline' | 'unconfigured')
+        ? (gw.overallStatus as 'healthy' | 'degraded' | 'offline' | 'unconfigured')
+        : undefined,
+    onlineCount: typeof gw.onlineCount === 'number' ? gw.onlineCount : undefined,
+    recoveringCount: typeof gw.recoveringCount === 'number' ? gw.recoveringCount : undefined,
+    unhealthyCount: typeof gw.unhealthyCount === 'number' ? gw.unhealthyCount : undefined,
+    configuredCount: typeof gw.configuredCount === 'number' ? gw.configuredCount : undefined,
+    openCircuitsCount: typeof gw.openCircuitsCount === 'number' ? gw.openCircuitsCount : undefined,
+    halfOpenCircuitsCount: typeof gw.halfOpenCircuitsCount === 'number' ? gw.halfOpenCircuitsCount : undefined,
+    activeRequests: typeof gw.activeRequests === 'number' ? gw.activeRequests : undefined,
+    activeServerId: typeof gw.activeServerId === 'string' ? (gw.activeServerId as WorkerId) : null,
+  };
+}
+
 async function probeEndpointHealth(baseUrl: string, apiKey: string): Promise<ServerHealthProbe> {
   const clean = cleanBackendUrl(baseUrl);
   const isNative = Capacitor.isNativePlatform();
@@ -1256,7 +1302,13 @@ async function probeEndpointHealth(baseUrl: string, apiKey: string): Promise<Ser
     clearTimeout(timeoutId);
     const latencyMs = Math.round(performance.now() - start);
     if (res.ok) {
-      return { configured: true, ok: true, latencyMs };
+      let gatewayMeta: GatewayHealthClusterMeta | null = null;
+      try {
+        const text = await res.text();
+        const { parsed } = parseJsonBodySafely(text);
+        gatewayMeta = extractGatewayClusterMeta(parsed);
+      } catch {}
+      return { configured: true, ok: true, latencyMs, gateway: gatewayMeta };
     }
     return { configured: true, ok: false, latencyMs, error: `HTTP ${res.status}` };
   } catch (err: any) {
@@ -1343,7 +1395,13 @@ async function probeNativeRoleHealth(
     };
   }
   if (res.status >= 200 && res.status < 300) {
-    return { configured: true, ok: true, latencyMs: res.elapsedMs };
+    const { parsed } = parseJsonBodySafely(res.body || '');
+    return {
+      configured: true,
+      ok: true,
+      latencyMs: res.elapsedMs,
+      gateway: extractGatewayClusterMeta(parsed),
+    };
   }
   return { configured: true, ok: false, latencyMs: res.elapsedMs, error: `HTTP ${res.status}` };
 }
@@ -1631,11 +1689,19 @@ export async function downloadVideoFile(
 
   let lastError: Error | null = null;
 
+  const jobIdempotencyKey =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? `od-${crypto.randomUUID()}`
+      : `od-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+
   for (let sIdx = 0; sIdx < targetsToTry.length; sIdx++) {
     const candidate = targetsToTry[sIdx];
     const hasNextServer = sIdx < targetsToTry.length - 1;
     const targetUrl = candidate.baseUrl ? `${candidate.baseUrl}/download` : '/api/download';
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'x-idempotency-key': jobIdempotencyKey,
+    };
     if (candidate.apiKey) {
       headers['x-api-key'] = candidate.apiKey;
     }
@@ -1948,3 +2014,338 @@ export async function performServerSpeedTest(settings: AppSettings): Promise<Spe
   saveSpeedTestHistory(result);
   return result;
 }
+
+// =========================================================================
+// Enterprise Gateway Control Center Client (Gateway A <-> Gateway B Failover)
+// =========================================================================
+
+export interface GatewayAdminOverviewResponse {
+  summary: GatewaySummaryData;
+  servers: GatewayWorkerView[];
+  settings: GatewayConfigSettings;
+  persistence?: { mode?: string; writable?: boolean };
+  activeGatewayRole: 'primary' | 'backup';
+  activeBaseUrl: string;
+}
+
+export interface GatewayAdminClientOptions {
+  gatewayAdminKey?: string;
+  targetRole?: 'primary' | 'backup';
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+  nativeDevRequestFn?: NativeDevRequestFn;
+}
+
+export async function executeGatewayAdminRequest(
+  endpoint: string,
+  init: RequestInit = {},
+  settings: AppSettings,
+  options: GatewayAdminClientOptions = {}
+): Promise<{
+  response: globalThis.Response;
+  activeGatewayRole: 'primary' | 'backup';
+  activeBaseUrl: string;
+}> {
+  const cleanSub = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
+  const fullPath = cleanSub.startsWith('/gateway-admin') ? cleanSub : `/gateway-admin${cleanSub}`;
+  const method = ((init.method || 'GET').toUpperCase() || 'GET') as 'GET' | 'POST' | 'HEAD';
+  const timeoutMs = options.timeoutMs ?? 20000;
+  const adminKey = (options.gatewayAdminKey || '').trim();
+  const isNative = Capacitor.isNativePlatform();
+  const shouldUseNative =
+    Boolean(options.nativeDevRequestFn) || (isNative && !options.fetchImpl);
+
+  if (shouldUseNative) {
+    const nativeFn: NativeDevRequestFn =
+      options.nativeDevRequestFn ?? ((opts) => VideoDownloader.nativeDevRequest(opts));
+    const headerObj: Record<string, string> = {};
+    if (adminKey) {
+      headerObj['x-gateway-admin-key'] = adminKey;
+    }
+    if (method !== 'GET' && method !== 'HEAD') {
+      headerObj['X-Requested-With'] = 'OmniDrop';
+      headerObj['Content-Type'] = 'application/json';
+    }
+    const nativeRes = await nativeFn({
+      endpoint: fullPath,
+      method,
+      headers: headerObj,
+      body: typeof init.body === 'string' ? init.body : undefined,
+      timeoutMs,
+      allowFailover: !options.targetRole,
+      targetRole: options.targetRole,
+      failoverStatuses: [404, 502, 503, 504],
+    });
+    if (nativeRes.missingConfig) {
+      throw new Error('Gateway endpoint is not configured on this device.');
+    }
+    if (!nativeRes.ok || nativeRes.status === null) {
+      throw new Error(
+        nativeRes.isTimeout
+          ? 'Gateway admin request timed out.'
+          : 'Gateway admin endpoint unreachable.'
+      );
+    }
+    return {
+      response: toWebResponse(nativeRes),
+      activeGatewayRole: nativeRes.serverRole,
+      activeBaseUrl: nativeRes.baseUrl,
+    };
+  }
+
+  const fetchFn = options.fetchImpl ?? fetch;
+  let candidates = buildCandidateServers(settings, { isNative: false });
+  if (options.targetRole) {
+    candidates = candidates.filter((c) => c.role === options.targetRole);
+  }
+  if (candidates.length === 0) {
+    candidates = [{ role: 'primary', baseUrl: '', apiKey: (settings.apiKey || '').trim() }];
+  }
+
+  let lastError: Error | null = null;
+  let lastRes: { res: globalThis.Response; role: 'primary' | 'backup'; baseUrl: string } | null = null;
+
+  for (let i = 0; i < candidates.length; i++) {
+    const target = candidates[i];
+    const baseClean = target.baseUrl ? target.baseUrl.replace(/\/api\/*$/, '') : '';
+    const url = baseClean ? `${baseClean}${fullPath}` : fullPath;
+    const headers = new Headers(init.headers || {});
+    if (method !== 'GET' && method !== 'HEAD') {
+      headers.set('X-Requested-With', 'OmniDrop');
+      if (init.body && !headers.has('Content-Type')) {
+        headers.set('Content-Type', 'application/json');
+      }
+    }
+    if (target.apiKey && !headers.has('x-api-key')) {
+      headers.set('x-api-key', target.apiKey);
+    }
+    if (adminKey && !headers.has('x-gateway-admin-key')) {
+      headers.set('x-gateway-admin-key', adminKey);
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetchFn(url, {
+        ...init,
+        method,
+        headers,
+        credentials: 'include',
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      if (
+        (res.status === 404 || res.status === 502 || res.status === 503 || res.status === 504) &&
+        i < candidates.length - 1
+      ) {
+        lastRes = { res, role: target.role, baseUrl: baseClean };
+        continue;
+      }
+      return {
+        response: res,
+        activeGatewayRole: target.role,
+        activeBaseUrl: baseClean,
+      };
+    } catch (err: any) {
+      lastError = new Error(
+        err?.name === 'AbortError' ? 'Gateway admin request timed out.' : 'Gateway unreachable.'
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  if (lastRes) {
+    return {
+      response: lastRes.res,
+      activeGatewayRole: lastRes.role,
+      activeBaseUrl: lastRes.baseUrl,
+    };
+  }
+  throw lastError || new Error('Gateway admin endpoints are unreachable.');
+}
+
+async function parseGatewayJsonOrThrow<T>(res: globalThis.Response): Promise<T> {
+  const text = await res.text();
+  const { parsed } = parseJsonBodySafely(text);
+  const obj = (parsed && typeof parsed === 'object' ? parsed : null) as Record<string, any> | null;
+  if (!res.ok) {
+    const errMsg = obj?.error || `Gateway request failed (HTTP ${res.status})`;
+    throw new Error(String(errMsg));
+  }
+  if (!obj) {
+    throw new Error('Gateway returned invalid JSON payload.');
+  }
+  return obj as T;
+}
+
+export async function fetchGatewayAdminOverview(
+  settings: AppSettings,
+  options: GatewayAdminClientOptions = {}
+): Promise<GatewayAdminOverviewResponse> {
+  const { response, activeGatewayRole, activeBaseUrl } = await executeGatewayAdminRequest(
+    '/overview',
+    { method: 'GET' },
+    settings,
+    options
+  );
+  const payload = await parseGatewayJsonOrThrow<{
+    summary: GatewaySummaryData;
+    servers: GatewayWorkerView[];
+    settings: GatewayConfigSettings;
+    persistence?: { mode?: string; writable?: boolean };
+  }>(response);
+  return {
+    ...payload,
+    activeGatewayRole,
+    activeBaseUrl,
+  };
+}
+
+export async function triggerGatewayCheckAll(
+  settings: AppSettings,
+  options: GatewayAdminClientOptions = {}
+): Promise<{
+  servers: GatewayWorkerView[];
+  summary: GatewaySummaryData;
+  activeGatewayRole: 'primary' | 'backup';
+}> {
+  const { response, activeGatewayRole } = await executeGatewayAdminRequest(
+    '/servers/check-all',
+    { method: 'POST', body: '{}' },
+    settings,
+    options
+  );
+  const payload = await parseGatewayJsonOrThrow<{
+    servers: GatewayWorkerView[];
+    summary: GatewaySummaryData;
+  }>(response);
+  return { ...payload, activeGatewayRole };
+}
+
+export async function triggerGatewayCheckServer(
+  settings: AppSettings,
+  id: WorkerId,
+  options: GatewayAdminClientOptions = {}
+): Promise<{
+  server: GatewayWorkerView;
+  summary: GatewaySummaryData;
+  activeGatewayRole: 'primary' | 'backup';
+}> {
+  const { response, activeGatewayRole } = await executeGatewayAdminRequest(
+    `/servers/${encodeURIComponent(id)}/check`,
+    { method: 'POST', body: '{}' },
+    settings,
+    options
+  );
+  const payload = await parseGatewayJsonOrThrow<{
+    server: GatewayWorkerView;
+    summary: GatewaySummaryData;
+  }>(response);
+  return { ...payload, activeGatewayRole };
+}
+
+export async function saveGatewayWorkerConfig(
+  settings: AppSettings,
+  id: WorkerId,
+  payloadBody: {
+    name?: string;
+    url?: string;
+    apiKey?: string;
+    clearApiKey?: boolean;
+    enabled?: boolean;
+    priority?: number;
+    maxConcurrentRequests?: number;
+  },
+  options: GatewayAdminClientOptions = {}
+): Promise<{
+  server: GatewayWorkerView;
+  summary: GatewaySummaryData;
+  activeGatewayRole: 'primary' | 'backup';
+}> {
+  const { response, activeGatewayRole } = await executeGatewayAdminRequest(
+    `/servers/${encodeURIComponent(id)}`,
+    { method: 'POST', body: JSON.stringify(payloadBody) },
+    settings,
+    options
+  );
+  const payload = await parseGatewayJsonOrThrow<{
+    server: GatewayWorkerView;
+    summary: GatewaySummaryData;
+  }>(response);
+  return { ...payload, activeGatewayRole };
+}
+
+export async function saveGatewayClusterSettings(
+  settings: AppSettings,
+  payloadBody: Partial<GatewayConfigSettings>,
+  options: GatewayAdminClientOptions = {}
+): Promise<{
+  settings: GatewayConfigSettings;
+  summary: GatewaySummaryData;
+  activeGatewayRole: 'primary' | 'backup';
+}> {
+  const { response, activeGatewayRole } = await executeGatewayAdminRequest(
+    '/settings',
+    { method: 'POST', body: JSON.stringify(payloadBody) },
+    settings,
+    options
+  );
+  const payload = await parseGatewayJsonOrThrow<{
+    settings: GatewayConfigSettings;
+    summary: GatewaySummaryData;
+  }>(response);
+  return { ...payload, activeGatewayRole };
+}
+
+export async function syncGatewayConfigBundle(
+  settings: AppSettings,
+  options: Omit<GatewayAdminClientOptions, 'targetRole'> & {
+    sourceRole?: 'primary' | 'backup';
+  } = {}
+): Promise<{
+  synced: boolean;
+  sourceRole: 'primary' | 'backup';
+  targetRole: 'primary' | 'backup';
+  message: string;
+}> {
+  const primaryBase = getEffectivePrimaryUrl(settings);
+  const backupBase = cleanBackendUrl(settings.backupBackendUrl || '');
+  if (!primaryBase || !backupBase) {
+    throw new Error('Configure both Gateway A and Gateway B URLs to synchronize encrypted cluster config.');
+  }
+  const sourceRole = options.sourceRole ?? 'primary';
+  const targetRole = sourceRole === 'primary' ? 'backup' : 'primary';
+
+  const exportRes = await executeGatewayAdminRequest(
+    '/config-bundle',
+    { method: 'GET' },
+    settings,
+    { ...options, targetRole: sourceRole }
+  );
+  const exported = await parseGatewayJsonOrThrow<{ bundle: string; instanceId?: string }>(
+    exportRes.response
+  );
+  if (!exported.bundle) {
+    throw new Error('Source gateway did not return an encrypted configuration bundle.');
+  }
+
+  const importRes = await executeGatewayAdminRequest(
+    '/config-bundle',
+    {
+      method: 'POST',
+      body: JSON.stringify({ bundle: exported.bundle, checkNow: true }),
+    },
+    settings,
+    { ...options, targetRole }
+  );
+  await parseGatewayJsonOrThrow<{ synced: boolean }>(importRes.response);
+
+  return {
+    synced: true,
+    sourceRole,
+    targetRole,
+    message: `Encrypted cluster configuration synchronized (${sourceRole === 'primary' ? 'Gateway A' : 'Gateway B'} → ${targetRole === 'primary' ? 'Gateway A' : 'Gateway B'}).`,
+  };
+}
+

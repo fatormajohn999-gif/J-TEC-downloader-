@@ -569,7 +569,7 @@ export function createDevAuthController(options: DevAuthOptions = {}) {
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
       res.setHeader(
         'Access-Control-Allow-Headers',
-        'Content-Type, Authorization, X-Requested-With, x-api-key'
+        'Content-Type, Authorization, X-Requested-With, x-api-key, x-gateway-admin-key, x-idempotency-key, x-request-id'
       );
       res.setHeader('Access-Control-Max-Age', '600');
     }
@@ -690,6 +690,15 @@ export function createDevAuthController(options: DevAuthOptions = {}) {
     return { sessionToken, session: record };
   }
 
+  function verifyGatewayAdminKey(req: Request): boolean {
+    const configuredAdminKey = (env.GATEWAY_ADMIN_KEY || '').trim();
+    if (!configuredAdminKey) return false;
+    const raw = req.headers['x-gateway-admin-key'];
+    const provided = typeof raw === 'string' ? raw.trim() : '';
+    if (!provided) return false;
+    return timingSafeEqualStr(provided, configuredAdminKey);
+  }
+
   function requireOwnerSession(
     req: Request,
     res: Response,
@@ -706,6 +715,25 @@ export function createDevAuthController(options: DevAuthOptions = {}) {
     next();
   }
 
+  function requireGatewayAccess(
+    req: Request,
+    res: Response,
+    next: NextFunction
+  ) {
+    const active = resolveActiveSession(req);
+    if (active) {
+      (req as Request & { devSession?: SessionRecord }).devSession = active.record;
+      return next();
+    }
+    if (verifyGatewayAdminKey(req)) {
+      return next();
+    }
+    return res.status(401).json({
+      error: 'Gateway admin authentication required (owner session or valid x-gateway-admin-key).',
+      code: 'GATEWAY_AUTH_REQUIRED',
+    });
+  }
+
   const router: Router = express.Router();
   router.use(devCorsMiddleware);
   router.use((_req, res, next) => {
@@ -713,7 +741,14 @@ export function createDevAuthController(options: DevAuthOptions = {}) {
     res.setHeader('Pragma', 'no-cache');
     next();
   });
-  router.use(requireApiKey);
+  router.use((req, res, next) => {
+    // Allow valid x-gateway-admin-key to bypass client APP_API_KEY only if admin key itself matches,
+    // otherwise keep requireApiKey strict on /api/dev/*
+    if (req.path.startsWith('/gateway') && verifyGatewayAdminKey(req)) {
+      return next();
+    }
+    return requireApiKey(req, res, next);
+  });
   router.use(requireCsrfOnMutation);
 
   // Public status check (requires x-api-key if APP_API_KEY configured; exposes zero secrets)
@@ -1151,11 +1186,11 @@ export function createDevAuthController(options: DevAuthOptions = {}) {
     });
   });
 
-  // Gateway Management Routes (owner session required, NEVER expose worker keys)
+  // Gateway Management Routes (owner session OR configured x-gateway-admin-key; NEVER expose worker keys)
   if (options.gateway) {
     const gw = options.gateway;
 
-    router.get('/gateway/overview', requireOwnerSession, (_req: Request, res: Response) => {
+    router.get('/gateway/overview', requireGatewayAccess, (_req: Request, res: Response) => {
       return res.json({
         summary: gw.store.getGatewaySummary(),
         servers: gw.store.getPublicServers(),
@@ -1167,34 +1202,34 @@ export function createDevAuthController(options: DevAuthOptions = {}) {
       });
     });
 
-    router.get('/gateway/servers', requireOwnerSession, (_req: Request, res: Response) => {
+    router.get('/gateway/servers', requireGatewayAccess, (_req: Request, res: Response) => {
       return res.json({
         summary: gw.store.getGatewaySummary(),
         servers: gw.store.getPublicServers(),
       });
     });
 
-    router.post('/gateway/servers/check-all', requireOwnerSession, async (_req: Request, res: Response) => {
-      const servers = await gw.health.checkAllServers();
+    router.post('/gateway/servers/check-all', requireGatewayAccess, async (_req: Request, res: Response) => {
+      const servers = await gw.health.checkAllServers({ force: true });
       return res.json({
         servers,
         summary: gw.store.getGatewaySummary(),
       });
     });
 
-    router.post('/gateway/servers/:id/check', requireOwnerSession, async (req: Request, res: Response) => {
+    router.post('/gateway/servers/:id/check', requireGatewayAccess, async (req: Request, res: Response) => {
       const id = String(req.params.id || '').trim();
       if (!isValidWorkerId(id)) {
         return res.status(404).json({ error: 'Unknown worker node id' });
       }
-      const server = await gw.health.checkServer(id);
+      const server = await gw.health.checkServer(id, { force: true });
       return res.json({
         server,
         summary: gw.store.getGatewaySummary(),
       });
     });
 
-    router.post('/gateway/servers/:id', requireOwnerSession, (req: Request, res: Response) => {
+    router.post('/gateway/servers/:id', requireGatewayAccess, (req: Request, res: Response) => {
       const id = String(req.params.id || '').trim();
       if (!isValidWorkerId(id)) {
         return res.status(404).json({ error: 'Unknown worker node id' });
@@ -1207,6 +1242,10 @@ export function createDevAuthController(options: DevAuthOptions = {}) {
           clearApiKey: Boolean(req.body?.clearApiKey),
           enabled: typeof req.body?.enabled === 'boolean' ? req.body.enabled : undefined,
           priority: typeof req.body?.priority === 'number' ? req.body.priority : undefined,
+          maxConcurrentRequests:
+            typeof req.body?.maxConcurrentRequests === 'number'
+              ? req.body.maxConcurrentRequests
+              : undefined,
         });
         return res.json({
           server: updated,
@@ -1219,13 +1258,44 @@ export function createDevAuthController(options: DevAuthOptions = {}) {
       }
     });
 
-    router.post('/gateway/settings', requireOwnerSession, (req: Request, res: Response) => {
+    router.post('/gateway/settings', requireGatewayAccess, (req: Request, res: Response) => {
       const nextSettings = gw.store.updateSettings(req.body || {});
       gw.onSettingsUpdated?.();
       return res.json({
         settings: nextSettings,
         summary: gw.store.getGatewaySummary(),
       });
+    });
+
+    router.get('/gateway/config-bundle', requireGatewayAccess, (_req: Request, res: Response) => {
+      return res.json({
+        instanceId: gw.store.meta.instanceId,
+        bundle: gw.store.exportEncryptedSyncBundle(),
+        exportedAt: nowFn(),
+      });
+    });
+
+    router.post('/gateway/config-bundle', requireGatewayAccess, async (req: Request, res: Response) => {
+      const bundle = typeof req.body?.bundle === 'string' ? req.body.bundle.trim() : '';
+      if (!bundle) {
+        return res.status(400).json({ error: 'Encrypted config bundle is required.' });
+      }
+      try {
+        const imported = gw.store.importEncryptedSyncBundle(bundle);
+        gw.onSettingsUpdated?.();
+        const servers = req.body?.checkNow ? await gw.health.checkAllServers({ force: true }) : imported.servers;
+        return res.json({
+          synced: true,
+          instanceId: gw.store.meta.instanceId,
+          servers,
+          settings: imported.settings,
+          summary: gw.store.getGatewaySummary(),
+        });
+      } catch (err) {
+        return res.status(400).json({
+          error: err instanceof Error ? err.message : 'Failed to import encrypted config bundle',
+        });
+      }
     });
   }
 
@@ -1236,5 +1306,8 @@ export function createDevAuthController(options: DevAuthOptions = {}) {
   return {
     router,
     validation,
+    devCorsMiddleware,
+    requireGatewayAccess,
+    resolveActiveSession,
   };
 }

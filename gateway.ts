@@ -10,7 +10,9 @@ import { createDevAuthController } from './server/devAuth';
 import { createGatewayStore } from './server/gateway/store';
 import { createGatewayHealthManager } from './server/gateway/health';
 import { createGatewayProxy } from './server/gateway/proxy';
+import { createGatewayAdminRouter } from './server/gateway/adminRouter';
 import { timingSafeMatch } from './server/gateway/crypto';
+import { createSlidingRateLimiter } from './server/rateLimit';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -21,6 +23,9 @@ export function createGatewayApp(options?: {
   stateDir?: string;
   allowPrivateWorkers?: boolean;
   startHealthScheduler?: boolean;
+  requireConfigKeyInProduction?: boolean;
+  rateLimitMax?: number;
+  rateLimitWindowMs?: number;
 }) {
   const env = options?.env || process.env;
   const app = express();
@@ -31,6 +36,7 @@ export function createGatewayApp(options?: {
     env,
     stateDir: options?.stateDir,
     allowPrivateWorkers: options?.allowPrivateWorkers,
+    requireConfigKeyInProduction: options?.requireConfigKeyInProduction ?? true,
   });
   const health = createGatewayHealthManager(store);
   const proxy = createGatewayProxy(store);
@@ -53,11 +59,60 @@ export function createGatewayApp(options?: {
     },
   });
 
+  const envRateMax = env.RATE_LIMIT_MAX ? parseInt(env.RATE_LIMIT_MAX, 10) : NaN;
+  const rateLimitEnabled =
+    options?.rateLimitMax !== undefined ||
+    Number.isFinite(envRateMax) ||
+    env.NODE_ENV !== 'test';
+  const resolvedRateMax =
+    options?.rateLimitMax ?? (Number.isFinite(envRateMax) && envRateMax > 0 ? envRateMax : 120);
+  const resolvedRateWindow = options?.rateLimitWindowMs ?? 60_000;
+
+  const proxyRateLimiter = createSlidingRateLimiter({
+    enabled: rateLimitEnabled,
+    maxRequests: resolvedRateMax,
+    windowMs: resolvedRateWindow,
+    bucket: 'gw-proxy',
+  });
+  const adminRateLimiter = createSlidingRateLimiter({
+    enabled: rateLimitEnabled,
+    maxRequests: Math.min(resolvedRateMax, 120),
+    windowMs: resolvedRateWindow,
+    bucket: 'gw-admin',
+  });
+
   // Mount owner-authenticated Developer + Gateway Control Center endpoints BEFORE general CORS
   app.use('/api/dev', express.json({ limit: '64kb' }), devAuth.router);
   app.use('/dev', express.json({ limit: '64kb' }), devAuth.router);
 
-  app.use(cors());
+  const gatewayAdminRouter = createGatewayAdminRouter({
+    store,
+    health,
+    corsMiddleware: devAuth.devCorsMiddleware,
+    requireGatewayAccess: devAuth.requireGatewayAccess,
+    rateLimiter: adminRateLimiter,
+    onSettingsUpdated: () => {
+      if (options?.startHealthScheduler !== false) {
+        health.startScheduler(false);
+      }
+    },
+  });
+  app.use('/gateway-admin', express.json({ limit: '64kb' }), gatewayAdminRouter);
+  app.use('/api/gateway-admin', express.json({ limit: '64kb' }), gatewayAdminRouter);
+
+  app.use(
+    cors({
+      allowedHeaders: [
+        'Content-Type',
+        'Authorization',
+        'X-Requested-With',
+        'x-api-key',
+        'x-gateway-admin-key',
+        'x-idempotency-key',
+        'x-request-id',
+      ],
+    })
+  );
 
   function verifyClientApiKey(req: Request, res: Response, next: NextFunction) {
     if (APP_API_KEY) {
@@ -79,8 +134,9 @@ export function createGatewayApp(options?: {
       status: 'ok',
       service: 'omnidrop-gateway',
       role: 'gateway',
-      version: '2.0.0',
-      buildId: 'omnidrop-gateway-4node',
+      instanceId: summary.instanceId,
+      version: '2.1.0',
+      buildId: 'omnidrop-gateway-4node-enterprise',
       timestamp: new Date().toISOString(),
       routes: {
         health: true,
@@ -89,21 +145,28 @@ export function createGatewayApp(options?: {
         speedtest: true,
         devStatus: true,
         gateway: true,
+        gatewayAdmin: true,
       },
       gateway: {
+        instanceId: summary.instanceId,
+        strategy: summary.strategy,
         overallStatus: summary.overallStatus,
         onlineCount: summary.onlineCount,
         recoveringCount: summary.recoveringCount,
         unhealthyCount: summary.unhealthyCount,
         configuredCount: summary.configuredCount,
+        openCircuitsCount: summary.openCircuitsCount,
+        halfOpenCircuitsCount: summary.halfOpenCircuitsCount,
+        activeRequests: summary.activeRequests,
         activeServerId: summary.activeServerId,
       },
       devAuth: {
         mounted: true,
-        routes: ['/api/dev', '/dev'],
+        routes: ['/api/dev', '/dev', '/gateway-admin'],
         configured: devAuth.validation.ready,
         authRequired: true,
         apiKeyProtected: Boolean(APP_API_KEY),
+        adminKeyConfigured: Boolean((env.GATEWAY_ADMIN_KEY || '').trim()),
       },
     });
     const elapsedMs = Number(process.hrtime.bigint() - startNs) / 1_000_000;
@@ -116,18 +179,18 @@ export function createGatewayApp(options?: {
   app.get('/health', handleHealth);
   app.get('/api/health', handleHealth);
 
-  // Streaming proxy routes (Server 1..4 workers receive worker-specific decrypted x-api-key server-side)
-  app.post('/info', verifyClientApiKey, express.json({ limit: '64kb' }), (req, res) =>
+  // Streaming proxy routes (Workers 1..4 receive worker-specific decrypted x-api-key server-side)
+  app.post('/info', verifyClientApiKey, proxyRateLimiter, express.json({ limit: '64kb' }), (req, res) =>
     proxy.handleProxyRequest(req, res, { upstreamPath: '/info', isLongDownload: false })
   );
-  app.post('/api/info', verifyClientApiKey, express.json({ limit: '64kb' }), (req, res) =>
+  app.post('/api/info', verifyClientApiKey, proxyRateLimiter, express.json({ limit: '64kb' }), (req, res) =>
     proxy.handleProxyRequest(req, res, { upstreamPath: '/info', isLongDownload: false })
   );
 
-  app.post('/download', verifyClientApiKey, express.json({ limit: '64kb' }), (req, res) =>
+  app.post('/download', verifyClientApiKey, proxyRateLimiter, express.json({ limit: '64kb' }), (req, res) =>
     proxy.handleProxyRequest(req, res, { upstreamPath: '/download', isLongDownload: true })
   );
-  app.post('/api/download', verifyClientApiKey, express.json({ limit: '64kb' }), (req, res) =>
+  app.post('/api/download', verifyClientApiKey, proxyRateLimiter, express.json({ limit: '64kb' }), (req, res) =>
     proxy.handleProxyRequest(req, res, { upstreamPath: '/download', isLongDownload: true })
   );
 
@@ -150,15 +213,15 @@ export function createGatewayApp(options?: {
       isLongDownload: false,
     });
   };
-  app.get('/speedtest', verifyClientApiKey, handleSpeedtestProxy);
-  app.get('/api/speedtest', verifyClientApiKey, handleSpeedtestProxy);
+  app.get('/speedtest', verifyClientApiKey, proxyRateLimiter, handleSpeedtestProxy);
+  app.get('/api/speedtest', verifyClientApiKey, proxyRateLimiter, handleSpeedtestProxy);
 
   return { app, store, health, proxy, devAuth };
 }
 
 async function startGatewayServer() {
   const PORT = parseInt(process.env.PORT || '3000', 10);
-  const { app, store, health } = createGatewayApp();
+  const { app, store, health } = createGatewayApp({ requireConfigKeyInProduction: true });
   const httpServer = http.createServer(app);
   httpServer.requestTimeout = 300_000;
   httpServer.headersTimeout = 30_000;
@@ -171,7 +234,11 @@ async function startGatewayServer() {
       app.use(express.static(distPath));
     }
     app.get('*', (req, res) => {
-      if (req.path.startsWith('/api/') || req.path.startsWith('/dev/')) {
+      if (
+        req.path.startsWith('/api/') ||
+        req.path.startsWith('/dev/') ||
+        req.path.startsWith('/gateway-admin')
+      ) {
         return res.status(404).json({ error: 'Not found' });
       }
       if (fs.existsSync(indexPath)) {
@@ -199,7 +266,7 @@ async function startGatewayServer() {
   const summary = store.getGatewaySummary();
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(
-      `[OmniDrop Gateway] Listening on 0.0.0.0:${PORT} | configuredWorkers=${summary.configuredCount}/4 | persistenceWritable=${store.meta.persistenceWritable}`
+      `[OmniDrop Gateway] (${summary.instanceId}) listening on 0.0.0.0:${PORT} | configuredWorkers=${summary.configuredCount}/4 | persistenceWritable=${store.meta.persistenceWritable}`
     );
   });
 }

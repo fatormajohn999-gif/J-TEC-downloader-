@@ -5660,7 +5660,11 @@ class VideoDownloaderPlugin : Plugin() {
             cleanEndpoint == "/api/dev" ||
             cleanEndpoint.startsWith("/api/dev/") ||
             cleanEndpoint == "/dev" ||
-            cleanEndpoint.startsWith("/dev/")
+            cleanEndpoint.startsWith("/dev/") ||
+            cleanEndpoint == "/gateway-admin" ||
+            cleanEndpoint.startsWith("/gateway-admin/") ||
+            cleanEndpoint == "/api/gateway-admin" ||
+            cleanEndpoint.startsWith("/api/gateway-admin/")
         if (!isAllowedEndpoint) {
             call.reject("Unsupported Developer endpoint")
             return

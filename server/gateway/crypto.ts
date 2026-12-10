@@ -6,7 +6,14 @@ export interface DerivedGatewayKeyInfo {
   source: 'GATEWAY_CONFIG_KEY' | 'DEV_TOTP_ENCRYPTION_KEY' | 'DEV_SESSION_SECRET' | 'ephemeral';
 }
 
-export function deriveGatewayKey(env: NodeJS.ProcessEnv = process.env): DerivedGatewayKeyInfo {
+export interface DeriveGatewayKeyOptions {
+  requireConfigKeyInProduction?: boolean;
+}
+
+export function deriveGatewayKey(
+  env: NodeJS.ProcessEnv = process.env,
+  options: DeriveGatewayKeyOptions = {}
+): DerivedGatewayKeyInfo {
   const gwRaw = (env.GATEWAY_CONFIG_KEY || '').trim();
   if (gwRaw) {
     if (/^[0-9a-fA-F]{64}$/.test(gwRaw)) {
@@ -16,6 +23,12 @@ export function deriveGatewayKey(env: NodeJS.ProcessEnv = process.env): DerivedG
       key: crypto.createHash('sha256').update(`omnidrop-gw-cfg:${gwRaw}`, 'utf8').digest(),
       source: 'GATEWAY_CONFIG_KEY',
     };
+  }
+
+  if (options.requireConfigKeyInProduction && env.NODE_ENV === 'production') {
+    throw new Error(
+      'GATEWAY_CONFIG_KEY is required in production so worker API keys remain decryptable across restarts and shared Gateway A/B instances.'
+    );
   }
 
   const totpRaw = (env.DEV_TOTP_ENCRYPTION_KEY || '').trim();
@@ -65,6 +78,21 @@ export function decryptGatewaySecret(payload: string, key: Buffer): string {
     return decrypted.toString('utf8');
   } catch {
     return '';
+  }
+}
+
+export function encryptGatewayBundle(payload: unknown, key: Buffer): string {
+  const serialized = JSON.stringify(payload);
+  return encryptGatewaySecret(serialized, key);
+}
+
+export function decryptGatewayBundle<T = unknown>(bundle: string, key: Buffer): T | null {
+  const plain = decryptGatewaySecret(bundle, key);
+  if (!plain) return null;
+  try {
+    return JSON.parse(plain) as T;
+  } catch {
+    return null;
   }
 }
 
@@ -145,8 +173,12 @@ export function normalizeAndValidateWorkerUrl(
     throw new Error('Worker URL hostname is required');
   }
 
-  // Always block cloud metadata IP
-  if (host === '169.254.169.254' || host === 'metadata.google.internal') {
+  // Always block cloud metadata endpoints
+  if (
+    host === '169.254.169.254' ||
+    host === 'metadata.google.internal' ||
+    host === 'metadata.goog'
+  ) {
     throw new Error('Worker URL cannot target cloud metadata endpoints');
   }
 

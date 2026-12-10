@@ -12,6 +12,8 @@ import { createDevAuthController } from './server/devAuth';
 import { timingSafeMatch } from './server/gateway/crypto';
 import { createGatewayStore } from './server/gateway/store';
 import { createGatewayHealthManager } from './server/gateway/health';
+import { createGatewayAdminRouter } from './server/gateway/adminRouter';
+import { createSlidingRateLimiter } from './server/rateLimit';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -146,6 +148,8 @@ export interface WorkerAppOptions {
   enableEmbeddedGatewayRoutes?: boolean;
   allowPrivateWorkers?: boolean;
   stateDir?: string;
+  rateLimitMax?: number;
+  rateLimitWindowMs?: number;
 }
 
 export function createWorkerApp(options: WorkerAppOptions = {}) {
@@ -166,6 +170,7 @@ export function createWorkerApp(options: WorkerAppOptions = {}) {
   let activeInfoJobs = 0;
   let activeDownloadJobs = 0;
   const activeChildren = new Set<ChildProcess>();
+  const activeDownloadIds = new Set<string>();
 
   const ytdlpReady = YTDLP_BIN === 'yt-dlp' ? true : isExecutableFile(YTDLP_BIN);
   const ffmpegReady = env.NODE_ENV === 'test' ? true : checkBinaryAvailable('ffmpeg');
@@ -204,11 +209,57 @@ export function createWorkerApp(options: WorkerAppOptions = {}) {
         : undefined,
   });
 
+  const envRateMax = env.RATE_LIMIT_MAX ? parseInt(env.RATE_LIMIT_MAX, 10) : NaN;
+  const rateLimitEnabled =
+    options.rateLimitMax !== undefined ||
+    Number.isFinite(envRateMax) ||
+    env.NODE_ENV !== 'test';
+  const resolvedRateMax =
+    options.rateLimitMax ?? (Number.isFinite(envRateMax) && envRateMax > 0 ? envRateMax : 120);
+  const resolvedRateWindow = options.rateLimitWindowMs ?? 60_000;
+
+  const workerRateLimiter = createSlidingRateLimiter({
+    enabled: rateLimitEnabled,
+    maxRequests: resolvedRateMax,
+    windowMs: resolvedRateWindow,
+    bucket: 'worker-api',
+  });
+  const adminRateLimiter = createSlidingRateLimiter({
+    enabled: rateLimitEnabled,
+    maxRequests: Math.min(resolvedRateMax, 120),
+    windowMs: resolvedRateWindow,
+    bucket: 'worker-gw-admin',
+  });
+
   // Mount Developer routes BEFORE general CORS so trusted-origin & x-api-key checks run cleanly
   app.use('/api/dev', express.json({ limit: '64kb' }), devAuth.router);
   app.use('/dev', express.json({ limit: '64kb' }), devAuth.router);
 
-  app.use(cors());
+  if (gwStore && gwHealth) {
+    const gwAdminRouter = createGatewayAdminRouter({
+      store: gwStore,
+      health: gwHealth,
+      corsMiddleware: devAuth.devCorsMiddleware,
+      requireGatewayAccess: devAuth.requireGatewayAccess,
+      rateLimiter: adminRateLimiter,
+    });
+    app.use('/gateway-admin', express.json({ limit: '64kb' }), gwAdminRouter);
+    app.use('/api/gateway-admin', express.json({ limit: '64kb' }), gwAdminRouter);
+  }
+
+  app.use(
+    cors({
+      allowedHeaders: [
+        'Content-Type',
+        'Authorization',
+        'X-Requested-With',
+        'x-api-key',
+        'x-gateway-admin-key',
+        'x-idempotency-key',
+        'x-request-id',
+      ],
+    })
+  );
   app.use(express.json({ limit: '64kb' }));
 
   function verifyApiKey(req: Request, res: Response, next: NextFunction) {
@@ -235,6 +286,7 @@ export function createWorkerApp(options: WorkerAppOptions = {}) {
       capacity: {
         activeInfoJobs,
         maxConcurrentInfo,
+        availableInfoSlots: Math.max(0, maxConcurrentInfo - activeInfoJobs),
         activeDownloadJobs,
         maxConcurrentDownloads,
         availableDownloadSlots: Math.max(0, maxConcurrentDownloads - activeDownloadJobs),
@@ -272,8 +324,8 @@ export function createWorkerApp(options: WorkerAppOptions = {}) {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.send(crypto.randomBytes(size));
   };
-  app.get('/speedtest', verifyApiKey, handleSpeedtest);
-  app.get('/api/speedtest', verifyApiKey, handleSpeedtest);
+  app.get('/speedtest', verifyApiKey, workerRateLimiter, handleSpeedtest);
+  app.get('/api/speedtest', verifyApiKey, workerRateLimiter, handleSpeedtest);
 
   // Video Information endpoint with concurrency guard & disconnect cleanup
   const handleInfo = async (req: Request, res: Response) => {
@@ -402,8 +454,8 @@ export function createWorkerApp(options: WorkerAppOptions = {}) {
       return res.status(500).json({ error: 'Failed to spawn video extractor service.' });
     });
   };
-  app.post('/info', verifyApiKey, handleInfo);
-  app.post('/api/info', verifyApiKey, handleInfo);
+  app.post('/info', verifyApiKey, workerRateLimiter, handleInfo);
+  app.post('/api/info', verifyApiKey, workerRateLimiter, handleInfo);
 
   // Video Download endpoint with concurrency cap, streaming output & full temp cleanup
   const handleDownload = async (req: Request, res: Response) => {
@@ -414,7 +466,22 @@ export function createWorkerApp(options: WorkerAppOptions = {}) {
       return res.status(err.status || 400).json({ error: err.message || 'Invalid video URL.' });
     }
 
+    const idempotencyKeyRaw =
+      (typeof req.headers['x-idempotency-key'] === 'string' && req.headers['x-idempotency-key'].trim()) ||
+      (typeof req.headers['x-request-id'] === 'string' && req.headers['x-request-id'].trim()) ||
+      '';
+    if (idempotencyKeyRaw) {
+      if (activeDownloadIds.has(idempotencyKeyRaw)) {
+        return res.status(409).json({
+          error: 'Duplicate download job already in progress.',
+          code: 'DUPLICATE_JOB_IN_PROGRESS',
+        });
+      }
+      activeDownloadIds.add(idempotencyKeyRaw);
+    }
+
     if (activeDownloadJobs >= maxConcurrentDownloads) {
+      if (idempotencyKeyRaw) activeDownloadIds.delete(idempotencyKeyRaw);
       res.setHeader('Retry-After', '5');
       return res.status(503).json({
         error: 'Worker download capacity is full. Please retry shortly.',
@@ -428,6 +495,9 @@ export function createWorkerApp(options: WorkerAppOptions = {}) {
       if (!released) {
         released = true;
         activeDownloadJobs = Math.max(0, activeDownloadJobs - 1);
+        if (idempotencyKeyRaw) {
+          activeDownloadIds.delete(idempotencyKeyRaw);
+        }
       }
     };
 
@@ -483,12 +553,14 @@ export function createWorkerApp(options: WorkerAppOptions = {}) {
       }
     };
     res.once('close', onClientCloseBeforeStream);
+    req.once('aborted', onClientCloseBeforeStream);
 
     child.stderr.on('data', (d) => { stderr += d.toString(); });
 
     child.on('close', (code) => {
       activeChildren.delete(child);
       res.off('close', onClientCloseBeforeStream);
+      req.off('aborted', onClientCloseBeforeStream);
 
       if (clientDisconnected || settled || res.headersSent) {
         cleanupAll();
@@ -560,6 +632,7 @@ export function createWorkerApp(options: WorkerAppOptions = {}) {
     child.on('error', (err: NodeJS.ErrnoException) => {
       activeChildren.delete(child);
       res.off('close', onClientCloseBeforeStream);
+      req.off('aborted', onClientCloseBeforeStream);
       cleanupAll();
       releaseSlot();
       if (settled || res.headersSent) return;
@@ -568,8 +641,8 @@ export function createWorkerApp(options: WorkerAppOptions = {}) {
       return res.status(500).json({ error: 'Failed to execute video download processor.' });
     });
   };
-  app.post('/download', verifyApiKey, handleDownload);
-  app.post('/api/download', verifyApiKey, handleDownload);
+  app.post('/download', verifyApiKey, workerRateLimiter, handleDownload);
+  app.post('/api/download', verifyApiKey, workerRateLimiter, handleDownload);
 
   return {
     app,
@@ -618,7 +691,11 @@ async function startServer() {
       app.use(express.static(distPath));
     }
     app.get('*', (req, res) => {
-      if (req.path.startsWith('/api/') || req.path.startsWith('/dev/')) {
+      if (
+        req.path.startsWith('/api/') ||
+        req.path.startsWith('/dev/') ||
+        req.path.startsWith('/gateway-admin')
+      ) {
         return res.status(404).json({ error: 'Not found' });
       }
       if (fs.existsSync(indexPath)) {
