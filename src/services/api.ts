@@ -92,6 +92,12 @@ export function cleanBackendUrl(rawUrl: string): string {
   return url.replace(/\/+$/, '');
 }
 
+export function getEffectivePrimaryUrl(
+  settings: Pick<AppSettings, 'gatewayUrl' | 'backendUrl'>
+): string {
+  return cleanBackendUrl(settings.gatewayUrl || settings.backendUrl || '');
+}
+
 export interface ServerTarget {
   role: 'primary' | 'backup';
   baseUrl: string;
@@ -103,7 +109,7 @@ export function buildCandidateServers(
   options?: { isNative?: boolean; stickyActive?: 'primary' | 'backup' }
 ): ServerTarget[] {
   const isNative = options?.isNative ?? Capacitor.isNativePlatform();
-  const primaryBase = cleanBackendUrl(settings.backendUrl || '');
+  const primaryBase = getEffectivePrimaryUrl(settings);
   const backupBase = cleanBackendUrl(settings.backupBackendUrl || '');
   const autoSwitch = settings.autoSwitchToBackup ?? true;
   const hasPrimary = Boolean(primaryBase);
@@ -134,6 +140,7 @@ export interface AuthServerCandidate {
 }
 
 export interface NativeServerConfigSnapshot {
+  gatewayUrl?: string;
   backendUrl: string;
   backupBackendUrl: string;
   autoSwitchToBackup: boolean;
@@ -153,7 +160,7 @@ export function getAuthServerCandidates(
   options?: { isNative?: boolean; stickyActive?: 'primary' | 'backup' }
 ): AuthServerCandidate[] {
   const isNative = options?.isNative ?? Capacitor.isNativePlatform();
-  const primaryBase = cleanBackendUrl(settings.backendUrl || '');
+  const primaryBase = getEffectivePrimaryUrl(settings);
   const backupBase = cleanBackendUrl(settings.backupBackendUrl || '');
   const autoSwitch = settings.autoSwitchToBackup ?? true;
   const active = options?.stickyActive ?? getStickyActiveServer(settings);
@@ -220,7 +227,7 @@ export async function resolveAuthoritativeServerConfig(
     const nativeCfg = await fetchNativeCfg().catch(() => null);
 
     if (nativeCfg) {
-      const nativePrimary = cleanBackendUrl(nativeCfg.backendUrl || '');
+      const nativePrimary = cleanBackendUrl(nativeCfg.gatewayUrl || nativeCfg.backendUrl || '');
       const nativeBackup = cleanBackendUrl(nativeCfg.backupBackendUrl || '');
       const nativeAutoSwitch =
         typeof nativeCfg.autoSwitchToBackup === 'boolean'
@@ -246,6 +253,7 @@ export async function resolveAuthoritativeServerConfig(
       if (cleanedNativeCandidates.length > 0 || nativePrimary || nativeBackup) {
         const merged: AppSettings = {
           ...settings,
+          gatewayUrl: nativePrimary,
           backendUrl: nativePrimary,
           backupBackendUrl: nativeBackup,
           autoSwitchToBackup: nativeAutoSwitch,
@@ -298,10 +306,13 @@ export type DevAuthFailureType =
 export interface DevAuthStatusData {
   ready: boolean;
   authRequired?: boolean;
+  needsInitialSetup?: boolean;
   apiKeyProtectionEnabled?: boolean;
   enrolled?: boolean;
   authenticated?: boolean;
+  activeSessionsCount?: number;
   persistenceMode?: string;
+  gatewayEnabled?: boolean;
 }
 
 export interface ProbeAttemptDiagnostic {
@@ -1217,7 +1228,7 @@ export function getActiveServerTarget(settings: AppSettings): ServerTarget {
   }
   return {
     role: 'primary',
-    baseUrl: cleanBackendUrl(settings.backendUrl || ''),
+    baseUrl: getEffectivePrimaryUrl(settings),
     apiKey: (settings.apiKey || '').trim(),
   };
 }
@@ -1350,7 +1361,7 @@ export async function testBothServers(
   const nativeFn: NativeDevRequestFn =
     options?.nativeDevRequestFn ?? ((opts) => VideoDownloader.nativeDevRequest(opts));
 
-  const primaryUrl = cleanBackendUrl(settings.backendUrl || '');
+  const primaryUrl = getEffectivePrimaryUrl(settings);
   const backupUrl = cleanBackendUrl(settings.backupBackendUrl || '');
   const primaryKey = (settings.apiKey || '').trim();
   const backupKey = (settings.backupApiKey || '').trim();
@@ -1401,7 +1412,7 @@ export async function wakeUpServerUntilReady(
   onAttempt?: (count: number) => void
 ): Promise<boolean> {
   const isNative = Capacitor.isNativePlatform();
-  if (isNative && !cleanBackendUrl(settings.backendUrl) && !cleanBackendUrl(settings.backupBackendUrl || '')) {
+  if (isNative && !getEffectivePrimaryUrl(settings) && !cleanBackendUrl(settings.backupBackendUrl || '')) {
     return false;
   }
 
@@ -1572,7 +1583,7 @@ export async function downloadVideoFile(
 
   // 1. Native Capacitor platform: Stream straight to gallery via MediaStore Kotlin plugin (with native failover)
   if (isNative) {
-    const primaryUrl = cleanBackendUrl(settings.backendUrl || '');
+    const primaryUrl = getEffectivePrimaryUrl(settings);
     const backupUrl = cleanBackendUrl(settings.backupBackendUrl || '');
     if (!primaryUrl && !backupUrl) {
       throw new Error('Download service is not configured on this device.');
@@ -1590,6 +1601,7 @@ export async function downloadVideoFile(
         url: normalized,
         quality,
         title,
+        gatewayUrl: primaryUrl,
         backendUrl: primaryUrl,
         apiKey: (settings.apiKey || '').trim(),
         backupBackendUrl: backupUrl,

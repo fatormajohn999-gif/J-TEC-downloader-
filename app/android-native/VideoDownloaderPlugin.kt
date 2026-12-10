@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.drawable.Icon
 import android.media.MediaMetadataRetriever
 import android.net.ConnectivityManager
@@ -83,6 +84,7 @@ class VideoDownloaderPlugin : Plugin() {
         const val PREF_STATS_RECORDS_KEY = "native_download_stats_records"
         const val PREF_STATS_SUMMARY_KEY = "native_download_stats_summary"
 
+        const val PREF_GATEWAY_URL = "gateway_url"
         const val PREF_BACKUP_URL = "backup_backend_url"
         const val PREF_BACKUP_API_KEY = "backup_api_key"
         const val PREF_AUTO_SWITCH_BACKUP = "auto_switch_backup"
@@ -236,7 +238,15 @@ class VideoDownloaderPlugin : Plugin() {
             autoSwitchOverride: Boolean? = null
         ): List<ServerEndpoint> {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val rawPrimary = if (primaryOverride != null) primaryOverride else (prefs.getString("backend_url", "") ?: "")
+            val savedGateway = prefs.getString(PREF_GATEWAY_URL, "") ?: ""
+            val savedBackend = prefs.getString("backend_url", "") ?: ""
+            val rawPrimary = if (primaryOverride != null) {
+                primaryOverride
+            } else if (savedGateway.isNotBlank()) {
+                savedGateway
+            } else {
+                savedBackend
+            }
             val rawPrimaryKey = if (primaryKeyOverride != null) primaryKeyOverride else (prefs.getString("api_key", "") ?: "")
             val rawBackup = if (backupOverride != null) backupOverride else (prefs.getString(PREF_BACKUP_URL, "") ?: "")
             val effectiveBackupKeyOverride = backupApiKeyOverride ?: backupKeyOverride
@@ -820,25 +830,169 @@ class VideoDownloaderPlugin : Plugin() {
             } catch (_: Throwable) {}
         }
 
+        fun isValidImageBytes(bytes: ByteArray?): Boolean {
+            if (bytes == null || bytes.size < 16) return false
+            return try {
+                val opts = BitmapFactory.Options().apply {
+                    this.inJustDecodeBounds = true
+                }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                opts.outWidth > 0 && opts.outHeight > 0
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        fun isValidDataImageUri(raw: String?): Boolean {
+            if (raw.isNullOrBlank()) return false
+            val trimmed = raw.trim()
+            if (!trimmed.startsWith("data:image/", ignoreCase = true)) return false
+            val commaIdx = trimmed.indexOf(',')
+            if (commaIdx <= 0 || commaIdx >= trimmed.length - 8) return false
+            val header = trimmed.substring(0, commaIdx).lowercase(Locale.US)
+            if (!header.contains(";base64")) return false
+            val b64 = trimmed.substring(commaIdx + 1).trim()
+            return try {
+                val decoded = Base64.decode(b64, Base64.DEFAULT)
+                isValidImageBytes(decoded)
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        fun sanitizeRemoteThumbnailUrl(raw: String?): String {
+            if (raw.isNullOrBlank()) return ""
+            val trimmed = raw.trim()
+            val lower = trimmed.lowercase(Locale.US)
+            if (lower == "null" || lower == "undefined" || lower == "none") return ""
+            if (isValidDataImageUri(trimmed)) return trimmed
+            return try {
+                val uri = Uri.parse(trimmed)
+                val scheme = uri.scheme?.lowercase(Locale.US) ?: ""
+                if ((scheme == "https" || scheme == "http") && !uri.host.isNullOrBlank()) {
+                    trimmed
+                } else {
+                    ""
+                }
+            } catch (_: Throwable) {
+                ""
+            }
+        }
+
+        private fun writeCacheBytesAtomic(cacheFile: File, bytes: ByteArray) {
+            try {
+                cacheFile.parentFile?.let { if (!it.exists()) it.mkdirs() }
+                val tmp = File(cacheFile.parentFile, "${cacheFile.name}.tmp")
+                tmp.writeBytes(bytes)
+                if (!tmp.renameTo(cacheFile)) {
+                    tmp.copyTo(cacheFile, overwrite = true)
+                    tmp.delete()
+                }
+            } catch (_: Throwable) {}
+        }
+
+        fun extractPhotoThumbnailBase64(context: Context, uriStr: String): String {
+            if (uriStr.isBlank()) return ""
+            val thumbDir = File(context.cacheDir, PRIVATE_VIDEO_THUMBS_DIR_NAME)
+            if (!thumbDir.exists()) thumbDir.mkdirs()
+            val safeKey = "photo_${uriStr.hashCode().toUInt().toString(16)}.jpg"
+            val cacheFile = File(thumbDir, safeKey)
+
+            if (cacheFile.exists() && cacheFile.length() > 0L) {
+                try {
+                    val cachedBytes = cacheFile.readBytes()
+                    if (isValidImageBytes(cachedBytes)) {
+                        return "data:image/jpeg;base64," + Base64.encodeToString(cachedBytes, Base64.NO_WRAP)
+                    } else {
+                        cacheFile.delete()
+                    }
+                } catch (_: Throwable) {
+                    try { cacheFile.delete() } catch (_: Throwable) {}
+                }
+            }
+
+            return try {
+                val contentUri = Uri.parse(uriStr)
+                val bmp: Bitmap? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && contentUri.scheme == "content") {
+                    try {
+                        context.contentResolver.loadThumbnail(contentUri, Size(256, 256), null)
+                    } catch (_: Throwable) {
+                        null
+                    }
+                } else {
+                    null
+                } ?: run {
+                    val boundsOpts = BitmapFactory.Options().apply { this.inJustDecodeBounds = true }
+                    context.contentResolver.openInputStream(contentUri)?.use { stream ->
+                        BitmapFactory.decodeStream(stream, null, boundsOpts)
+                    }
+                    val srcW = boundsOpts.outWidth
+                    val srcH = boundsOpts.outHeight
+                    if (srcW <= 0 || srcH <= 0) {
+                        null
+                    } else {
+                        var sampleSize = 1
+                        while (srcW / (sampleSize * 2) >= 256 && srcH / (sampleSize * 2) >= 256) {
+                            sampleSize *= 2
+                        }
+                        val decodeOpts = BitmapFactory.Options().apply { this.inSampleSize = sampleSize }
+                        context.contentResolver.openInputStream(contentUri)?.use { stream ->
+                            BitmapFactory.decodeStream(stream, null, decodeOpts)
+                        }
+                    }
+                }
+
+                if (bmp == null) {
+                    ""
+                } else {
+                    try {
+                        val baos = ByteArrayOutputStream()
+                        bmp.compress(Bitmap.CompressFormat.JPEG, 75, baos)
+                        val bytes = baos.toByteArray()
+                        if (isValidImageBytes(bytes)) {
+                            writeCacheBytesAtomic(cacheFile, bytes)
+                            "data:image/jpeg;base64," + Base64.encodeToString(bytes, Base64.NO_WRAP)
+                        } else {
+                            ""
+                        }
+                    } finally {
+                        try { bmp.recycle() } catch (_: Throwable) {}
+                    }
+                }
+            } catch (_: Throwable) {
+                ""
+            }
+        }
+
         fun extractPrivateVideoInfo(context: Context, file: File): Pair<Long, String> {
             var durationMs = 0L
             var thumbBase64 = ""
+            if (!file.exists() || !file.isFile || file.length() <= 0L) {
+                return Pair(0L, "")
+            }
             val thumbDir = File(context.cacheDir, PRIVATE_VIDEO_THUMBS_DIR_NAME)
             if (!thumbDir.exists()) thumbDir.mkdirs()
             val cacheFile = File(thumbDir, "${file.name}_${file.length()}.jpg")
+
+            // Validate and reuse existing cached thumbnail without regenerating it
+            if (cacheFile.exists() && cacheFile.length() > 0L) {
+                try {
+                    val cachedBytes = cacheFile.readBytes()
+                    if (isValidImageBytes(cachedBytes)) {
+                        thumbBase64 = "data:image/jpeg;base64," + Base64.encodeToString(cachedBytes, Base64.NO_WRAP)
+                    } else {
+                        cacheFile.delete()
+                    }
+                } catch (_: Throwable) {
+                    try { cacheFile.delete() } catch (_: Throwable) {}
+                }
+            }
 
             val mmr = MediaMetadataRetriever()
             try {
                 mmr.setDataSource(file.absolutePath)
                 val durStr = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                 durationMs = durStr?.toLongOrNull() ?: 0L
-
-                if (cacheFile.exists() && cacheFile.length() > 0L) {
-                    val bytes = cacheFile.readBytes()
-                    if (bytes.isNotEmpty()) {
-                        thumbBase64 = "data:image/jpeg;base64," + Base64.encodeToString(bytes, Base64.NO_WRAP)
-                    }
-                }
 
                 if (thumbBase64.isBlank()) {
                     val frame: Bitmap? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
@@ -854,14 +1008,17 @@ class VideoDownloaderPlugin : Plugin() {
                         }
                     }
                     if (frame != null) {
-                        val baos = ByteArrayOutputStream()
-                        frame.compress(Bitmap.CompressFormat.JPEG, 70, baos)
-                        val bytes = baos.toByteArray()
-                        if (bytes.isNotEmpty()) {
-                            try { cacheFile.writeBytes(bytes) } catch (_: Throwable) {}
-                            thumbBase64 = "data:image/jpeg;base64," + Base64.encodeToString(bytes, Base64.NO_WRAP)
+                        try {
+                            val baos = ByteArrayOutputStream()
+                            frame.compress(Bitmap.CompressFormat.JPEG, 75, baos)
+                            val bytes = baos.toByteArray()
+                            if (isValidImageBytes(bytes)) {
+                                writeCacheBytesAtomic(cacheFile, bytes)
+                                thumbBase64 = "data:image/jpeg;base64," + Base64.encodeToString(bytes, Base64.NO_WRAP)
+                            }
+                        } finally {
+                            try { frame.recycle() } catch (_: Throwable) {}
                         }
-                        try { frame.recycle() } catch (_: Throwable) {}
                     }
                 }
             } catch (_: Throwable) {
@@ -2076,6 +2233,9 @@ class VideoDownloaderPlugin : Plugin() {
                         val firstUri = savedUris.firstOrNull()?.toString() ?: ""
                         val archiveFileName = "$finalTitle [TikTok photos]"
                         val photoUriStrings = savedUris.map { it.toString() }
+                        val localPhotoThumb = if (firstUri.isNotBlank()) extractPhotoThumbnailBase64(appContext, firstUri) else ""
+                        val safeRemoteThumb = sanitizeRemoteThumbnailUrl(thumbnail)
+                        val effectiveThumb = if (isValidDataImageUri(localPhotoThumb)) localPhotoThumb else safeRemoteThumb
 
                         notifyProgressUpdate(100, "Saved $totalPhotos photos to Pictures/OmniDrop!")
                         NotificationHelper.cancelNotification(appContext, notifId)
@@ -2087,7 +2247,7 @@ class VideoDownloaderPlugin : Plugin() {
                                 message = if (totalPhotos == 1) "Saved 1 photo" else "Saved $totalPhotos photos",
                                 filePath = firstUri,
                                 isImage = true,
-                                thumbnailUrl = thumbnail,
+                                thumbnailUrl = safeRemoteThumb,
                                 photoUris = photoUriStrings
                             )
                         }
@@ -2097,7 +2257,8 @@ class VideoDownloaderPlugin : Plugin() {
                             this.put("title", finalTitle)
                             this.put("platform", "TikTok")
                             this.put("uploader", uploader)
-                            this.put("thumbnailUrl", thumbnail)
+                            this.put("thumbnail", effectiveThumb)
+                            this.put("thumbnailUrl", safeRemoteThumb)
                             this.put("sourceUrl", normalizedUrl)
                             this.put("imageCount", totalPhotos)
                             this.put("downloadTime", System.currentTimeMillis())
@@ -2111,7 +2272,7 @@ class VideoDownloaderPlugin : Plugin() {
                             this.put("type", "photo")
                             this.put("url", normalizedUrl)
                             this.put("title", finalTitle)
-                            this.put("thumbnail", thumbnail)
+                            this.put("thumbnail", effectiveThumb)
                             this.put("uploader", uploader)
                             this.put("platform", "TikTok")
                             this.put("quality", "photo")
@@ -2270,6 +2431,13 @@ class VideoDownloaderPlugin : Plugin() {
 
                     streamSucceeded = true
                     val finalUriStr = targetUri?.toString() ?: ""
+                    val safeRemoteThumb = sanitizeRemoteThumbnailUrl(thumbnail)
+                    val localVideoThumb = if (!isAudio && finalDestFile != null) {
+                        extractPrivateVideoInfo(appContext, finalDestFile!!).second
+                    } else {
+                        ""
+                    }
+                    val effectiveThumb = if (isValidDataImageUri(localVideoThumb)) localVideoThumb else safeRemoteThumb
 
                     notifyProgressUpdate(100, "Saved to $relativeFolder!")
                     NotificationHelper.cancelNotification(appContext, notifId)
@@ -2284,7 +2452,7 @@ class VideoDownloaderPlugin : Plugin() {
                             isAudio = isAudio,
                             bytesCopied = bytesCopied,
                             folderPath = relativeFolder,
-                            thumbnailUrl = thumbnail
+                            thumbnailUrl = safeRemoteThumb
                         )
                     }
 
@@ -2292,7 +2460,8 @@ class VideoDownloaderPlugin : Plugin() {
                         this.put("title", finalTitle)
                         this.put("platform", cleanPlatform)
                         this.put("uploader", uploader)
-                        this.put("thumbnailUrl", thumbnail)
+                        this.put("thumbnail", effectiveThumb)
+                        this.put("thumbnailUrl", safeRemoteThumb)
                         this.put("sourceUrl", normalizedUrl)
                         this.put("downloadTime", System.currentTimeMillis())
                         this.put("fileName", savedDisplayName)
@@ -2304,7 +2473,7 @@ class VideoDownloaderPlugin : Plugin() {
                         this.put("id", "dl_" + System.currentTimeMillis())
                         this.put("url", normalizedUrl)
                         this.put("title", finalTitle)
-                        this.put("thumbnail", thumbnail)
+                        this.put("thumbnail", effectiveThumb)
                         this.put("uploader", uploader)
                         this.put("platform", cleanPlatform)
                         this.put("quality", effectiveQuality)
@@ -2836,24 +3005,61 @@ class VideoDownloaderPlugin : Plugin() {
 
     @PluginMethod
     fun getNativeHistory(call: PluginCall) {
-        try {
-            val jsonStr = getHistoryJson(context)
-            val jsonArray = JSONArray(jsonStr)
-            val jsArray = JSArray()
-            for (i in 0 until jsonArray.length()) {
-                val item = jsonArray.getJSONObject(i)
-                jsArray.put(jsEntryFromObj(item))
+        val ctx = context.applicationContext ?: context
+        Thread {
+            try {
+                val jsonStr = getHistoryJson(ctx)
+                val jsonArray = JSONArray(jsonStr)
+                val jsArray = JSArray()
+                var modified = false
+
+                for (i in 0 until jsonArray.length()) {
+                    val item = jsonArray.getJSONObject(i)
+                    val currentThumb = item.optString("thumbnail", "")
+                    if (!isValidDataImageUri(currentThumb)) {
+                        val fileUri = item.optString("fileUri", "")
+                        val itemType = item.optString("type", "")
+                        var repairedThumb = ""
+
+                        if (fileUri.startsWith("file://")) {
+                            val privFile = resolvePrivateVideoFile(ctx, fileUri)
+                            if (privFile != null && privFile.isFile && privFile.length() > 0L) {
+                                repairedThumb = extractPrivateVideoInfo(ctx, privFile).second
+                            }
+                        } else if (fileUri.startsWith("content://") && (itemType == "photo" || item.optString("quality") == "photo")) {
+                            repairedThumb = extractPhotoThumbnailBase64(ctx, fileUri)
+                        }
+
+                        if (!isValidDataImageUri(repairedThumb)) {
+                            val sanitized = sanitizeRemoteThumbnailUrl(currentThumb)
+                            if (sanitized != currentThumb) {
+                                item.put("thumbnail", sanitized)
+                                modified = true
+                            }
+                        } else if (repairedThumb != currentThumb) {
+                            item.put("thumbnail", repairedThumb)
+                            modified = true
+                        }
+                    }
+                    jsArray.put(jsEntryFromObj(item))
+                }
+
+                if (modified) {
+                    val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    prefs.edit().putString(PREF_HISTORY_KEY, jsonArray.toString()).apply()
+                }
+
+                val res = JSObject().apply {
+                    this.put("history", jsArray)
+                }
+                call.resolve(res)
+            } catch (_: Exception) {
+                val res = JSObject().apply {
+                    this.put("history", JSArray())
+                }
+                call.resolve(res)
             }
-            val res = JSObject().apply {
-                this.put("history", jsArray)
-            }
-            call.resolve(res)
-        } catch (e: Exception) {
-            val res = JSObject().apply {
-                this.put("history", JSArray())
-            }
-            call.resolve(res)
-        }
+        }.start()
     }
 
     @PluginMethod
@@ -2877,9 +3083,13 @@ class VideoDownloaderPlugin : Plugin() {
             this.apply()
         }
         try {
-            val thumbCacheDir = java.io.File(context.cacheDir, "thumbnails")
-            if (thumbCacheDir.exists()) {
-                thumbCacheDir.deleteRecursively()
+            val legacyThumbDir = java.io.File(context.cacheDir, "thumbnails")
+            if (legacyThumbDir.exists()) {
+                legacyThumbDir.deleteRecursively()
+            }
+            val videoThumbDir = java.io.File(context.cacheDir, PRIVATE_VIDEO_THUMBS_DIR_NAME)
+            if (videoThumbDir.exists()) {
+                videoThumbDir.deleteRecursively()
             }
         } catch (_: Throwable) {}
         val res = JSObject().apply {
@@ -2890,7 +3100,9 @@ class VideoDownloaderPlugin : Plugin() {
 
     @PluginMethod
     fun saveNativeSettings(call: PluginCall) {
-        val backendUrl = call.getString("backendUrl") ?: ""
+        val rawGatewayUrl = call.getString("gatewayUrl") ?: ""
+        val rawBackendUrl = call.getString("backendUrl") ?: ""
+        val backendUrl = if (rawGatewayUrl.trim().isNotBlank()) rawGatewayUrl.trim() else rawBackendUrl.trim()
         val apiKey = call.getString("apiKey") ?: ""
         val defaultQuality = call.getString("defaultQuality") ?: "best"
         val autoDownload = call.getBoolean("autoDownload", true) ?: true
@@ -2946,6 +3158,7 @@ class VideoDownloaderPlugin : Plugin() {
         }
 
         prefs.edit().apply {
+            this.putString(PREF_GATEWAY_URL, backendUrl)
             this.putString("backend_url", backendUrl)
             this.putString("api_key", effectiveApiKey)
             this.putString(PREF_BACKUP_URL, backupBackendUrl)
@@ -3294,7 +3507,9 @@ class VideoDownloaderPlugin : Plugin() {
         val videoUrl = call.getString("url")
         val quality = call.getString("quality") ?: "best"
         val rawTitle = call.getString("title") ?: "video"
-        val backendUrl = call.getString("backendUrl") ?: ""
+        val rawGatewayUrl = call.getString("gatewayUrl")?.trim() ?: ""
+        val rawBackendUrl = call.getString("backendUrl")?.trim() ?: ""
+        val backendUrl = if (rawGatewayUrl.isNotBlank()) rawGatewayUrl else rawBackendUrl
         val apiKey = call.getString("apiKey")?.trim()?.takeIf { it.isNotEmpty() }
         val backupBackendUrl = call.getString("backupBackendUrl")?.trim()?.takeIf { it.isNotEmpty() }
         val backupApiKey = call.getString("backupApiKey")?.trim()?.takeIf { it.isNotEmpty() }
@@ -3521,8 +3736,13 @@ class VideoDownloaderPlugin : Plugin() {
 
                     val (durationMs, extractedThumb) = extractPrivateVideoInfo(context, file)
                     var thumbBase64 = extractedThumb
-                    if (thumbBase64.isBlank() && metaEntry != null) {
-                        thumbBase64 = metaEntry.optString("thumbnailUrl", metaEntry.optString("thumbnail", ""))
+                    if (!isValidDataImageUri(thumbBase64) && metaEntry != null) {
+                        val fallbackMetaThumb = metaEntry.optString("thumbnail", metaEntry.optString("thumbnailUrl", ""))
+                        thumbBase64 = if (isValidDataImageUri(fallbackMetaThumb)) {
+                            fallbackMetaThumb
+                        } else {
+                            sanitizeRemoteThumbnailUrl(fallbackMetaThumb)
+                        }
                     }
 
                     val vObj = JSObject().apply {
@@ -3897,16 +4117,7 @@ class VideoDownloaderPlugin : Plugin() {
                         val platform = metaEntry?.optString("platform", "TikTok")?.takeIf { it.isNotBlank() } ?: "TikTok"
                         val sourceUrl = metaEntry?.optString("sourceUrl", "") ?: ""
 
-                        var thumbBase64 = ""
-                        try {
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                                val bm = context.contentResolver.loadThumbnail(contentUri, Size(256, 256), null)
-                                val baos = ByteArrayOutputStream()
-                                bm.compress(Bitmap.CompressFormat.JPEG, 75, baos)
-                                val bytes = baos.toByteArray()
-                                thumbBase64 = "data:image/jpeg;base64," + Base64.encodeToString(bytes, Base64.NO_WRAP)
-                            }
-                        } catch (_: Exception) {}
+                        val thumbBase64 = extractPhotoThumbnailBase64(context, uriStr)
 
                         val pObj = JSObject().apply {
                             this.put("id", idVal.toString())
@@ -5313,7 +5524,9 @@ class VideoDownloaderPlugin : Plugin() {
     fun getNativeServerConfig(call: PluginCall) {
         try {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val resolvedPrimary = normalizeBaseServerUrl(prefs.getString("backend_url", "") ?: "")
+            val rawGateway = prefs.getString(PREF_GATEWAY_URL, "") ?: ""
+            val rawPrimary = prefs.getString("backend_url", "") ?: ""
+            val resolvedPrimary = normalizeBaseServerUrl(if (rawGateway.isNotBlank()) rawGateway else rawPrimary)
             val resolvedBackup = normalizeBaseServerUrl(prefs.getString(PREF_BACKUP_URL, "") ?: "")
             val autoSwitch = prefs.getBoolean(PREF_AUTO_SWITCH_BACKUP, true)
             val activeRole = getStickyActiveRole(context)
@@ -5326,6 +5539,7 @@ class VideoDownloaderPlugin : Plugin() {
                 })
             }
             val ret = JSObject().apply {
+                this.put("gatewayUrl", resolvedPrimary)
                 this.put("backendUrl", resolvedPrimary)
                 this.put("backupBackendUrl", resolvedBackup)
                 this.put("autoSwitchToBackup", autoSwitch)
@@ -5335,6 +5549,7 @@ class VideoDownloaderPlugin : Plugin() {
             call.resolve(ret)
         } catch (_: Throwable) {
             call.resolve(JSObject().apply {
+                this.put("gatewayUrl", "")
                 this.put("backendUrl", "")
                 this.put("backupBackendUrl", "")
                 this.put("autoSwitchToBackup", true)

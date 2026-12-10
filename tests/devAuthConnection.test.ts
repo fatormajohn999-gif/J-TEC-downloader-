@@ -5,7 +5,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import express from 'express';
-import { createDevAuthController } from '../server/devAuth';
+import {
+  createDevAuthController,
+  generateTotpCodeForStep,
+  hashPasswordScrypt,
+} from '../server/devAuth';
 import {
   checkServerHealth,
   executeDevApiRequest,
@@ -35,15 +39,48 @@ function makeSettings(overrides: Partial<AppSettings> = {}): AppSettings {
   };
 }
 
+const TEST_OWNER_EMAIL = 'owner@omnidrop.example';
+const TEST_OWNER_PASSWORD = 'OwnerStrongPassword#2026';
+
 function makeValidEnv(overrides: Record<string, string | undefined> = {}): NodeJS.ProcessEnv {
   return {
     NODE_ENV: 'production',
+    DEV_OWNER_EMAIL: TEST_OWNER_EMAIL,
+    DEV_OWNER_PASSWORD_HASH: hashPasswordScrypt(TEST_OWNER_PASSWORD),
+    DEV_SESSION_SECRET: 'devconn-test-session-secret-0123456',
+    DEV_TOTP_ENCRYPTION_KEY: 'devconn-test-totp-key-0123456789ab',
     ...overrides,
   };
 }
 
 function makeTempStateDir(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'omnidrop-devconn-test-'));
+}
+
+async function authenticateTestSession(
+  baseUrl: string,
+  headers: Record<string, string> = {}
+): Promise<string> {
+  const loginRes = await fetch(`${baseUrl}/api/dev/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'OmniDrop', ...headers },
+    body: JSON.stringify({ email: TEST_OWNER_EMAIL, password: TEST_OWNER_PASSWORD }),
+  });
+  const loginJson = await loginRes.json();
+  const qrRes = await fetch(`${baseUrl}/api/dev/totp/enroll`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'OmniDrop', ...headers },
+    body: JSON.stringify({ challengeToken: loginJson.challengeToken }),
+  });
+  const qrJson = await qrRes.json();
+  const code = generateTotpCodeForStep(qrJson.manualEntryKey, Math.floor(Date.now() / 1000 / 30));
+  const confirmRes = await fetch(`${baseUrl}/api/dev/totp/enroll`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'OmniDrop', ...headers },
+    body: JSON.stringify({ challengeToken: loginJson.challengeToken, code }),
+  });
+  const confirmJson = await confirmRes.json();
+  return confirmJson.sessionToken;
 }
 
 async function startAuthServer(options: {
@@ -141,7 +178,7 @@ test('Android with configured primary server and backup-only (empty backendUrl) 
       assert.equal(resPrimary.baseUrl, srv.baseUrl);
       assert.equal(resPrimary.role, 'primary');
       assert.equal(resPrimary.status.ready, true);
-      assert.equal(resPrimary.status.authRequired, false);
+      assert.equal(resPrimary.status.authRequired, true);
     }
 
     const resBackupOnly = await probeDevAuthStatus(
@@ -413,10 +450,10 @@ test('Android ignores stale non-empty settings.backendUrl when native configurat
 
     assert.equal(statusProbe.baseUrl, actualSrv.baseUrl);
     assert.equal(statusProbe.status.ready, true);
-    assert.equal(statusProbe.status.authRequired, false);
+    assert.equal(statusProbe.status.authRequired, true);
 
-    // Subsequent diagnostics requests use the exact same resolved server without login/TOTP
-    const diagRes = await executeDevApiRequest(
+    // Unauthenticated /diagnostics fails closed (401); authenticated Bearer request hits same resolved server
+    const unauthDiagRes = await executeDevApiRequest(
       '/api/dev/diagnostics',
       {},
       {
@@ -429,10 +466,27 @@ test('Android ignores stale non-empty settings.backendUrl when native configurat
         authPrefix: statusProbe.authPrefix,
       }
     );
+    assert.equal(unauthDiagRes.status, 401);
+
+    const token = await authenticateTestSession(actualSrv.baseUrl);
+    const diagRes = await executeDevApiRequest(
+      '/api/dev/diagnostics',
+      {},
+      {
+        isNative: true,
+        settings: resolved.settings,
+        targets: resolved.candidates,
+        stickyActive: resolved.stickyActive,
+        resolvedBaseUrl: statusProbe.baseUrl,
+        resolvedRole: statusProbe.role,
+        authPrefix: statusProbe.authPrefix,
+        bearerToken: token,
+      }
+    );
     assert.equal(diagRes.status, 200);
     const diagData = await diagRes.json();
     assert.equal(diagData.ok, true);
-    assert.equal(diagData.authRequired, false);
+    assert.equal(diagData.authRequired, true);
     assert.equal(staleHitCount, 0);
   } finally {
     await staleSrv.close();
@@ -498,7 +552,7 @@ test('Health identity validation treats service label as diagnostic info and rec
       res.end(JSON.stringify({ status: 'ok', service: 'custom-python-backend', version: '2.4.0' }));
     } else if (req.url === '/api/dev/status') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ready: true, authRequired: false, persistenceMode: 'persistent_disk' }));
+      res.end(JSON.stringify({ ready: true, authRequired: true, persistenceMode: 'persistent_disk' }));
     } else {
       res.writeHead(404, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Not found' }));
@@ -524,7 +578,7 @@ test('Health identity validation treats service label as diagnostic info and rec
     assert.equal(customResult.ok, true, 'Must not reject reachable backend due to custom service label');
     if (customResult.ok) {
       assert.equal(customResult.status.ready, true);
-      assert.equal(customResult.status.authRequired, false);
+      assert.equal(customResult.status.authRequired, true);
       assert.ok(customResult.diagnostics);
       assert.equal(customResult.diagnostics.serverRole, 'primary');
       assert.equal(customResult.diagnostics.healthStatus, 200);
@@ -1081,6 +1135,9 @@ test('Android Developer API uses native primary/backup target and matching x-api
 
     let activeRole: 'primary' | 'backup' = probe.role;
     let activeBaseUrl = probe.baseUrl;
+    const primarySessionToken = await authenticateTestSession(primarySrv.baseUrl, {
+      'x-api-key': primarySecretKey,
+    });
     const callDev = (endpoint: string, init: RequestInit = {}) =>
       executeDevApiRequest(endpoint, init, {
         isNative: true,
@@ -1090,6 +1147,7 @@ test('Android Developer API uses native primary/backup target and matching x-api
         resolvedBaseUrl: activeBaseUrl,
         resolvedRole: activeRole,
         authPrefix: probe.authPrefix,
+        bearerToken: primarySessionToken,
         nativeDevRequestFn: bridge.nativeDevRequestFn,
         onResolvedTarget: (role, baseUrl) => {
           activeRole = role;
@@ -1104,7 +1162,7 @@ test('Android Developer API uses native primary/backup target and matching x-api
     assert.equal(diagRes.status, 200);
     const diagData = await diagRes.json();
     assert.equal(diagData.ok, true);
-    assert.equal(diagData.authRequired, false);
+    assert.equal(diagData.authRequired, true);
     assert.equal(diagData.server.ytdlpReady, true);
 
     const bothRes = await testBothServers(resolved.settings, {
@@ -1187,6 +1245,11 @@ test('Android Developer API fails over to backup with backup x-api-key and honor
     assert.equal(probe1.baseUrl, backupSrv.baseUrl);
     assert.equal(backupSrv.seenKeys.every((k) => k === backupSecretKey), true);
 
+    // Authenticate on backup so session exists when primary 502s over to backup
+    const backupSessionToken = await authenticateTestSession(backupSrv.baseUrl, {
+      'x-api-key': backupSecretKey,
+    });
+
     // executeDevApiRequest targeting primary fails over to backup, injects backupSecretKey, and sets sticky activeServer='backup'
     let resolvedRole: 'primary' | 'backup' = 'primary';
     let resolvedBaseUrl: string | null = primarySrv.baseUrl;
@@ -1201,6 +1264,7 @@ test('Android Developer API fails over to backup with backup x-api-key and honor
         resolvedBaseUrl,
         resolvedRole,
         authPrefix: '/api/dev',
+        bearerToken: backupSessionToken,
         nativeDevRequestFn: bridge.nativeDevRequestFn,
         onResolvedTarget: (role, baseUrl) => {
           resolvedRole = role;

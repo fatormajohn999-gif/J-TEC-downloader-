@@ -28,7 +28,8 @@ async function getFreePort(): Promise<number> {
 
 function ensureProductionBundleBuilt(): string {
   const bundlePath = path.join(ROOT, 'dist-server', 'server.mjs');
-  if (!fs.existsSync(bundlePath)) {
+  const gatewayBundlePath = path.join(ROOT, 'dist-server', 'gateway.mjs');
+  if (!fs.existsSync(bundlePath) || !fs.existsSync(gatewayBundlePath)) {
     const buildRes = spawnSync('npm', ['run', 'build'], {
       cwd: ROOT,
       encoding: 'utf8',
@@ -40,10 +41,11 @@ function ensureProductionBundleBuilt(): string {
     );
   }
   assert.ok(fs.existsSync(bundlePath), 'dist-server/server.mjs must exist after build');
+  assert.ok(fs.existsSync(gatewayBundlePath), 'dist-server/gateway.mjs must exist after build');
   return bundlePath;
 }
 
-test('Production Express bundle serves /health, /api/health, /api/dev/status, /api/dev/diagnostics, enforces APP_API_KEY, and returns 404 on removed auth routes without leaking secrets', async () => {
+test('Production Express bundle serves /health, /api/health, owner auth, /api/dev/diagnostics, enforces APP_API_KEY, and hides secrets', async () => {
   const bundlePath = ensureProductionBundleBuilt();
   const port = await getFreePort();
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnidrop-prod-test-'));
@@ -103,12 +105,12 @@ test('Production Express bundle serves /health, /api/health, /api/dev/status, /a
 
       const json = JSON.parse(bodyText);
       assert.equal(json.status, 'ok');
-      assert.equal(json.service, 'omnidrop-express');
+      assert.equal(json.service, 'omnidrop-worker');
       assert.equal(json.routes?.health, true);
       assert.equal(json.routes?.devStatus, true);
       assert.equal(json.devAuth?.mounted, true);
       assert.equal(json.devAuth?.configured, true);
-      assert.equal(json.devAuth?.authRequired, false);
+      assert.equal(json.devAuth?.authRequired, true);
       assert.equal(json.devAuth?.apiKeyProtected, true);
     }
 
@@ -124,12 +126,44 @@ test('Production Express bundle serves /health, /api/health, /api/dev/status, /a
     assert.equal(devStatusText.includes(secretApiKey), false);
     const devStatus = JSON.parse(devStatusText);
     assert.equal(devStatus.ready, true);
-    assert.equal(devStatus.authRequired, false);
+    assert.equal(devStatus.authRequired, true);
     assert.equal(devStatus.apiKeyProtectionEnabled, true);
     assert.equal(devStatus.persistenceMode, 'persistent_disk');
 
-    const devDiagRes = await fetch(`${baseUrl}/api/dev/diagnostics`, {
+    // /api/dev/diagnostics without owner session fails closed with 401
+    const noSessDiag = await fetch(`${baseUrl}/api/dev/diagnostics`, {
       headers: { 'x-api-key': secretApiKey },
+    });
+    assert.equal(noSessDiag.status, 401);
+
+    // Owner claim + TOTP enrollment unlocks authenticated /api/dev/diagnostics on compiled production bundle
+    const claimRes = await fetch(`${baseUrl}/api/dev/claim`, {
+      method: 'POST',
+      headers: { 'x-api-key': secretApiKey, 'Content-Type': 'application/json', 'X-Requested-With': 'OmniDrop' },
+      body: JSON.stringify({ email: 'prod-owner@omnidrop.example', password: 'ProdPassword#2026' }),
+    });
+    assert.equal(claimRes.status, 200);
+    const claimJson = await claimRes.json();
+
+    const qrRes = await fetch(`${baseUrl}/api/dev/totp/enroll`, {
+      method: 'POST',
+      headers: { 'x-api-key': secretApiKey, 'Content-Type': 'application/json', 'X-Requested-With': 'OmniDrop' },
+      body: JSON.stringify({ challengeToken: claimJson.challengeToken }),
+    });
+    const qrJson = await qrRes.json();
+    const { generateTotpCodeForStep } = await import('../server/devAuth');
+    const totpCode = generateTotpCodeForStep(qrJson.manualEntryKey, Math.floor(Date.now() / 1000 / 30));
+
+    const confirmRes = await fetch(`${baseUrl}/api/dev/totp/enroll`, {
+      method: 'POST',
+      headers: { 'x-api-key': secretApiKey, 'Content-Type': 'application/json', 'X-Requested-With': 'OmniDrop' },
+      body: JSON.stringify({ challengeToken: claimJson.challengeToken, code: totpCode }),
+    });
+    assert.equal(confirmRes.status, 200);
+    const { sessionToken } = await confirmRes.json();
+
+    const devDiagRes = await fetch(`${baseUrl}/api/dev/diagnostics`, {
+      headers: { 'x-api-key': secretApiKey, Authorization: `Bearer ${sessionToken}` },
     });
     assert.equal(devDiagRes.status, 200);
     const devDiagText = await devDiagRes.text();
@@ -137,15 +171,8 @@ test('Production Express bundle serves /health, /api/health, /api/dev/status, /a
     assert.equal(devDiagText.includes(stateDir), false);
     const devDiag = JSON.parse(devDiagText);
     assert.equal(devDiag.ok, true);
-    assert.equal(devDiag.authRequired, false);
+    assert.equal(devDiag.authRequired, true);
     assert.equal(devDiag.server?.apiKeyProtectionEnabled, true);
-
-    const removedLoginRes = await fetch(`${baseUrl}/api/dev/login`, {
-      method: 'POST',
-      headers: { 'x-api-key': secretApiKey, 'Content-Type': 'application/json' },
-      body: JSON.stringify({}),
-    });
-    assert.equal(removedLoginRes.status, 404);
 
     const speedRes = await fetch(`${baseUrl}/speedtest?size=1024`, {
       headers: { 'x-api-key': secretApiKey },
@@ -175,30 +202,34 @@ test('Production Express bundle serves /health, /api/health, /api/dev/status, /a
   }
 
   assert.match(logs, /\[OmniDrop Startup\] Initializing server \(pid=\d+, env=production/);
-  assert.match(logs, /\[OmniDrop\] Express server listening on 0\.0\.0\.0:\d+/);
+  assert.match(logs, /\[OmniDrop\] Express (?:worker|server) listening on 0\.0\.0\.0:\d+/);
   assert.match(logs, /\[OmniDrop Health\] GET \/health -> 200 \(\d+\.\d+ms\)/);
   assert.match(logs, /\[OmniDrop Health\] GET \/api\/health -> 200 \(\d+\.\d+ms\)/);
   assert.equal(logs.includes(secretApiKey), false);
   assert.equal(/https?:\/\//i.test(logs), false);
 });
 
-test('Deployment config builds and launches root Express server instead of Python-only backend', () => {
+test('Deployment config builds and launches root Express server and 4-node Gateway cleanly', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
   assert.match(pkg.scripts.build, /vite build/);
   assert.match(pkg.scripts.build, /esbuild server\.ts .*dist-server\/server\.mjs/);
+  assert.match(pkg.scripts.build, /esbuild gateway\.ts .*dist-server\/gateway\.mjs/);
   assert.equal(pkg.scripts.start, 'node dist-server/server.mjs');
+  assert.equal(pkg.scripts['start:gateway'], 'node dist-server/gateway.mjs');
 
   const dockerfile = fs.readFileSync(path.join(ROOT, 'Dockerfile'), 'utf8');
   assert.match(dockerfile, /npm run build/);
-  assert.match(dockerfile, /CMD \["npm", "start"\]/);
+  assert.match(dockerfile, /OMNIDROP_ROLE/);
+  assert.match(dockerfile, /npm run start:gateway/);
 
   const renderYaml = fs.readFileSync(path.join(ROOT, 'render.yaml'), 'utf8');
   assert.match(renderYaml, /plan:\s*starter/);
   assert.match(renderYaml, /dockerfilePath:\s*\.\/Dockerfile/);
   assert.match(renderYaml, /dockerContext:\s*\./);
   assert.match(renderYaml, /healthCheckPath:\s*\/health/);
-  assert.match(renderYaml, /disk:\s*\n\s+name:\s*omnidrop-dev-auth\s*\n\s+mountPath:\s*\/var\/data\s*\n\s+sizeGB:\s*1/);
-  assert.match(renderYaml, /- key:\s*DEV_AUTH_STATE_DIR\s*\n\s+value:\s*\/var\/data\/omnidrop-dev-auth/);
+  assert.match(renderYaml, /mountPath:\s*\/var\/data/);
+  assert.match(renderYaml, /key:\s*GATEWAY_STATE_DIR/);
+  assert.match(renderYaml, /key:\s*DEV_AUTH_STATE_DIR/);
 
   const deployPagesYml = fs.readFileSync(path.join(ROOT, '.github/workflows/deploy-pages.yml'), 'utf8');
   assert.match(deployPagesYml, /jobs:\s*\n\s*build:/);

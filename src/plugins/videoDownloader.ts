@@ -72,6 +72,7 @@ export interface VideoDownloaderPlugin {
   showDownloadFailedNotification(options: { title: string; message: string }): Promise<void>;
   getLastSharedUrl(): Promise<{ url: string }>;
   saveNativeSettings(options: {
+    gatewayUrl?: string;
     backendUrl: string;
     apiKey?: string;
     backupBackendUrl?: string;
@@ -136,6 +137,7 @@ export interface VideoDownloaderPlugin {
     url: string;
     quality: string;
     title: string;
+    gatewayUrl?: string;
     backendUrl: string;
     apiKey?: string;
     backupBackendUrl?: string;
@@ -186,6 +188,7 @@ export interface VideoDownloaderPlugin {
   getDevSessionToken(): Promise<{ token: string | null }>;
   clearDevSessionToken(): Promise<{ cleared: boolean }>;
   getNativeServerConfig(): Promise<{
+    gatewayUrl?: string;
     backendUrl: string;
     backupBackendUrl: string;
     autoSwitchToBackup: boolean;
@@ -714,6 +717,7 @@ const VideoDownloaderWeb: VideoDownloaderPlugin = {
         typeof activeParsed?.setAt === 'number' &&
         Date.now() - activeParsed.setAt < 10 * 60 * 1000;
       return {
+        gatewayUrl: typeof parsed?.gatewayUrl === 'string' ? parsed.gatewayUrl : (typeof parsed?.backendUrl === 'string' ? parsed.backendUrl : ''),
         backendUrl: typeof parsed?.backendUrl === 'string' ? parsed.backendUrl : '',
         backupBackendUrl: typeof parsed?.backupBackendUrl === 'string' ? parsed.backupBackendUrl : '',
         autoSwitchToBackup: parsed?.autoSwitchToBackup ?? true,
@@ -721,6 +725,7 @@ const VideoDownloaderWeb: VideoDownloaderPlugin = {
       };
     } catch {
       return {
+        gatewayUrl: '',
         backendUrl: '',
         backupBackendUrl: '',
         autoSwitchToBackup: true,

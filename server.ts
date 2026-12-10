@@ -1,23 +1,31 @@
 import 'dotenv/config';
 import express, { Request, Response, NextFunction } from 'express';
-import http from 'http';
+import http from 'node:http';
+import crypto from 'node:crypto';
 import cors from 'cors';
-import path from 'path';
-import { fileURLToPath } from 'url';
-import { spawn } from 'child_process';
-import fs from 'fs';
-import os from 'os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { spawn, spawnSync, ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
 import { createDevAuthController } from './server/devAuth';
+import { timingSafeMatch } from './server/gateway/crypto';
+import { createGatewayStore } from './server/gateway/store';
+import { createGatewayHealthManager } from './server/gateway/health';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.basename(__dirname) === 'dist-server' ? path.resolve(__dirname, '..') : __dirname;
 
-const app = express();
-app.set('trust proxy', 1);
-
-const PORT = parseInt(process.env.PORT || '3000', 10);
-const APP_API_KEY = (process.env.APP_API_KEY || '').trim();
+const ALLOWED_DOMAINS = [
+  'tiktok.com',
+  'vt.tiktok.com',
+  'youtube.com',
+  'youtu.be',
+  'instagram.com',
+  'facebook.com',
+  'fb.watch',
+];
 
 function isExecutableFile(filePath: string): boolean {
   try {
@@ -42,32 +50,50 @@ function resolveYtdlpBin(candidates: string[]): string {
   return 'yt-dlp';
 }
 
-// Locate executable yt-dlp binary (local workspace bin, /tmp, or system PATH)
-const LOCAL_YTDLP = path.resolve(ROOT_DIR, 'bin/yt-dlp');
-const YTDLP_BIN = resolveYtdlpBin([LOCAL_YTDLP, '/tmp/yt-dlp']);
+function checkBinaryAvailable(bin: string): boolean {
+  if (bin.includes(path.sep)) {
+    return isExecutableFile(bin);
+  }
+  try {
+    const res = spawnSync(bin, ['--version'], { timeout: 3000, stdio: 'ignore' });
+    return res.status === 0 || res.error === undefined;
+  } catch {
+    return false;
+  }
+}
 
-const devAuth = createDevAuthController({ ytdlpBinPath: YTDLP_BIN });
-const ytdlpReady = YTDLP_BIN === 'yt-dlp' || isExecutableFile(YTDLP_BIN);
-console.log(
-  `[OmniDrop Startup] Initializing server (pid=${process.pid}, env=${process.env.NODE_ENV || 'development'}, port=${PORT}, ytdlpReady=${ytdlpReady}, apiKeyProtected=${Boolean(APP_API_KEY)}, devRoutes=[/api/dev,/dev]).`
-);
+function cleanupTempFilesWithPrefix(tempDir: string, prefixName: string) {
+  try {
+    const files = fs.readdirSync(tempDir);
+    for (const f of files) {
+      if (f.startsWith(prefixName)) {
+        try {
+          fs.unlinkSync(path.join(tempDir, f));
+        } catch {}
+      }
+    }
+  } catch {}
+}
 
-// Mount Developer routes BEFORE general CORS so trusted-origin & x-api-key checks run cleanly
-app.use('/api/dev', express.json({ limit: '64kb' }), devAuth.router);
-app.use('/dev', express.json({ limit: '64kb' }), devAuth.router);
-
-app.use(cors());
-app.use(express.json());
-
-const ALLOWED_DOMAINS = [
-  'tiktok.com',
-  'vt.tiktok.com',
-  'youtube.com',
-  'youtu.be',
-  'instagram.com',
-  'facebook.com',
-  'fb.watch',
-];
+export function sweepOrphanedTempFiles(tempDir = os.tmpdir(), maxAgeMs = 30 * 60 * 1000): number {
+  let removed = 0;
+  try {
+    const now = Date.now();
+    const files = fs.readdirSync(tempDir);
+    for (const f of files) {
+      if (!f.startsWith('omnidrop_')) continue;
+      const fullPath = path.join(tempDir, f);
+      try {
+        const st = fs.statSync(fullPath);
+        if (st.isFile() && now - st.mtimeMs > maxAgeMs) {
+          fs.unlinkSync(fullPath);
+          removed += 1;
+        }
+      } catch {}
+    }
+  } catch {}
+  return removed;
+}
 
 function validateUrl(rawUrl: unknown): string {
   if (!rawUrl || typeof rawUrl !== 'string') {
@@ -96,66 +122,185 @@ function validateUrl(rawUrl: unknown): string {
   return cleanUrl;
 }
 
-function verifyApiKey(req: Request, res: Response, next: NextFunction) {
-  if (APP_API_KEY) {
-    const key = req.headers['x-api-key'];
-    if (key !== APP_API_KEY) {
-      return res.status(401).json({ error: 'Invalid or missing API key (x-api-key header required)' });
+function terminateChildProcess(child: ChildProcess) {
+  try {
+    if (!child.killed) {
+      child.kill('SIGTERM');
     }
-  }
-  next();
+    const forceTimer = setTimeout(() => {
+      try {
+        if (child.exitCode === null && !child.killed) {
+          child.kill('SIGKILL');
+        }
+      } catch {}
+    }, 1500);
+    forceTimer.unref?.();
+  } catch {}
 }
 
-// Health & non-sensitive route-registration diagnostic endpoints
-const handleHealth = (req: Request, res: Response) => {
-  const startNs = process.hrtime.bigint();
-  res.json({
-    status: 'ok',
-    service: 'omnidrop-express',
-    version: '1.0.0',
-    buildId: 'omnidrop-prod-mjs',
-    timestamp: new Date().toISOString(),
-    routes: {
-      health: true,
-      info: true,
-      download: true,
-      speedtest: true,
-      devStatus: true,
+export interface WorkerAppOptions {
+  env?: NodeJS.ProcessEnv;
+  ytdlpBinPath?: string;
+  maxConcurrentInfo?: number;
+  maxConcurrentDownloads?: number;
+  enableEmbeddedGatewayRoutes?: boolean;
+  allowPrivateWorkers?: boolean;
+  stateDir?: string;
+}
+
+export function createWorkerApp(options: WorkerAppOptions = {}) {
+  const env = options.env || process.env;
+  const app = express();
+  app.set('trust proxy', 1);
+
+  const APP_API_KEY = (env.APP_API_KEY || '').trim();
+  const LOCAL_YTDLP = path.resolve(ROOT_DIR, 'bin/yt-dlp');
+  const YTDLP_BIN = options.ytdlpBinPath || resolveYtdlpBin([LOCAL_YTDLP, '/tmp/yt-dlp']);
+  const maxConcurrentInfo =
+    options.maxConcurrentInfo ??
+    Math.max(1, parseInt(env.MAX_CONCURRENT_INFO || '4', 10) || 4);
+  const maxConcurrentDownloads =
+    options.maxConcurrentDownloads ??
+    Math.max(1, parseInt(env.MAX_CONCURRENT_DOWNLOADS || '2', 10) || 2);
+
+  let activeInfoJobs = 0;
+  let activeDownloadJobs = 0;
+  const activeChildren = new Set<ChildProcess>();
+
+  const ytdlpReady = YTDLP_BIN === 'yt-dlp' ? true : isExecutableFile(YTDLP_BIN);
+  const ffmpegReady = env.NODE_ENV === 'test' ? true : checkBinaryAvailable('ffmpeg');
+
+  // Optional embedded Gateway management routes in dev preview mode (never starts scheduler during tests unless requested)
+  const useEmbeddedGateway =
+    options.enableEmbeddedGatewayRoutes ?? env.GATEWAY_EMBEDDED !== 'false';
+  const gwStore = useEmbeddedGateway
+    ? createGatewayStore({
+        env,
+        stateDir: options.stateDir,
+        allowPrivateWorkers: options.allowPrivateWorkers,
+      })
+    : null;
+  const gwHealth = gwStore ? createGatewayHealthManager(gwStore) : null;
+
+  const devAuth = createDevAuthController({
+    env,
+    stateDir: options.stateDir,
+    ytdlpBinPath: YTDLP_BIN,
+    diagnosticsProvider: {
+      getStats: () => ({
+        activeInfoJobs,
+        maxConcurrentInfo,
+        activeDownloadJobs,
+        maxConcurrentDownloads,
+        ffmpegReady,
+      }),
     },
-    devAuth: {
-      mounted: true,
-      routes: ['/api/dev', '/dev'],
-      configured: true,
-      authRequired: false,
-      apiKeyProtected: Boolean(APP_API_KEY),
-    },
+    gateway:
+      gwStore && gwHealth
+        ? {
+            store: gwStore,
+            health: gwHealth,
+          }
+        : undefined,
   });
-  const elapsedMs = Number(process.hrtime.bigint() - startNs) / 1_000_000;
-  console.log(`[OmniDrop Health] ${req.method} ${req.path} -> ${res.statusCode} (${elapsedMs.toFixed(1)}ms)`);
-};
-app.get('/health', handleHealth);
-app.get('/api/health', handleHealth);
 
-// Speed test endpoints (for primary/backup server diagnostics)
-const handleSpeedtest = async (req: Request, res: Response) => {
-  const { default: cryptoMod } = await import('node:crypto');
-  const rawSize = parseInt(String(req.query?.size || '2000000'), 10);
-  const size = Number.isFinite(rawSize) && rawSize > 0 ? Math.min(rawSize, 5_000_000) : 2_000_000;
-  res.setHeader('Content-Type', 'application/octet-stream');
-  res.setHeader('Content-Length', String(size));
-  res.setHeader('Content-Encoding', 'identity');
-  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-  res.send(cryptoMod.randomBytes(size));
-};
-app.get('/speedtest', verifyApiKey, handleSpeedtest);
-app.get('/api/speedtest', verifyApiKey, handleSpeedtest);
+  // Mount Developer routes BEFORE general CORS so trusted-origin & x-api-key checks run cleanly
+  app.use('/api/dev', express.json({ limit: '64kb' }), devAuth.router);
+  app.use('/dev', express.json({ limit: '64kb' }), devAuth.router);
 
-// Video Information endpoint
-const handleInfo = async (req: Request, res: Response) => {
-  try {
-    const url = validateUrl(req.body?.url);
+  app.use(cors());
+  app.use(express.json({ limit: '64kb' }));
 
-    // Spawn yt-dlp with JSON dump
+  function verifyApiKey(req: Request, res: Response, next: NextFunction) {
+    if (APP_API_KEY) {
+      const providedRaw = req.headers['x-api-key'];
+      const key = typeof providedRaw === 'string' ? providedRaw.trim() : '';
+      if (!key || !timingSafeMatch(key, APP_API_KEY)) {
+        return res.status(401).json({ error: 'Invalid or missing API key (x-api-key header required)' });
+      }
+    }
+    next();
+  }
+
+  // Fast /health endpoint (never blocked on subprocesses or disk I/O)
+  const handleHealth = (req: Request, res: Response) => {
+    const startNs = process.hrtime.bigint();
+    res.json({
+      status: 'ok',
+      service: 'omnidrop-worker',
+      role: 'worker',
+      version: '2.0.0',
+      buildId: 'omnidrop-worker-hardened',
+      timestamp: new Date().toISOString(),
+      capacity: {
+        activeInfoJobs,
+        maxConcurrentInfo,
+        activeDownloadJobs,
+        maxConcurrentDownloads,
+        availableDownloadSlots: Math.max(0, maxConcurrentDownloads - activeDownloadJobs),
+      },
+      routes: {
+        health: true,
+        info: true,
+        download: true,
+        speedtest: true,
+        devStatus: true,
+      },
+      devAuth: {
+        mounted: true,
+        routes: ['/api/dev', '/dev'],
+        configured: devAuth.validation.ready,
+        authRequired: true,
+        apiKeyProtected: Boolean(APP_API_KEY),
+      },
+    });
+    const elapsedMs = Number(process.hrtime.bigint() - startNs) / 1_000_000;
+    if (env.NODE_ENV !== 'test') {
+      console.log(`[OmniDrop Health] ${req.method} ${req.path} -> ${res.statusCode} (${elapsedMs.toFixed(1)}ms)`);
+    }
+  };
+  app.get('/health', handleHealth);
+  app.get('/api/health', handleHealth);
+
+  // Speed test endpoint
+  const handleSpeedtest = async (req: Request, res: Response) => {
+    const rawSize = parseInt(String(req.query?.size || '2000000'), 10);
+    const size = Number.isFinite(rawSize) && rawSize > 0 ? Math.min(rawSize, 5_000_000) : 2_000_000;
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Content-Length', String(size));
+    res.setHeader('Content-Encoding', 'identity');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.send(crypto.randomBytes(size));
+  };
+  app.get('/speedtest', verifyApiKey, handleSpeedtest);
+  app.get('/api/speedtest', verifyApiKey, handleSpeedtest);
+
+  // Video Information endpoint with concurrency guard & disconnect cleanup
+  const handleInfo = async (req: Request, res: Response) => {
+    let url: string;
+    try {
+      url = validateUrl(req.body?.url);
+    } catch (err: any) {
+      return res.status(err.status || 400).json({ error: err.message || 'Invalid video URL.' });
+    }
+
+    if (activeInfoJobs >= maxConcurrentInfo) {
+      res.setHeader('Retry-After', '3');
+      return res.status(503).json({
+        error: 'Worker metadata queue is busy. Retrying shortly...',
+        code: 'WORKER_BUSY',
+      });
+    }
+
+    activeInfoJobs += 1;
+    let released = false;
+    const releaseSlot = () => {
+      if (!released) {
+        released = true;
+        activeInfoJobs = Math.max(0, activeInfoJobs - 1);
+      }
+    };
+
     const args = [
       '--dump-single-json',
       '--skip-download',
@@ -164,14 +309,32 @@ const handleInfo = async (req: Request, res: Response) => {
       url,
     ];
 
-    const child = spawn(YTDLP_BIN, args, { timeout: 30000 });
+    const child = spawn(YTDLP_BIN, args, { timeout: 30_000 });
+    activeChildren.add(child);
+
     let stdout = '';
     let stderr = '';
+    let settled = false;
+
+    const onClientClose = () => {
+      if (!settled && !res.writableFinished) {
+        settled = true;
+        terminateChildProcess(child);
+        releaseSlot();
+      }
+    };
+    res.once('close', onClientClose);
 
     child.stdout.on('data', (d) => { stdout += d.toString(); });
     child.stderr.on('data', (d) => { stderr += d.toString(); });
 
     child.on('close', (code) => {
+      activeChildren.delete(child);
+      res.off('close', onClientClose);
+      releaseSlot();
+      if (settled || res.headersSent) return;
+      settled = true;
+
       if (code !== 0) {
         const lowerErr = stderr.toLowerCase();
         if (lowerErr.includes('private') || lowerErr.includes('login required')) {
@@ -189,13 +352,9 @@ const handleInfo = async (req: Request, res: Response) => {
         const detectedHeights = new Set<number>();
         let estFilesize = info.filesize || info.filesize_approx || 0;
         for (const f of formats) {
-          if (typeof f.height === 'number') {
-            detectedHeights.add(f.height);
-          }
+          if (typeof f.height === 'number') detectedHeights.add(f.height);
           const fsVal = f.filesize || f.filesize_approx || 0;
-          if (fsVal > estFilesize) {
-            estFilesize = fsVal;
-          }
+          if (fsVal > estFilesize) estFilesize = fsVal;
         }
 
         const qualities: string[] = [];
@@ -204,7 +363,6 @@ const handleInfo = async (req: Request, res: Response) => {
             qualities.push(`${h}p`);
           }
         }
-
         if (qualities.length === 0) {
           qualities.push('best');
         } else if (!qualities.includes('best')) {
@@ -235,30 +393,52 @@ const handleInfo = async (req: Request, res: Response) => {
     });
 
     child.on('error', (err: NodeJS.ErrnoException) => {
+      activeChildren.delete(child);
+      res.off('close', onClientClose);
+      releaseSlot();
+      if (settled || res.headersSent) return;
+      settled = true;
       console.error(`[OmniDrop Extractor] /info spawn failed (code=${err?.code || 'UNKNOWN'})`);
       return res.status(500).json({ error: 'Failed to spawn video extractor service.' });
     });
-  } catch (err: any) {
-    return res.status(err.status || 500).json({ error: err.message || 'Error processing video URL.' });
-  }
-};
-app.post('/info', verifyApiKey, handleInfo);
-app.post('/api/info', verifyApiKey, handleInfo);
+  };
+  app.post('/info', verifyApiKey, handleInfo);
+  app.post('/api/info', verifyApiKey, handleInfo);
 
-// Video Download endpoint
-const handleDownload = async (req: Request, res: Response) => {
-  let tempFilePath = '';
-  try {
-    const url = validateUrl(req.body?.url);
+  // Video Download endpoint with concurrency cap, streaming output & full temp cleanup
+  const handleDownload = async (req: Request, res: Response) => {
+    let url: string;
+    try {
+      url = validateUrl(req.body?.url);
+    } catch (err: any) {
+      return res.status(err.status || 400).json({ error: err.message || 'Invalid video URL.' });
+    }
+
+    if (activeDownloadJobs >= maxConcurrentDownloads) {
+      res.setHeader('Retry-After', '5');
+      return res.status(503).json({
+        error: 'Worker download capacity is full. Please retry shortly.',
+        code: 'WORKER_BUSY',
+      });
+    }
+
+    activeDownloadJobs += 1;
+    let released = false;
+    const releaseSlot = () => {
+      if (!released) {
+        released = true;
+        activeDownloadJobs = Math.max(0, activeDownloadJobs - 1);
+      }
+    };
+
     const quality = (req.body?.quality || 'best').toString().toLowerCase().trim();
-
-    const uniqueId = Math.random().toString(36).substring(2, 10);
+    const uniqueId = `${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
     const tempDir = os.tmpdir();
-    const tempPrefix = path.join(tempDir, `omnidrop_${uniqueId}`);
+    const prefixName = `omnidrop_${uniqueId}`;
+    const tempPrefix = path.join(tempDir, prefixName);
 
     let formatSpec = 'bv*+ba/b';
     let isAudio = false;
-
     if (quality === 'audio') {
       formatSpec = 'ba/b';
       isAudio = true;
@@ -278,28 +458,55 @@ const handleDownload = async (req: Request, res: Response) => {
       '--socket-timeout', '30',
       '--output', `${tempPrefix}.%(ext)s`,
     ];
-
     if (isAudio) {
       args.push('--extract-audio', '--audio-format', 'mp3', '--audio-quality', '192K');
     } else {
       args.push('--merge-output-format', 'mp4');
     }
-
     args.push(url);
 
-    const child = spawn(YTDLP_BIN, args, { timeout: 150000 });
+    const child = spawn(YTDLP_BIN, args, { timeout: 150_000 });
+    activeChildren.add(child);
+    let settled = false;
     let stderr = '';
+    let clientDisconnected = false;
+
+    const cleanupAll = () => cleanupTempFilesWithPrefix(tempDir, prefixName);
+
+    const onClientCloseBeforeStream = () => {
+      if (!res.writableFinished && !settled) {
+        clientDisconnected = true;
+        settled = true;
+        terminateChildProcess(child);
+        cleanupAll();
+        releaseSlot();
+      }
+    };
+    res.once('close', onClientCloseBeforeStream);
 
     child.stderr.on('data', (d) => { stderr += d.toString(); });
 
     child.on('close', (code) => {
+      activeChildren.delete(child);
+      res.off('close', onClientCloseBeforeStream);
+
+      if (clientDisconnected || settled || res.headersSent) {
+        cleanupAll();
+        releaseSlot();
+        return;
+      }
+      settled = true;
+
       if (code !== 0) {
-        return res.status(400).json({
+        cleanupAll();
+        releaseSlot();
+        const lower = stderr.toLowerCase();
+        const statusCode = lower.includes('404') || lower.includes('not found') ? 404 : 400;
+        return res.status(statusCode).json({
           error: 'Download failed. The media may be protected, restricted, or unavailable.',
         });
       }
 
-      // Locate the downloaded file
       const expectedExts = isAudio ? ['.mp3', '.m4a'] : ['.mp4', '.mkv', '.webm'];
       let foundPath = '';
       for (const ext of expectedExts) {
@@ -309,21 +516,20 @@ const handleDownload = async (req: Request, res: Response) => {
           break;
         }
       }
-
       if (!foundPath) {
-        // Search directory for prefix
-        const files = fs.readdirSync(tempDir);
-        const match = files.find((f) => f.startsWith(`omnidrop_${uniqueId}`));
-        if (match) {
-          foundPath = path.join(tempDir, match);
-        }
+        try {
+          const files = fs.readdirSync(tempDir);
+          const match = files.find((f) => f.startsWith(prefixName));
+          if (match) foundPath = path.join(tempDir, match);
+        } catch {}
       }
 
       if (!foundPath || !fs.existsSync(foundPath)) {
+        cleanupAll();
+        releaseSlot();
         return res.status(500).json({ error: 'Downloaded file could not be finalized.' });
       }
 
-      tempFilePath = foundPath;
       const stat = fs.statSync(foundPath);
       const ext = path.extname(foundPath) || (isAudio ? '.mp3' : '.mp4');
       const filename = `OmniDrop_${uniqueId}${ext}`;
@@ -334,44 +540,69 @@ const handleDownload = async (req: Request, res: Response) => {
       res.setHeader('Content-Length', stat.size);
 
       const fileStream = fs.createReadStream(foundPath);
-      fileStream.pipe(res);
-
-      const cleanup = () => {
-        try {
-          if (tempFilePath && fs.existsSync(tempFilePath)) {
-            fs.unlinkSync(tempFilePath);
-          }
-        } catch {
-          // Ignored
-        }
+      const finishStreamCleanup = () => {
+        cleanupAll();
+        releaseSlot();
       };
 
-      fileStream.on('end', cleanup);
-      fileStream.on('close', cleanup);
-      res.on('finish', cleanup);
-      res.on('error', cleanup);
+      fileStream.on('error', () => {
+        finishStreamCleanup();
+        if (!res.writableEnded) res.destroy();
+      });
+      res.once('close', () => {
+        fileStream.destroy();
+        finishStreamCleanup();
+      });
+      res.once('finish', finishStreamCleanup);
+      fileStream.pipe(res);
     });
 
     child.on('error', (err: NodeJS.ErrnoException) => {
+      activeChildren.delete(child);
+      res.off('close', onClientCloseBeforeStream);
+      cleanupAll();
+      releaseSlot();
+      if (settled || res.headersSent) return;
+      settled = true;
       console.error(`[OmniDrop Extractor] /download spawn failed (code=${err?.code || 'UNKNOWN'})`);
       return res.status(500).json({ error: 'Failed to execute video download processor.' });
     });
-  } catch (err: any) {
-    if (tempFilePath && fs.existsSync(tempFilePath)) {
-      try { fs.unlinkSync(tempFilePath); } catch {}
-    }
-    return res.status(err.status || 500).json({ error: err.message || 'Error executing download request.' });
-  }
-};
-app.post('/download', verifyApiKey, handleDownload);
-app.post('/api/download', verifyApiKey, handleDownload);
+  };
+  app.post('/download', verifyApiKey, handleDownload);
+  app.post('/api/download', verifyApiKey, handleDownload);
+
+  return {
+    app,
+    devAuth,
+    ytdlpReady,
+    ffmpegReady,
+    shutdownChildren: () => {
+      for (const c of activeChildren) terminateChildProcess(c);
+      gwHealth?.stopScheduler();
+    },
+    getStats: () => ({ activeInfoJobs, activeDownloadJobs, maxConcurrentInfo, maxConcurrentDownloads }),
+  };
+}
 
 async function startServer() {
+  const PORT = parseInt(process.env.PORT || '3000', 10);
+  const removedOrphans = sweepOrphanedTempFiles();
+  const orphanInterval = setInterval(() => sweepOrphanedTempFiles(), 10 * 60 * 1000);
+  orphanInterval.unref?.();
+
+  const worker = createWorkerApp();
+  const { app } = worker;
   const httpServer = http.createServer(app);
+  httpServer.requestTimeout = 300_000;
+  httpServer.headersTimeout = 30_000;
+  httpServer.keepAliveTimeout = 65_000;
+
+  console.log(
+    `[OmniDrop Startup] Initializing server (pid=${process.pid}, env=${process.env.NODE_ENV || 'development'}, port=${PORT}, ytdlpReady=${worker.ytdlpReady}, ffmpegReady=${worker.ffmpegReady}, sweptOrphans=${removedOrphans})`
+  );
 
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
-    const isHmrDisabled = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
@@ -387,7 +618,7 @@ async function startServer() {
       app.use(express.static(distPath));
     }
     app.get('*', (req, res) => {
-      if (req.path.startsWith('/api/')) {
+      if (req.path.startsWith('/api/') || req.path.startsWith('/dev/')) {
         return res.status(404).json({ error: 'Not found' });
       }
       if (fs.existsSync(indexPath)) {
@@ -401,17 +632,37 @@ async function startServer() {
     console.error(
       `[OmniDrop Startup] HTTP bind failed on 0.0.0.0:${PORT} (code=${err.code || 'UNKNOWN'}): ${err.message}`
     );
+    clearInterval(orphanInterval);
+    worker.shutdownChildren();
     process.exit(1);
   });
 
+  const handleSignal = (signal: string) => {
+    console.log(`[OmniDrop Shutdown] Received ${signal}, closing server...`);
+    clearInterval(orphanInterval);
+    worker.shutdownChildren();
+    httpServer.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 5_000).unref();
+  };
+  process.on('SIGTERM', () => handleSignal('SIGTERM'));
+  process.on('SIGINT', () => handleSignal('SIGINT'));
+
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(
-      `[OmniDrop] Express server listening on 0.0.0.0:${PORT} | routes=/health,/api/health,/info,/download,/speedtest,/api/dev/status | apiKeyProtected=${Boolean(APP_API_KEY)}`
+      `[OmniDrop] Express worker listening on 0.0.0.0:${PORT} | routes=/health,/api/health,/info,/download,/speedtest,/api/dev/status`
     );
   });
 }
 
-startServer().catch((err) => {
-  console.error('[OmniDrop Startup] Failed to start server:', err instanceof Error ? err.message : String(err));
-  process.exit(1);
-});
+const isEntrypoint =
+  typeof process !== 'undefined' &&
+  Array.isArray(process.argv) &&
+  process.argv[1] &&
+  (process.argv[1].endsWith('server.ts') || process.argv[1].endsWith('server.mjs'));
+
+if (isEntrypoint) {
+  startServer().catch((err) => {
+    console.error('[OmniDrop Startup] Failed to start server:', err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  });
+}

@@ -1,18 +1,25 @@
 services:
+  # Public 4-Node Streaming API Gateway + Developer Control Center
   - type: web
-    name: omnidrop-api
+    name: omnidrop-gateway
     runtime: docker
     plan: starter
     dockerfilePath: ./Dockerfile
     dockerContext: .
     healthCheckPath: /health
     disk:
-      name: omnidrop-dev-auth
+      name: omnidrop-gateway-state
       mountPath: /var/data
       sizeGB: 1
     envVars:
       - key: NODE_ENV
         value: production
+      - key: OMNIDROP_ROLE
+        value: gateway
+      - key: GATEWAY_STATE_DIR
+        value: /var/data/omnidrop-gateway
+      - key: DEV_AUTH_STATE_DIR
+        value: /var/data/omnidrop-dev-auth
       - key: DEV_OWNER_EMAIL
         value: fatormajohn999@gmail.com
       - key: DEV_OWNER_PASSWORD_HASH
@@ -21,5 +28,43 @@ services:
         sync: false
       - key: DEV_SESSION_SECRET
         sync: false
-      - key: DEV_AUTH_STATE_DIR
-        value: /var/data/omnidrop-dev-auth
+      - key: GATEWAY_CONFIG_KEY
+        sync: false
+      - key: APP_API_KEY
+        sync: false
+      - key: GATEWAY_SERVER_1_URL
+        sync: false
+      - key: GATEWAY_SERVER_1_KEY
+        sync: false
+      - key: GATEWAY_SERVER_2_URL
+        sync: false
+      - key: GATEWAY_SERVER_2_KEY
+        sync: false
+      - key: GATEWAY_SERVER_3_URL
+        sync: false
+      - key: GATEWAY_SERVER_3_KEY
+        sync: false
+      - key: GATEWAY_SERVER_4_URL
+        sync: false
+      - key: GATEWAY_SERVER_4_KEY
+        sync: false
+
+  # Worker Service Template (deploy up to 4 independent instances as Server 1..4)
+  - type: web
+    name: omnidrop-worker-1
+    runtime: docker
+    plan: starter
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: OMNIDROP_ROLE
+        value: worker
+      - key: MAX_CONCURRENT_INFO
+        value: "4"
+      - key: MAX_CONCURRENT_DOWNLOADS
+        value: "2"
+      - key: APP_API_KEY
+        sync: false

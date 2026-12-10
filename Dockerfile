@@ -12,7 +12,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-# Install dependencies and build both Vite client & bundled Express server (dist-server/server.mjs)
+# Install dependencies and build Vite client, Express worker, and 4-node Gateway
 COPY package.json ./
 RUN npm install --no-audit --no-fund
 
@@ -20,7 +20,8 @@ COPY . .
 RUN if [ -f bin/yt-dlp ]; then chmod +x bin/yt-dlp; fi && npm run build
 
 ENV NODE_ENV=production
-ENV PORT=8000
-EXPOSE 8000
+ENV PORT=10000
+ENV OMNIDROP_ROLE=worker
+EXPOSE 10000
 
-CMD ["npm", "start"]
+CMD ["sh", "-c", "if [ \"$OMNIDROP_ROLE\" = \"gateway\" ]; then npm run start:gateway; else npm start; fi"]

@@ -69,7 +69,17 @@ jobs:
           cat > "$PKG_DIR/MainActivity.java" <<'JAVA'
           package com.omnidrop.app;
 
+          import android.graphics.Color;
+          import android.os.Build;
           import android.os.Bundle;
+          import android.view.View;
+          import android.view.Window;
+          import android.view.WindowManager;
+          import androidx.core.graphics.Insets;
+          import androidx.core.view.ViewCompat;
+          import androidx.core.view.WindowCompat;
+          import androidx.core.view.WindowInsetsCompat;
+          import androidx.core.view.WindowInsetsControllerCompat;
           import com.getcapacitor.BridgeActivity;
           import com.omnidrop.app.plugin.VideoDownloaderPlugin;
           import java.io.File;
@@ -84,6 +94,67 @@ jobs:
                   installCrashLogger();
                   registerPlugin(VideoDownloaderPlugin.class);
                   super.onCreate(savedInstanceState);
+                  applyDarkSystemBars();
+                  installSystemBarInsets();
+              }
+
+              @Override
+              public void onResume() {
+                  super.onResume();
+                  applyDarkSystemBars();
+              }
+
+              @Override
+              public void onWindowFocusChanged(boolean hasFocus) {
+                  super.onWindowFocusChanged(hasFocus);
+                  if (hasFocus) {
+                      applyDarkSystemBars();
+                  }
+              }
+
+              @SuppressWarnings("deprecation")
+              private void applyDarkSystemBars() {
+                  Window window = getWindow();
+                  if (window == null) return;
+                  View decorView = window.getDecorView();
+                  decorView.setBackgroundColor(Color.BLACK);
+                  window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+                  window.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS);
+                  window.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION);
+
+                  // Keep system bars cleanly separated when <= API 34; on API 35+ insets listener handles padding cleanly
+                  WindowCompat.setDecorFitsSystemWindows(window, Build.VERSION.SDK_INT < 35);
+                  window.setStatusBarColor(Color.BLACK);
+                  window.setNavigationBarColor(Color.BLACK);
+
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                      window.setStatusBarContrastEnforced(false);
+                      window.setNavigationBarContrastEnforced(false);
+                  }
+
+                  WindowInsetsControllerCompat controller = WindowCompat.getInsetsController(window, decorView);
+                  if (controller != null) {
+                      controller.setAppearanceLightStatusBars(false);
+                      controller.setAppearanceLightNavigationBars(false);
+                  }
+
+                  if (this.bridge != null && this.bridge.getWebView() != null) {
+                      this.bridge.getWebView().setBackgroundColor(Color.BLACK);
+                  }
+              }
+
+              private void installSystemBarInsets() {
+                  View rootContent = findViewById(android.R.id.content);
+                  if (rootContent == null) return;
+                  rootContent.setBackgroundColor(Color.BLACK);
+                  ViewCompat.setOnApplyWindowInsetsListener(rootContent, (view, windowInsets) -> {
+                      Insets bars = windowInsets.getInsets(
+                          WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout()
+                      );
+                      view.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+                      return WindowInsetsCompat.CONSUMED;
+                  });
+                  ViewCompat.requestApplyInsets(rootContent);
               }
 
               // Saves the stack trace of any crash (including the player) to files/last_crash.txt
@@ -158,6 +229,116 @@ jobs:
               s = s.replace("</application>", comps + "    </application>", 1)
           open(p, "w").write(s)
 
+          # ---- Dark System Bar Theme & Colors (prevent light status-bar strip) ----
+          res = "android/app/src/main/res"
+          for d in ("values", "values-v27", "values-v29", "values-v35", "layout", "xml", "drawable"):
+              os.makedirs(res + "/" + d, exist_ok=True)
+
+          open(res + "/values/colors.xml", "w").write("""<?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="colorPrimary">#000000</color>
+              <color name="colorPrimaryDark">#000000</color>
+              <color name="colorAccent">#FF5722</color>
+              <color name="omnidrop_black">#000000</color>
+              <color name="ic_launcher_background">#000000</color>
+          </resources>
+          """)
+
+          open(res + "/values/styles.xml", "w").write("""<?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme" parent="Theme.AppCompat.NoActionBar">
+                  <item name="colorPrimary">@color/colorPrimary</item>
+                  <item name="colorPrimaryDark">@color/colorPrimaryDark</item>
+                  <item name="colorAccent">@color/colorAccent</item>
+                  <item name="android:windowBackground">@color/omnidrop_black</item>
+                  <item name="android:colorBackground">@color/omnidrop_black</item>
+                  <item name="android:statusBarColor">@color/omnidrop_black</item>
+                  <item name="android:navigationBarColor">@color/omnidrop_black</item>
+                  <item name="android:windowLightStatusBar">false</item>
+              </style>
+
+              <style name="AppTheme.NoActionBar" parent="Theme.AppCompat.NoActionBar">
+                  <item name="windowActionBar">false</item>
+                  <item name="windowNoTitle">true</item>
+                  <item name="android:windowBackground">@color/omnidrop_black</item>
+                  <item name="android:colorBackground">@color/omnidrop_black</item>
+                  <item name="android:statusBarColor">@color/omnidrop_black</item>
+                  <item name="android:navigationBarColor">@color/omnidrop_black</item>
+                  <item name="android:windowLightStatusBar">false</item>
+              </style>
+
+              <style name="AppTheme.NoActionBarLaunch" parent="Theme.SplashScreen">
+                  <item name="android:background">@color/omnidrop_black</item>
+                  <item name="android:windowBackground">@color/omnidrop_black</item>
+                  <item name="android:statusBarColor">@color/omnidrop_black</item>
+                  <item name="android:navigationBarColor">@color/omnidrop_black</item>
+                  <item name="android:windowLightStatusBar">false</item>
+                  <item name="postSplashScreenTheme">@style/AppTheme.NoActionBar</item>
+              </style>
+          </resources>
+          """)
+
+          open(res + "/values-v27/styles.xml", "w").write("""<?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme" parent="Theme.AppCompat.NoActionBar">
+                  <item name="colorPrimary">@color/colorPrimary</item>
+                  <item name="colorPrimaryDark">@color/colorPrimaryDark</item>
+                  <item name="colorAccent">@color/colorAccent</item>
+                  <item name="android:windowBackground">@color/omnidrop_black</item>
+                  <item name="android:colorBackground">@color/omnidrop_black</item>
+                  <item name="android:statusBarColor">@color/omnidrop_black</item>
+                  <item name="android:navigationBarColor">@color/omnidrop_black</item>
+                  <item name="android:windowLightStatusBar">false</item>
+                  <item name="android:windowLightNavigationBar">false</item>
+              </style>
+
+              <style name="AppTheme.NoActionBar" parent="Theme.AppCompat.NoActionBar">
+                  <item name="windowActionBar">false</item>
+                  <item name="windowNoTitle">true</item>
+                  <item name="android:windowBackground">@color/omnidrop_black</item>
+                  <item name="android:colorBackground">@color/omnidrop_black</item>
+                  <item name="android:statusBarColor">@color/omnidrop_black</item>
+                  <item name="android:navigationBarColor">@color/omnidrop_black</item>
+                  <item name="android:windowLightStatusBar">false</item>
+                  <item name="android:windowLightNavigationBar">false</item>
+              </style>
+          </resources>
+          """)
+
+          open(res + "/values-v29/styles.xml", "w").write("""<?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme.NoActionBar" parent="Theme.AppCompat.NoActionBar">
+                  <item name="windowActionBar">false</item>
+                  <item name="windowNoTitle">true</item>
+                  <item name="android:windowBackground">@color/omnidrop_black</item>
+                  <item name="android:colorBackground">@color/omnidrop_black</item>
+                  <item name="android:statusBarColor">@color/omnidrop_black</item>
+                  <item name="android:navigationBarColor">@color/omnidrop_black</item>
+                  <item name="android:windowLightStatusBar">false</item>
+                  <item name="android:windowLightNavigationBar">false</item>
+                  <item name="android:enforceStatusBarContrast">false</item>
+                  <item name="android:enforceNavigationBarContrast">false</item>
+              </style>
+          </resources>
+          """)
+
+          open(res + "/values-v35/styles.xml", "w").write("""<?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme.NoActionBar" parent="Theme.AppCompat.NoActionBar">
+                  <item name="windowActionBar">false</item>
+                  <item name="windowNoTitle">true</item>
+                  <item name="android:windowBackground">@color/omnidrop_black</item>
+                  <item name="android:colorBackground">@color/omnidrop_black</item>
+                  <item name="android:statusBarColor">@color/omnidrop_black</item>
+                  <item name="android:navigationBarColor">@color/omnidrop_black</item>
+                  <item name="android:windowLightStatusBar">false</item>
+                  <item name="android:windowLightNavigationBar">false</item>
+                  <item name="android:enforceStatusBarContrast">false</item>
+                  <item name="android:enforceNavigationBarContrast">false</item>
+              </style>
+          </resources>
+          """)
+
           # ---- Kotlin support in Gradle ----
           p = "android/build.gradle"
           s = open(p).read()
@@ -181,9 +362,6 @@ jobs:
           s = re.sub(r'versionName\s+"[^"]*"', 'versionName "1.0.' + run_no + '"', s, count=1)
           open(p, "w").write(s)
           # ---- Home-screen widget resources ----
-          res = "android/app/src/main/res"
-          for d in ("layout", "xml", "drawable"):
-              os.makedirs(res + "/" + d, exist_ok=True)
           open(res + "/drawable/omnidrop_widget_bg.xml", "w").write("""<?xml version="1.0" encoding="utf-8"?>
           <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
               <solid android:color="#F20B0E14" />
@@ -244,7 +422,7 @@ jobs:
               <files-path name="omnidrop_files" path="." />
           </paths>
           """)
-          print("Patched manifest, file_paths.xml and gradle, version 1.0." + run_no)
+          print("Patched manifest, dark system bars, file_paths.xml and gradle, version 1.0." + run_no)
           PY
 
       - name: Generate Custom App Icon

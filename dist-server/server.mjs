@@ -1,45 +1,382 @@
 // server.ts
 import "dotenv/config";
 import express2 from "express";
-import http from "http";
+import http2 from "node:http";
+import crypto3 from "node:crypto";
 import cors from "cors";
-import path2 from "path";
-import { fileURLToPath } from "url";
-import { spawn } from "child_process";
-import fs2 from "fs";
-import os from "os";
+import path3 from "node:path";
+import { fileURLToPath } from "node:url";
+import { spawn, spawnSync } from "node:child_process";
+import fs3 from "node:fs";
+import os from "node:os";
 
 // server/devAuth.ts
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import express from "express";
+import QRCode from "qrcode";
+
+// server/gateway/types.ts
+var WORKER_SLOTS = [1, 2, 3, 4];
+function slotToWorkerId(slot) {
+  return `server-${slot}`;
+}
+function isValidWorkerId(id) {
+  return id === "server-1" || id === "server-2" || id === "server-3" || id === "server-4";
+}
+
+// server/devAuth.ts
+var SESSION_COOKIE_NAME = "omnidrop_dev_session";
+var SESSION_TTL_MS = 24 * 60 * 60 * 1e3;
+var CHALLENGE_TTL_MS = 10 * 60 * 1e3;
+var RATE_LIMIT_WINDOW_MS = 15 * 60 * 1e3;
+var RATE_LIMIT_MAX_ATTEMPTS = 5;
+var BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 function validateDevAuthConfig(env = process.env, explicitStateDir) {
-  const rawStateDir = (explicitStateDir || env.DEV_AUTH_STATE_DIR || env.DEV_STATE_DIR || "").trim();
+  const rawStateDir = (explicitStateDir || env.DEV_AUTH_STATE_DIR || env.DEV_STATE_DIR || env.GATEWAY_STATE_DIR || "").trim();
   const hasCustomStateDir = Boolean(rawStateDir);
   const stateDir = rawStateDir ? path.resolve(rawStateDir) : path.resolve(process.cwd(), ".omnidrop-dev-state");
+  const ownerEmailConfigured = Boolean((env.DEV_OWNER_EMAIL || "").trim());
+  const passwordConfigured = Boolean((env.DEV_OWNER_PASSWORD_HASH || "").trim());
+  const sessionSecretConfigured = Boolean((env.DEV_SESSION_SECRET || "").trim());
+  const totpKeyConfigured = Boolean((env.DEV_TOTP_ENCRYPTION_KEY || "").trim());
+  const errors = [];
+  if (passwordConfigured && !(env.DEV_OWNER_PASSWORD_HASH || "").trim().startsWith("scrypt$")) {
+    errors.push("DEV_OWNER_PASSWORD_HASH must be a valid scrypt hash");
+  }
   return {
-    ready: true,
-    errors: [],
+    ready: errors.length === 0,
+    errors,
     apiKeyProtected: Boolean((env.APP_API_KEY || "").trim()),
     stateDir,
-    hasCustomStateDir
+    hasCustomStateDir,
+    ownerEmailConfigured,
+    passwordConfigured,
+    sessionSecretConfigured,
+    totpKeyConfigured
   };
 }
-function timingSafeKeyMatch(provided, expected) {
-  const providedBuf = Buffer.from(provided, "utf8");
-  const expectedBuf = Buffer.from(expected, "utf8");
-  if (providedBuf.length !== expectedBuf.length) return false;
-  return crypto.timingSafeEqual(providedBuf, expectedBuf);
+function timingSafeEqualStr(a, b) {
+  const aBuf = Buffer.from(a, "utf8");
+  const bBuf = Buffer.from(b, "utf8");
+  if (aBuf.length !== bBuf.length) return false;
+  return crypto.timingSafeEqual(aBuf, bBuf);
+}
+function hashPasswordScrypt(password) {
+  const salt = crypto.randomBytes(16);
+  const derived = crypto.scryptSync(password, salt, 64, { N: 16384, r: 8, p: 1 });
+  return `scrypt$${salt.toString("hex")}$${derived.toString("hex")}`;
+}
+function verifyPasswordScrypt(password, encodedHash) {
+  const clean = (encodedHash || "").trim();
+  const parts = clean.split("$");
+  if (parts.length !== 3 || parts[0] !== "scrypt") return false;
+  try {
+    const salt = Buffer.from(parts[1], "hex");
+    const expected = Buffer.from(parts[2], "hex");
+    if (salt.length < 8 || expected.length !== 64) return false;
+    const derived = crypto.scryptSync(password, salt, 64, { N: 16384, r: 8, p: 1 });
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+function encodeBase32(bytes) {
+  let bits = 0;
+  let value = 0;
+  let output = "";
+  for (const byte of bytes) {
+    value = value << 8 | byte;
+    bits += 8;
+    while (bits >= 5) {
+      output += BASE32_ALPHABET[value >>> bits - 5 & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) {
+    output += BASE32_ALPHABET[value << 5 - bits & 31];
+  }
+  return output;
+}
+function decodeBase32(input) {
+  const clean = input.toUpperCase().replace(/[^A-Z2-7]/g, "");
+  let bits = 0;
+  let value = 0;
+  const out = [];
+  for (const ch of clean) {
+    const idx = BASE32_ALPHABET.indexOf(ch);
+    if (idx === -1) continue;
+    value = value << 5 | idx;
+    bits += 5;
+    if (bits >= 8) {
+      out.push(value >>> bits - 8 & 255);
+      bits -= 8;
+    }
+  }
+  return Buffer.from(out);
+}
+function generateTotpCodeForStep(base32Secret, step) {
+  const key = decodeBase32(base32Secret);
+  const counter = Buffer.alloc(8);
+  counter.writeBigUInt64BE(BigInt(step));
+  const hmac = crypto.createHmac("sha1", key).update(counter).digest();
+  const offset = hmac[hmac.length - 1] & 15;
+  const binary = (hmac[offset] & 127) << 24 | (hmac[offset + 1] & 255) << 16 | (hmac[offset + 2] & 255) << 8 | hmac[offset + 3] & 255;
+  return String(binary % 1e6).padStart(6, "0");
+}
+function verifyTotpCode(base32Secret, codeInput, nowMs, lastAcceptedStep) {
+  const cleanCode = codeInput.replace(/\s+/g, "");
+  if (!/^\d{6}$/.test(cleanCode)) {
+    return { valid: false, matchedStep: null };
+  }
+  const currentStep = Math.floor(nowMs / 1e3 / 30);
+  for (const delta of [-1, 0, 1]) {
+    const step = currentStep + delta;
+    if (lastAcceptedStep !== null && step <= lastAcceptedStep) {
+      continue;
+    }
+    const candidate = generateTotpCodeForStep(base32Secret, step);
+    if (timingSafeEqualStr(cleanCode, candidate)) {
+      return { valid: true, matchedStep: step };
+    }
+  }
+  return { valid: false, matchedStep: null };
+}
+function deriveEncryptionKey(raw) {
+  const clean = raw.trim();
+  if (/^[0-9a-fA-F]{64}$/.test(clean)) {
+    return Buffer.from(clean, "hex");
+  }
+  return crypto.createHash("sha256").update(`omnidrop-totp:${clean}`, "utf8").digest();
+}
+function encryptText(plaintext, key) {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+  const enc = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `v1:${iv.toString("base64")}:${tag.toString("base64")}:${enc.toString("base64")}`;
+}
+function decryptText(payload, key) {
+  if (!payload || !payload.startsWith("v1:")) return "";
+  const parts = payload.split(":");
+  if (parts.length !== 4) return "";
+  try {
+    const iv = Buffer.from(parts[1], "base64");
+    const tag = Buffer.from(parts[2], "base64");
+    const enc = Buffer.from(parts[3], "base64");
+    const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(enc), decipher.final()]).toString("utf8");
+  } catch {
+    return "";
+  }
+}
+function normalizeRecoveryCode(raw) {
+  return raw.toUpperCase().replace(/[^A-Z0-9]/g, "");
+}
+function hashRecoveryCode(normalizedCode, salt) {
+  return crypto.scryptSync(normalizedCode, salt, 32, { N: 16384, r: 8, p: 1 }).toString("hex");
+}
+function createRecoveryCodeBatch() {
+  const plaintextCodes = [];
+  const records = [];
+  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  for (let i = 0; i < 10; i++) {
+    let raw = "";
+    const rnd = crypto.randomBytes(12);
+    for (let j = 0; j < 12; j++) {
+      raw += alphabet[rnd[j] % alphabet.length];
+    }
+    const formatted = `${raw.slice(0, 4)}-${raw.slice(4, 8)}-${raw.slice(8, 12)}`;
+    const salt = crypto.randomBytes(8).toString("hex");
+    const hash = hashRecoveryCode(raw, salt);
+    plaintextCodes.push(formatted);
+    records.push({
+      id: crypto.randomBytes(6).toString("hex"),
+      salt,
+      hash,
+      usedAt: null
+    });
+  }
+  return { plaintextCodes, records };
+}
+function parseCookies(header) {
+  if (!header) return {};
+  const map = {};
+  for (const part of header.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (k) {
+      try {
+        map[k] = decodeURIComponent(v);
+      } catch {
+        map[k] = v;
+      }
+    }
+  }
+  return map;
+}
+function maskIpHint(req) {
+  const raw = (req.ip || req.socket?.remoteAddress || "").replace(/^::ffff:/, "");
+  if (!raw) return "unknown";
+  if (raw.includes(".")) {
+    const segs = raw.split(".");
+    return segs.length === 4 ? `${segs[0]}.${segs[1]}.*.*` : "ipv4";
+  }
+  return raw.slice(0, 8) + "::*";
 }
 function createDevAuthController(options = {}) {
   const env = options.env || process.env;
+  const nowFn = options.nowFn || (() => Date.now());
   const validation = validateDevAuthConfig(env, options.stateDir);
+  const sessionSecret = (env.DEV_SESSION_SECRET || "").trim() || crypto.randomBytes(32).toString("hex");
+  const totpEncKeyRaw = (env.DEV_TOTP_ENCRYPTION_KEY || "").trim() || (env.DEV_SESSION_SECRET || "").trim() || sessionSecret;
+  const totpKey = deriveEncryptionKey(totpEncKeyRaw);
+  const stateFilePath = path.resolve(validation.stateDir, "dev-auth-state.json");
+  function createEmptyState() {
+    return {
+      version: 2,
+      claimedOwnerEmail: null,
+      claimedPasswordHash: null,
+      encryptedTotpSecret: null,
+      pendingEncryptedTotpSecret: null,
+      totpEnrolledAt: null,
+      lastAcceptedTotpStep: null,
+      recoveryCodes: [],
+      sessions: []
+    };
+  }
+  let state = createEmptyState();
+  function loadState() {
+    try {
+      if (fs.existsSync(stateFilePath)) {
+        const raw = fs.readFileSync(stateFilePath, "utf8");
+        const parsed = JSON.parse(raw);
+        state = {
+          ...createEmptyState(),
+          ...parsed,
+          recoveryCodes: Array.isArray(parsed.recoveryCodes) ? parsed.recoveryCodes : [],
+          sessions: Array.isArray(parsed.sessions) ? parsed.sessions : []
+        };
+      }
+    } catch {
+      state = createEmptyState();
+    }
+    const envTotp = (env.DEV_TOTP_SECRET_ENCRYPTED || "").trim();
+    if (!state.encryptedTotpSecret && envTotp) {
+      const dec = decryptText(envTotp, totpKey);
+      if (dec) {
+        state.encryptedTotpSecret = envTotp;
+        state.totpEnrolledAt = state.totpEnrolledAt || nowFn();
+      }
+    }
+  }
+  function saveState() {
+    try {
+      const now = nowFn();
+      state.sessions = state.sessions.filter((s) => s.expiresAt > now - 36e5).slice(0, 50);
+      fs.mkdirSync(validation.stateDir, { recursive: true });
+      const tmp = `${stateFilePath}.${process.pid}.${now}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(state, null, 2), { mode: 384 });
+      fs.renameSync(tmp, stateFilePath);
+    } catch (err) {
+      console.warn(
+        `[OmniDrop DevAuth] Warning: failed to persist auth state (${err instanceof Error ? err.message : "write error"}).`
+      );
+    }
+  }
+  loadState();
   function getConfiguredApiKey() {
     return (env.APP_API_KEY || "").trim();
   }
   function getPersistenceMode() {
     return validation.hasCustomStateDir ? "persistent_disk" : "ephemeral";
+  }
+  function getEffectiveOwnerCredentials() {
+    const envHash = (env.DEV_OWNER_PASSWORD_HASH || "").trim();
+    const envEmail = (env.DEV_OWNER_EMAIL || "").trim().toLowerCase();
+    if (envHash) {
+      return {
+        email: envEmail || state.claimedOwnerEmail || "fatormajohn999@gmail.com",
+        passwordHash: envHash,
+        source: "env"
+      };
+    }
+    if (state.claimedOwnerEmail && state.claimedPasswordHash) {
+      return {
+        email: state.claimedOwnerEmail,
+        passwordHash: state.claimedPasswordHash,
+        source: "claimed"
+      };
+    }
+    return {
+      email: envEmail || null,
+      passwordHash: null,
+      source: "unconfigured"
+    };
+  }
+  function isEnrolled() {
+    if (!state.encryptedTotpSecret) return false;
+    return Boolean(decryptText(state.encryptedTotpSecret, totpKey));
+  }
+  function signPayload(payload) {
+    const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+    const sig = crypto.createHmac("sha256", sessionSecret).update(encoded).digest("base64url");
+    return `${encoded}.${sig}`;
+  }
+  function verifySignedToken(token, expectedTypes) {
+    const clean = (token || "").trim();
+    const dotIdx = clean.indexOf(".");
+    if (dotIdx <= 0) return null;
+    const encoded = clean.slice(0, dotIdx);
+    const sig = clean.slice(dotIdx + 1);
+    const expectedSig = crypto.createHmac("sha256", sessionSecret).update(encoded).digest("base64url");
+    if (!timingSafeEqualStr(sig, expectedSig)) return null;
+    try {
+      const payload = JSON.parse(
+        Buffer.from(encoded, "base64url").toString("utf8")
+      );
+      if (!expectedTypes.includes(payload.typ)) return null;
+      if (typeof payload.exp !== "number" || nowFn() > payload.exp) return null;
+      if (!payload.sid || !payload.email) return null;
+      return payload;
+    } catch {
+      return null;
+    }
+  }
+  const attemptBuckets = /* @__PURE__ */ new Map();
+  function getRateLimitKey(req, bucket, extra) {
+    const ip = (req.ip || req.socket?.remoteAddress || "unknown").trim();
+    return `${bucket}:${ip}:${extra || ""}`;
+  }
+  function checkRateLimit(key) {
+    const now = nowFn();
+    const entry = attemptBuckets.get(key);
+    if (!entry || now >= entry.resetAt) {
+      return { allowed: true, retryAfterSec: 0 };
+    }
+    if (entry.count >= RATE_LIMIT_MAX_ATTEMPTS) {
+      return {
+        allowed: false,
+        retryAfterSec: Math.max(1, Math.ceil((entry.resetAt - now) / 1e3))
+      };
+    }
+    return { allowed: true, retryAfterSec: 0 };
+  }
+  function recordFailedAttempt(key) {
+    const now = nowFn();
+    const entry = attemptBuckets.get(key);
+    if (!entry || now >= entry.resetAt) {
+      attemptBuckets.set(key, { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS });
+    } else {
+      entry.count += 1;
+    }
+  }
+  function clearFailedAttempts(key) {
+    attemptBuckets.delete(key);
   }
   function isTrustedOrigin(originHeader, req) {
     if (!originHeader) return true;
@@ -106,12 +443,104 @@ function createDevAuthController(options = {}) {
     if (configuredKey) {
       const providedRaw = req.headers["x-api-key"];
       const providedKey = typeof providedRaw === "string" ? providedRaw.trim() : "";
-      if (!providedKey || !timingSafeKeyMatch(providedKey, configuredKey)) {
+      if (!providedKey || !timingSafeEqualStr(providedKey, configuredKey)) {
         return res.status(401).json({
           error: "Invalid or missing API key (x-api-key header required)"
         });
       }
     }
+    next();
+  }
+  function requireCsrfOnMutation(req, res, next) {
+    if (req.method === "GET" || req.method === "HEAD" || req.method === "OPTIONS") {
+      return next();
+    }
+    const authHeader = (req.headers.authorization || "").trim();
+    if (authHeader.startsWith("Bearer ")) {
+      return next();
+    }
+    const origin = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
+    const xRequested = typeof req.headers["x-requested-with"] === "string" ? req.headers["x-requested-with"].trim() : "";
+    if (origin && isTrustedOrigin(origin, req)) {
+      return next();
+    }
+    if (xRequested) {
+      return next();
+    }
+    const cookies = parseCookies(req.headers.cookie);
+    if (cookies[SESSION_COOKIE_NAME]) {
+      return res.status(403).json({ error: "CSRF check failed for cookie-authenticated mutation." });
+    }
+    return next();
+  }
+  function extractTokenFromRequest(req) {
+    const authHeader = typeof req.headers.authorization === "string" ? req.headers.authorization.trim() : "";
+    if (authHeader.toLowerCase().startsWith("bearer ")) {
+      const token = authHeader.slice(7).trim();
+      if (token) return { token, source: "bearer" };
+    }
+    const cookies = parseCookies(req.headers.cookie);
+    if (cookies[SESSION_COOKIE_NAME]) {
+      return { token: cookies[SESSION_COOKIE_NAME], source: "cookie" };
+    }
+    return { token: "", source: "none" };
+  }
+  function resolveActiveSession(req) {
+    const { token } = extractTokenFromRequest(req);
+    if (!token) return null;
+    const payload = verifySignedToken(token, ["session"]);
+    if (!payload) return null;
+    const now = nowFn();
+    const record = state.sessions.find((s) => s.id === payload.sid);
+    if (!record || record.revokedAt !== null || now > record.expiresAt) {
+      return null;
+    }
+    record.lastUsedAt = now;
+    return { payload, record };
+  }
+  function issueFullSession(req, res, email) {
+    const now = nowFn();
+    const sid = crypto.randomBytes(16).toString("hex");
+    const expiresAt = now + SESSION_TTL_MS;
+    const record = {
+      id: sid,
+      email,
+      createdAt: now,
+      expiresAt,
+      lastUsedAt: now,
+      userAgent: String(req.headers["user-agent"] || "Unknown").slice(0, 120),
+      ipHint: maskIpHint(req),
+      revokedAt: null
+    };
+    state.sessions.unshift(record);
+    saveState();
+    const sessionToken = signPayload({
+      typ: "session",
+      sid,
+      email,
+      iat: now,
+      exp: expiresAt
+    });
+    const isHttps = req.secure || String(req.headers["x-forwarded-proto"] || "").toLowerCase().includes("https");
+    res.cookie(SESSION_COOKIE_NAME, sessionToken, {
+      httpOnly: true,
+      secure: isHttps,
+      sameSite: isHttps ? "none" : "lax",
+      partitioned: isHttps ? true : void 0,
+      maxAge: SESSION_TTL_MS,
+      path: "/"
+    });
+    return { sessionToken, session: record };
+  }
+  function requireOwnerSession(req, res, next) {
+    const active = resolveActiveSession(req);
+    if (!active) {
+      return res.status(401).json({
+        error: "Developer owner authentication required.",
+        code: "AUTH_REQUIRED"
+      });
+    }
+    req.devSession = active.record;
     next();
   }
   const router = express.Router();
@@ -122,29 +551,440 @@ function createDevAuthController(options = {}) {
     next();
   });
   router.use(requireApiKey);
-  router.get("/status", (_req, res) => {
+  router.use(requireCsrfOnMutation);
+  router.get("/status", (req, res) => {
+    const creds = getEffectiveOwnerCredentials();
+    const active = resolveActiveSession(req);
+    const activeCount = state.sessions.filter((s) => s.revokedAt === null && s.expiresAt > nowFn()).length;
     return res.json({
-      ready: true,
-      authRequired: false,
+      ready: validation.ready,
+      authRequired: true,
+      needsInitialSetup: creds.source === "unconfigured",
+      enrolled: isEnrolled(),
+      authenticated: Boolean(active),
+      activeSessionsCount: activeCount,
       apiKeyProtectionEnabled: Boolean(getConfiguredApiKey()),
-      persistenceMode: getPersistenceMode()
+      persistenceMode: getPersistenceMode(),
+      gatewayEnabled: Boolean(options.gateway)
     });
   });
-  router.get("/diagnostics", (_req, res) => {
+  router.post("/claim", (req, res) => {
+    if ((env.DEV_OWNER_PASSWORD_HASH || "").trim()) {
+      return res.status(409).json({
+        error: "Owner credentials are already locked by server configuration."
+      });
+    }
+    if (state.claimedPasswordHash) {
+      return res.status(409).json({
+        error: "Owner account has already been claimed on this server."
+      });
+    }
+    const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+    const password = typeof req.body?.password === "string" ? req.body.password : "";
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({ error: "Valid owner email is required." });
+    }
+    const configuredEmail = (env.DEV_OWNER_EMAIL || "").trim().toLowerCase();
+    if (configuredEmail && !timingSafeEqualStr(email, configuredEmail)) {
+      return res.status(403).json({ error: "Email does not match configured owner email." });
+    }
+    if (password.length < 10) {
+      return res.status(400).json({ error: "Password must be at least 10 characters." });
+    }
+    state.claimedOwnerEmail = email;
+    state.claimedPasswordHash = hashPasswordScrypt(password);
+    saveState();
+    const now = nowFn();
+    const challengeToken = signPayload({
+      typ: "pre_enroll",
+      sid: crypto.randomBytes(12).toString("hex"),
+      email,
+      iat: now,
+      exp: now + CHALLENGE_TTL_MS
+    });
+    return res.json({
+      claimed: true,
+      nextStep: "totp_enroll",
+      challengeToken
+    });
+  });
+  router.post("/login", (req, res) => {
+    const emailInput = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+    const passwordInput = typeof req.body?.password === "string" ? req.body.password : "";
+    const rateKey = getRateLimitKey(req, "login", emailInput);
+    const limit = checkRateLimit(rateKey);
+    if (!limit.allowed) {
+      res.setHeader("Retry-After", String(limit.retryAfterSec));
+      return res.status(429).json({
+        error: `Too many login attempts. Retry in ${limit.retryAfterSec}s.`
+      });
+    }
+    const creds = getEffectiveOwnerCredentials();
+    if (!creds.email || !creds.passwordHash) {
+      return res.status(503).json({
+        error: "Owner credentials are not configured yet. Complete initial setup first.",
+        needsInitialSetup: true
+      });
+    }
+    const emailMatch = timingSafeEqualStr(emailInput, creds.email);
+    const passMatch = verifyPasswordScrypt(passwordInput, creds.passwordHash);
+    if (!emailMatch || !passMatch) {
+      recordFailedAttempt(rateKey);
+      return res.status(401).json({ error: "Invalid owner email or password." });
+    }
+    clearFailedAttempts(rateKey);
+    const now = nowFn();
+    const enrolled = isEnrolled();
+    const challengeToken = signPayload({
+      typ: enrolled ? "pending_totp" : "pre_enroll",
+      sid: crypto.randomBytes(12).toString("hex"),
+      email: creds.email,
+      iat: now,
+      exp: now + CHALLENGE_TTL_MS
+    });
+    return res.json({
+      nextStep: enrolled ? "totp_verify" : "totp_enroll",
+      enrolled,
+      challengeToken,
+      expiresAt: now + CHALLENGE_TTL_MS
+    });
+  });
+  router.post("/totp/enroll", async (req, res) => {
+    if (isEnrolled()) {
+      return res.status(409).json({
+        error: "TOTP authenticator is already enrolled for this owner account."
+      });
+    }
+    const challengeToken = typeof req.body?.challengeToken === "string" ? req.body.challengeToken.trim() : "";
+    const challenge = verifySignedToken(challengeToken, ["pre_enroll"]);
+    if (!challenge) {
+      return res.status(401).json({ error: "Valid pre-enrollment login challenge is required." });
+    }
+    const code = typeof req.body?.code === "string" ? req.body.code.trim() : "";
+    if (!code) {
+      let secretBase32 = state.pendingEncryptedTotpSecret ? decryptText(state.pendingEncryptedTotpSecret, totpKey) : "";
+      if (!secretBase32) {
+        secretBase32 = encodeBase32(crypto.randomBytes(20));
+        state.pendingEncryptedTotpSecret = encryptText(secretBase32, totpKey);
+        saveState();
+      }
+      const otpauthUrl = `otpauth://totp/${encodeURIComponent("OmniDrop")}:${encodeURIComponent(
+        challenge.email
+      )}?secret=${secretBase32}&issuer=${encodeURIComponent("OmniDrop")}&algorithm=SHA1&digits=6&period=30`;
+      const qrCodeDataUrl = await QRCode.toDataURL(otpauthUrl, {
+        width: 220,
+        margin: 1,
+        color: { dark: "#000000", light: "#FFFFFF" }
+      });
+      return res.json({
+        pending: true,
+        qrCodeDataUrl,
+        manualEntryKey: secretBase32
+      });
+    }
+    const rateKey = getRateLimitKey(req, "totp_enroll", challenge.email);
+    const limit = checkRateLimit(rateKey);
+    if (!limit.allowed) {
+      res.setHeader("Retry-After", String(limit.retryAfterSec));
+      return res.status(429).json({
+        error: `Too many TOTP attempts. Retry in ${limit.retryAfterSec}s.`
+      });
+    }
+    const pendingSecret = state.pendingEncryptedTotpSecret ? decryptText(state.pendingEncryptedTotpSecret, totpKey) : "";
+    if (!pendingSecret) {
+      return res.status(400).json({ error: "Request QR enrollment setup first." });
+    }
+    const check = verifyTotpCode(pendingSecret, code, nowFn(), null);
+    if (!check.valid) {
+      recordFailedAttempt(rateKey);
+      return res.status(401).json({ error: "Invalid 6-digit authenticator code." });
+    }
+    clearFailedAttempts(rateKey);
+    const { plaintextCodes, records } = createRecoveryCodeBatch();
+    state.encryptedTotpSecret = state.pendingEncryptedTotpSecret;
+    state.pendingEncryptedTotpSecret = null;
+    state.totpEnrolledAt = nowFn();
+    state.lastAcceptedTotpStep = check.matchedStep;
+    state.recoveryCodes = records;
+    saveState();
+    const { sessionToken, session } = issueFullSession(req, res, challenge.email);
+    return res.json({
+      authenticated: true,
+      enrolled: true,
+      sessionToken,
+      sessionId: session.id,
+      expiresAt: session.expiresAt,
+      recoveryCodes: plaintextCodes
+    });
+  });
+  router.post("/totp/verify", (req, res) => {
+    const challengeToken = typeof req.body?.challengeToken === "string" ? req.body.challengeToken.trim() : "";
+    const challenge = verifySignedToken(challengeToken, ["pending_totp"]);
+    if (!challenge) {
+      return res.status(401).json({ error: "Session verification challenge expired or invalid." });
+    }
+    const rateKey = getRateLimitKey(req, "totp_verify", challenge.email);
+    const limit = checkRateLimit(rateKey);
+    if (!limit.allowed) {
+      res.setHeader("Retry-After", String(limit.retryAfterSec));
+      return res.status(429).json({
+        error: `Too many verification attempts. Retry in ${limit.retryAfterSec}s.`
+      });
+    }
+    const secretBase32 = state.encryptedTotpSecret ? decryptText(state.encryptedTotpSecret, totpKey) : "";
+    if (!secretBase32) {
+      return res.status(400).json({ error: "TOTP authenticator is not enrolled." });
+    }
+    const code = typeof req.body?.code === "string" ? req.body.code.trim() : "";
+    const check = verifyTotpCode(secretBase32, code, nowFn(), state.lastAcceptedTotpStep);
+    if (!check.valid) {
+      recordFailedAttempt(rateKey);
+      return res.status(401).json({ error: "Invalid or already-used 6-digit TOTP code." });
+    }
+    clearFailedAttempts(rateKey);
+    state.lastAcceptedTotpStep = check.matchedStep;
+    saveState();
+    const { sessionToken, session } = issueFullSession(req, res, challenge.email);
+    return res.json({
+      authenticated: true,
+      sessionToken,
+      sessionId: session.id,
+      expiresAt: session.expiresAt
+    });
+  });
+  router.post("/recovery", (req, res) => {
+    const challengeToken = typeof req.body?.challengeToken === "string" ? req.body.challengeToken.trim() : "";
+    const challenge = verifySignedToken(challengeToken, ["pending_totp"]);
+    if (!challenge) {
+      return res.status(401).json({ error: "Login challenge expired or invalid." });
+    }
+    const rateKey = getRateLimitKey(req, "recovery", challenge.email);
+    const limit = checkRateLimit(rateKey);
+    if (!limit.allowed) {
+      res.setHeader("Retry-After", String(limit.retryAfterSec));
+      return res.status(429).json({
+        error: `Too many recovery attempts. Retry in ${limit.retryAfterSec}s.`
+      });
+    }
+    const normalized = normalizeRecoveryCode(
+      typeof req.body?.recoveryCode === "string" ? req.body.recoveryCode : ""
+    );
+    if (!normalized) {
+      return res.status(400).json({ error: "Recovery code is required." });
+    }
+    const matched = state.recoveryCodes.find((rec) => {
+      if (rec.usedAt !== null) return false;
+      const computed = hashRecoveryCode(normalized, rec.salt);
+      return timingSafeEqualStr(computed, rec.hash);
+    });
+    if (!matched) {
+      recordFailedAttempt(rateKey);
+      return res.status(401).json({ error: "Invalid or already used recovery code." });
+    }
+    clearFailedAttempts(rateKey);
+    matched.usedAt = nowFn();
+    saveState();
+    const remainingCodes = state.recoveryCodes.filter((r) => r.usedAt === null).length;
+    const { sessionToken, session } = issueFullSession(req, res, challenge.email);
+    return res.json({
+      authenticated: true,
+      sessionToken,
+      sessionId: session.id,
+      expiresAt: session.expiresAt,
+      remainingRecoveryCodes: remainingCodes
+    });
+  });
+  const handleCheckSession = (req, res) => {
+    const active = resolveActiveSession(req);
+    if (!active) {
+      return res.status(401).json({ authenticated: false, error: "Not authenticated" });
+    }
+    const now = nowFn();
+    const activeSessionsCount = state.sessions.filter(
+      (s) => s.revokedAt === null && s.expiresAt > now
+    ).length;
+    const remainingRecoveryCodes = state.recoveryCodes.filter((r) => r.usedAt === null).length;
+    return res.json({
+      authenticated: true,
+      enrolled: isEnrolled(),
+      session: {
+        id: active.record.id,
+        email: active.record.email,
+        createdAt: active.record.createdAt,
+        expiresAt: active.record.expiresAt,
+        lastUsedAt: active.record.lastUsedAt
+      },
+      activeSessionsCount,
+      remainingRecoveryCodes,
+      persistenceMode: getPersistenceMode()
+    });
+  };
+  router.get("/session", handleCheckSession);
+  router.get("/verify", handleCheckSession);
+  router.post("/logout", requireOwnerSession, (req, res) => {
+    const devSession = req.devSession;
+    if (devSession) {
+      devSession.revokedAt = nowFn();
+      saveState();
+    }
+    res.clearCookie(SESSION_COOKIE_NAME, { path: "/" });
+    return res.json({ authenticated: false, loggedOut: true });
+  });
+  router.get("/sessions", requireOwnerSession, (req, res) => {
+    const now = nowFn();
+    const current = req.devSession;
+    const sessions = state.sessions.filter((s) => s.revokedAt === null && s.expiresAt > now).map((s) => ({
+      id: s.id,
+      createdAt: s.createdAt,
+      expiresAt: s.expiresAt,
+      lastUsedAt: s.lastUsedAt,
+      userAgent: s.userAgent,
+      ipHint: s.ipHint,
+      isCurrent: current ? s.id === current.id : false
+    }));
+    return res.json({ sessions });
+  });
+  router.post("/sessions/revoke", requireOwnerSession, (req, res) => {
+    const sessionId = typeof req.body?.sessionId === "string" ? req.body.sessionId.trim() : "";
+    if (!sessionId) {
+      return res.status(400).json({ error: "sessionId is required" });
+    }
+    const target = state.sessions.find((s) => s.id === sessionId);
+    if (!target) {
+      return res.status(404).json({ error: "Session not found" });
+    }
+    target.revokedAt = nowFn();
+    saveState();
+    return res.json({ revoked: true, sessionId });
+  });
+  router.post("/sessions/revoke-all", requireOwnerSession, (req, res) => {
+    const current = req.devSession;
+    const keepCurrent = Boolean(req.body?.keepCurrent);
+    const now = nowFn();
+    let count = 0;
+    for (const s of state.sessions) {
+      if (keepCurrent && current && s.id === current.id) continue;
+      if (s.revokedAt === null) {
+        s.revokedAt = now;
+        count += 1;
+      }
+    }
+    saveState();
+    if (!keepCurrent) {
+      res.clearCookie(SESSION_COOKIE_NAME, { path: "/" });
+    }
+    return res.json({ revokedCount: count });
+  });
+  router.post("/recovery-codes/regenerate", requireOwnerSession, (req, res) => {
+    const code = typeof req.body?.code === "string" ? req.body.code.trim() : "";
+    const secretBase32 = state.encryptedTotpSecret ? decryptText(state.encryptedTotpSecret, totpKey) : "";
+    if (!secretBase32) {
+      return res.status(400).json({ error: "TOTP is not enrolled." });
+    }
+    const check = verifyTotpCode(secretBase32, code, nowFn(), state.lastAcceptedTotpStep);
+    if (!check.valid) {
+      return res.status(401).json({ error: "Valid 6-digit TOTP code required to regenerate recovery codes." });
+    }
+    const { plaintextCodes, records } = createRecoveryCodeBatch();
+    state.lastAcceptedTotpStep = check.matchedStep;
+    state.recoveryCodes = records;
+    saveState();
+    return res.json({ recoveryCodes: plaintextCodes });
+  });
+  router.get("/diagnostics", requireOwnerSession, (_req, res) => {
     const ytdlpConfigured = options.ytdlpBinPath ? options.ytdlpBinPath === "yt-dlp" || fs.existsSync(options.ytdlpBinPath) : false;
+    const providerStats = options.diagnosticsProvider?.getStats?.() || {};
     return res.json({
       ok: true,
-      authRequired: false,
+      authRequired: true,
       server: {
         nodeVersion: process.version,
         platform: process.platform,
         uptimeSeconds: Math.floor(process.uptime()),
         environment: env.NODE_ENV || "development",
+        memoryRssMb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
         ytdlpReady: ytdlpConfigured,
-        apiKeyProtectionEnabled: Boolean(getConfiguredApiKey())
-      }
+        apiKeyProtectionEnabled: Boolean(getConfiguredApiKey()),
+        gatewayEnabled: Boolean(options.gateway),
+        ...providerStats
+      },
+      gateway: options.gateway ? {
+        summary: options.gateway.store.getGatewaySummary(),
+        servers: options.gateway.store.getPublicServers(),
+        settings: options.gateway.store.getPublicSettings()
+      } : void 0
     });
   });
+  if (options.gateway) {
+    const gw = options.gateway;
+    router.get("/gateway/overview", requireOwnerSession, (_req, res) => {
+      return res.json({
+        summary: gw.store.getGatewaySummary(),
+        servers: gw.store.getPublicServers(),
+        settings: gw.store.getPublicSettings(),
+        persistence: {
+          mode: gw.store.meta.hasPersistentDisk ? "persistent_disk" : "ephemeral",
+          writable: gw.store.meta.persistenceWritable
+        }
+      });
+    });
+    router.get("/gateway/servers", requireOwnerSession, (_req, res) => {
+      return res.json({
+        summary: gw.store.getGatewaySummary(),
+        servers: gw.store.getPublicServers()
+      });
+    });
+    router.post("/gateway/servers/check-all", requireOwnerSession, async (_req, res) => {
+      const servers = await gw.health.checkAllServers();
+      return res.json({
+        servers,
+        summary: gw.store.getGatewaySummary()
+      });
+    });
+    router.post("/gateway/servers/:id/check", requireOwnerSession, async (req, res) => {
+      const id = String(req.params.id || "").trim();
+      if (!isValidWorkerId(id)) {
+        return res.status(404).json({ error: "Unknown worker node id" });
+      }
+      const server = await gw.health.checkServer(id);
+      return res.json({
+        server,
+        summary: gw.store.getGatewaySummary()
+      });
+    });
+    router.post("/gateway/servers/:id", requireOwnerSession, (req, res) => {
+      const id = String(req.params.id || "").trim();
+      if (!isValidWorkerId(id)) {
+        return res.status(404).json({ error: "Unknown worker node id" });
+      }
+      try {
+        const updated = gw.store.updateServer(id, {
+          name: typeof req.body?.name === "string" ? req.body.name : void 0,
+          url: typeof req.body?.url === "string" ? req.body.url : void 0,
+          apiKey: typeof req.body?.apiKey === "string" ? req.body.apiKey : void 0,
+          clearApiKey: Boolean(req.body?.clearApiKey),
+          enabled: typeof req.body?.enabled === "boolean" ? req.body.enabled : void 0,
+          priority: typeof req.body?.priority === "number" ? req.body.priority : void 0
+        });
+        return res.json({
+          server: updated,
+          summary: gw.store.getGatewaySummary()
+        });
+      } catch (err) {
+        return res.status(400).json({
+          error: err instanceof Error ? err.message : "Invalid server configuration"
+        });
+      }
+    });
+    router.post("/gateway/settings", requireOwnerSession, (req, res) => {
+      const nextSettings = gw.store.updateSettings(req.body || {});
+      gw.onSettingsUpdated?.();
+      return res.json({
+        settings: nextSettings,
+        summary: gw.store.getGatewaySummary()
+      });
+    });
+  }
   router.use((_req, res) => {
     return res.status(404).json({ error: "Not found" });
   });
@@ -154,45 +994,763 @@ function createDevAuthController(options = {}) {
   };
 }
 
-// server.ts
-var __filename = fileURLToPath(import.meta.url);
-var __dirname = path2.dirname(__filename);
-var ROOT_DIR = path2.basename(__dirname) === "dist-server" ? path2.resolve(__dirname, "..") : __dirname;
-var app = express2();
-app.set("trust proxy", 1);
-var PORT = parseInt(process.env.PORT || "3000", 10);
-var APP_API_KEY = (process.env.APP_API_KEY || "").trim();
-function isExecutableFile(filePath) {
+// server/gateway/crypto.ts
+import crypto2 from "node:crypto";
+import net from "node:net";
+function deriveGatewayKey(env = process.env) {
+  const gwRaw = (env.GATEWAY_CONFIG_KEY || "").trim();
+  if (gwRaw) {
+    if (/^[0-9a-fA-F]{64}$/.test(gwRaw)) {
+      return { key: Buffer.from(gwRaw, "hex"), source: "GATEWAY_CONFIG_KEY" };
+    }
+    return {
+      key: crypto2.createHash("sha256").update(`omnidrop-gw-cfg:${gwRaw}`, "utf8").digest(),
+      source: "GATEWAY_CONFIG_KEY"
+    };
+  }
+  const totpRaw = (env.DEV_TOTP_ENCRYPTION_KEY || "").trim();
+  if (totpRaw) {
+    return {
+      key: crypto2.createHmac("sha256", totpRaw).update("omnidrop-gateway-worker-key-v1").digest(),
+      source: "DEV_TOTP_ENCRYPTION_KEY"
+    };
+  }
+  const sessionRaw = (env.DEV_SESSION_SECRET || "").trim();
+  if (sessionRaw) {
+    return {
+      key: crypto2.createHmac("sha256", sessionRaw).update("omnidrop-gateway-worker-key-v1").digest(),
+      source: "DEV_SESSION_SECRET"
+    };
+  }
+  return {
+    key: crypto2.randomBytes(32),
+    source: "ephemeral"
+  };
+}
+function encryptGatewaySecret(plaintext, key) {
+  const clean = plaintext.trim();
+  if (!clean) return "";
+  const iv = crypto2.randomBytes(12);
+  const cipher = crypto2.createCipheriv("aes-256-gcm", key, iv);
+  const encrypted = Buffer.concat([cipher.update(clean, "utf8"), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `v1:${iv.toString("base64")}:${tag.toString("base64")}:${encrypted.toString("base64")}`;
+}
+function decryptGatewaySecret(payload, key) {
+  if (!payload || !payload.startsWith("v1:")) return "";
+  const parts = payload.split(":");
+  if (parts.length !== 4) return "";
   try {
-    fs2.accessSync(filePath, fs2.constants.X_OK);
-    return true;
+    const iv = Buffer.from(parts[1], "base64");
+    const tag = Buffer.from(parts[2], "base64");
+    const cipherBytes = Buffer.from(parts[3], "base64");
+    if (iv.length !== 12 || tag.length !== 16) return "";
+    const decipher = crypto2.createDecipheriv("aes-256-gcm", key, iv);
+    decipher.setAuthTag(tag);
+    const decrypted = Buffer.concat([decipher.update(cipherBytes), decipher.final()]);
+    return decrypted.toString("utf8");
   } catch {
-    return false;
+    return "";
   }
 }
-function resolveYtdlpBin(candidates) {
-  for (const candidate of candidates) {
-    if (!fs2.existsSync(candidate)) continue;
-    if (isExecutableFile(candidate)) return candidate;
-    try {
-      fs2.chmodSync(candidate, 493);
-      if (isExecutableFile(candidate)) return candidate;
-    } catch {
+function maskApiKeyHint(plaintext) {
+  const clean = plaintext.trim();
+  if (!clean) return "";
+  if (clean.length <= 4) return "\u2022\u2022\u2022\u2022";
+  return `\u2022\u2022\u2022\u2022${clean.slice(-4)}`;
+}
+function timingSafeMatch(provided, expected) {
+  const a = Buffer.from(provided, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  if (a.length !== b.length) return false;
+  return crypto2.timingSafeEqual(a, b);
+}
+function isPrivateOrLoopbackIPv4(ip) {
+  const parts = ip.split(".").map((p) => Number.parseInt(p, 10));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return true;
+  }
+  const [a, b] = parts;
+  if (a === 127) return true;
+  if (a === 10) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 0) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  return false;
+}
+function isPrivateOrLoopbackIPv6(ip) {
+  const normalized = ip.toLowerCase();
+  if (normalized === "::1" || normalized === "::") return true;
+  if (normalized.startsWith("fc") || normalized.startsWith("fd")) return true;
+  if (normalized.startsWith("fe80:")) return true;
+  if (normalized.startsWith("::ffff:")) {
+    const v4 = normalized.slice(7);
+    if (net.isIPv4(v4)) return isPrivateOrLoopbackIPv4(v4);
+  }
+  return false;
+}
+function normalizeAndValidateWorkerUrl(rawUrl, options = {}) {
+  const trimmed = (rawUrl || "").trim();
+  if (!trimmed) return "";
+  const withScheme = trimmed.startsWith("http://") || trimmed.startsWith("https://") ? trimmed : `https://${trimmed}`;
+  let parsed;
+  try {
+    parsed = new URL(withScheme);
+  } catch {
+    throw new Error("Invalid worker URL format");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("Worker URL must use http:// or https://");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("Worker URL must not contain embedded credentials");
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host) {
+    throw new Error("Worker URL hostname is required");
+  }
+  if (host === "169.254.169.254" || host === "metadata.google.internal") {
+    throw new Error("Worker URL cannot target cloud metadata endpoints");
+  }
+  if (!options.allowPrivateWorkers) {
+    if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) {
+      throw new Error("Worker URL cannot target localhost or local addresses");
+    }
+    const ipVersion = net.isIP(host);
+    if (ipVersion === 4 && isPrivateOrLoopbackIPv4(host)) {
+      throw new Error("Worker URL cannot target private or loopback IPv4 ranges");
+    }
+    if (ipVersion === 6 && isPrivateOrLoopbackIPv6(host)) {
+      throw new Error("Worker URL cannot target private or loopback IPv6 ranges");
     }
   }
-  return "yt-dlp";
+  const cleanPath = parsed.pathname.replace(/\/+$/, "");
+  return `${parsed.origin}${cleanPath}`;
 }
-var LOCAL_YTDLP = path2.resolve(ROOT_DIR, "bin/yt-dlp");
-var YTDLP_BIN = resolveYtdlpBin([LOCAL_YTDLP, "/tmp/yt-dlp"]);
-var devAuth = createDevAuthController({ ytdlpBinPath: YTDLP_BIN });
-var ytdlpReady = YTDLP_BIN === "yt-dlp" || isExecutableFile(YTDLP_BIN);
-console.log(
-  `[OmniDrop Startup] Initializing server (pid=${process.pid}, env=${process.env.NODE_ENV || "development"}, port=${PORT}, ytdlpReady=${ytdlpReady}, apiKeyProtected=${Boolean(APP_API_KEY)}, devRoutes=[/api/dev,/dev]).`
-);
-app.use("/api/dev", express2.json({ limit: "64kb" }), devAuth.router);
-app.use("/dev", express2.json({ limit: "64kb" }), devAuth.router);
-app.use(cors());
-app.use(express2.json());
+
+// server/gateway/store.ts
+import fs2 from "node:fs";
+import path2 from "node:path";
+var DEFAULT_GATEWAY_SETTINGS = {
+  healthCheckIntervalMs: 3e4,
+  connectTimeoutMs: 1e4,
+  responseTimeoutMs: 45e3,
+  failoverEnabled: true,
+  maxRetryAttempts: 4,
+  routingStrategy: "latency",
+  circuitBreakerThreshold: 3,
+  circuitCooldownMs: 3e4
+};
+function createInitialRuntime() {
+  return {
+    healthStatus: "disabled",
+    lastSuccessfulHealthCheck: null,
+    lastCheckedAt: null,
+    lastLatencyMs: null,
+    avgResponseTimeMs: null,
+    requestCount: 0,
+    successCount: 0,
+    errorCount: 0,
+    consecutiveFailures: 0,
+    consecutiveSuccesses: 0,
+    circuitOpenUntil: null,
+    lastErrorCode: null,
+    lastErrorReason: null
+  };
+}
+function sanitizeGatewaySettings(raw, base = DEFAULT_GATEWAY_SETTINGS) {
+  const clamp = (val, fallback, min, max) => {
+    const num = typeof val === "number" ? val : Number(val);
+    if (!Number.isFinite(num)) return fallback;
+    return Math.min(max, Math.max(min, Math.round(num)));
+  };
+  return {
+    healthCheckIntervalMs: clamp(raw?.healthCheckIntervalMs, base.healthCheckIntervalMs, 5e3, 3e5),
+    connectTimeoutMs: clamp(raw?.connectTimeoutMs, base.connectTimeoutMs, 1e3, 6e4),
+    responseTimeoutMs: clamp(raw?.responseTimeoutMs, base.responseTimeoutMs, 3e3, 3e5),
+    failoverEnabled: typeof raw?.failoverEnabled === "boolean" ? raw.failoverEnabled : base.failoverEnabled,
+    maxRetryAttempts: clamp(raw?.maxRetryAttempts, base.maxRetryAttempts, 1, 4),
+    routingStrategy: raw?.routingStrategy === "priority" || raw?.routingStrategy === "latency" ? raw.routingStrategy : base.routingStrategy,
+    circuitBreakerThreshold: clamp(raw?.circuitBreakerThreshold, base.circuitBreakerThreshold, 1, 10),
+    circuitCooldownMs: clamp(raw?.circuitCooldownMs, base.circuitCooldownMs, 5e3, 6e5)
+  };
+}
+function parseBoolEnv(val, fallback) {
+  if (!val) return fallback;
+  const low = val.trim().toLowerCase();
+  if (low === "false" || low === "0" || low === "no" || low === "off") return false;
+  if (low === "true" || low === "1" || low === "yes" || low === "on") return true;
+  return fallback;
+}
+function createGatewayStore(options = {}) {
+  const env = options.env || process.env;
+  const nowFn = options.nowFn || (() => Date.now());
+  const allowPrivateWorkers = options.allowPrivateWorkers ?? (env.GATEWAY_ALLOW_PRIVATE_WORKERS === "true" || env.NODE_ENV === "test");
+  const rawStateDir = (options.stateDir || env.GATEWAY_STATE_DIR || env.DEV_AUTH_STATE_DIR || env.DEV_STATE_DIR || "").trim();
+  const hasPersistentDisk = Boolean(rawStateDir);
+  const stateDir = rawStateDir ? path2.resolve(rawStateDir) : path2.resolve(process.cwd(), ".omnidrop-dev-state");
+  const configFilePath = path2.resolve(stateDir, "gateway-config.json");
+  const keyInfo = deriveGatewayKey(env);
+  let settings = { ...DEFAULT_GATEWAY_SETTINGS };
+  const serversMap = /* @__PURE__ */ new Map();
+  const runtimeMap = /* @__PURE__ */ new Map();
+  const keyCache = /* @__PURE__ */ new Map();
+  let persistenceWritable = false;
+  let lastPersistenceError = null;
+  function makeDefaultNode(slot) {
+    return {
+      slot,
+      id: slotToWorkerId(slot),
+      name: `Server ${slot}`,
+      url: "",
+      encryptedApiKey: "",
+      enabled: true,
+      priority: slot
+    };
+  }
+  function syncRuntimeStatusOnConfigChange(cfg) {
+    const rt = runtimeMap.get(cfg.id) || createInitialRuntime();
+    if (!cfg.enabled || !cfg.url) {
+      rt.healthStatus = "disabled";
+      rt.circuitOpenUntil = null;
+      rt.consecutiveFailures = 0;
+    } else if (rt.healthStatus === "disabled") {
+      rt.healthStatus = "recovering";
+      rt.circuitOpenUntil = null;
+      rt.consecutiveFailures = 0;
+      rt.consecutiveSuccesses = 0;
+    }
+    runtimeMap.set(cfg.id, rt);
+  }
+  function persistConfig() {
+    try {
+      fs2.mkdirSync(stateDir, { recursive: true });
+      const payload = {
+        version: 1,
+        updatedAt: nowFn(),
+        settings,
+        servers: WORKER_SLOTS.map((slot) => serversMap.get(slotToWorkerId(slot)) || makeDefaultNode(slot))
+      };
+      const tmpPath = `${configFilePath}.${process.pid}.${nowFn()}.tmp`;
+      fs2.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), { mode: 384 });
+      fs2.renameSync(tmpPath, configFilePath);
+      persistenceWritable = true;
+      lastPersistenceError = null;
+    } catch (err) {
+      persistenceWritable = false;
+      lastPersistenceError = err instanceof Error ? err.message : "Failed to persist gateway config";
+      console.warn(`[OmniDrop Gateway] Warning: could not persist gateway config (${lastPersistenceError}).`);
+    }
+  }
+  function loadAndBootstrap() {
+    for (const slot of WORKER_SLOTS) {
+      const def = makeDefaultNode(slot);
+      serversMap.set(def.id, def);
+      runtimeMap.set(def.id, createInitialRuntime());
+    }
+    settings = sanitizeGatewaySettings({
+      healthCheckIntervalMs: env.GATEWAY_HEALTH_INTERVAL_MS ? Number(env.GATEWAY_HEALTH_INTERVAL_MS) : void 0,
+      connectTimeoutMs: env.GATEWAY_CONNECT_TIMEOUT_MS ? Number(env.GATEWAY_CONNECT_TIMEOUT_MS) : void 0,
+      responseTimeoutMs: env.GATEWAY_RESPONSE_TIMEOUT_MS ? Number(env.GATEWAY_RESPONSE_TIMEOUT_MS) : void 0,
+      failoverEnabled: env.GATEWAY_FAILOVER_ENABLED ? parseBoolEnv(env.GATEWAY_FAILOVER_ENABLED, true) : void 0,
+      maxRetryAttempts: env.GATEWAY_MAX_RETRY_ATTEMPTS ? Number(env.GATEWAY_MAX_RETRY_ATTEMPTS) : void 0,
+      routingStrategy: env.GATEWAY_ROUTING_STRATEGY === "priority" || env.GATEWAY_ROUTING_STRATEGY === "latency" ? env.GATEWAY_ROUTING_STRATEGY : void 0
+    });
+    let loadedFromDisk = false;
+    if (fs2.existsSync(configFilePath)) {
+      try {
+        const raw = fs2.readFileSync(configFilePath, "utf8");
+        const parsed = JSON.parse(raw);
+        if (parsed.settings) {
+          settings = sanitizeGatewaySettings(parsed.settings, settings);
+        }
+        if (Array.isArray(parsed.servers)) {
+          for (const item of parsed.servers) {
+            if (!item || !isValidWorkerId(String(item.id || ""))) continue;
+            const slotNum = Number(item.slot);
+            if (![1, 2, 3, 4].includes(slotNum)) continue;
+            let safeUrl = "";
+            try {
+              safeUrl = item.url ? normalizeAndValidateWorkerUrl(String(item.url), { allowPrivateWorkers }) : "";
+            } catch {
+              safeUrl = "";
+            }
+            const encKey = typeof item.encryptedApiKey === "string" ? item.encryptedApiKey : "";
+            const decryptedKey = decryptGatewaySecret(encKey, keyInfo.key);
+            const nodeCfg = {
+              slot: slotNum,
+              id: slotToWorkerId(slotNum),
+              name: typeof item.name === "string" && item.name.trim() ? item.name.trim().slice(0, 48) : `Server ${slotNum}`,
+              url: safeUrl,
+              encryptedApiKey: decryptedKey ? encKey : "",
+              enabled: typeof item.enabled === "boolean" ? item.enabled : true,
+              priority: typeof item.priority === "number" && Number.isFinite(item.priority) ? Math.min(10, Math.max(1, Math.round(item.priority))) : slotNum
+            };
+            serversMap.set(nodeCfg.id, nodeCfg);
+            keyCache.set(nodeCfg.id, decryptedKey);
+          }
+          loadedFromDisk = true;
+        }
+      } catch (err) {
+        console.warn(
+          `[OmniDrop Gateway] Warning: ignored corrupt gateway-config.json (${err instanceof Error ? err.message : "parse error"}).`
+        );
+      }
+    }
+    let envApplied = false;
+    for (const slot of WORKER_SLOTS) {
+      const id = slotToWorkerId(slot);
+      const current = serversMap.get(id) || makeDefaultNode(slot);
+      const envUrlRaw = (env[`GATEWAY_SERVER_${slot}_URL`] || "").trim();
+      const envKeyRaw = (env[`GATEWAY_SERVER_${slot}_KEY`] || env[`GATEWAY_SERVER_${slot}_API_KEY`] || "").trim();
+      const envNameRaw = (env[`GATEWAY_SERVER_${slot}_NAME`] || "").trim();
+      const envEnabledRaw = env[`GATEWAY_SERVER_${slot}_ENABLED`];
+      if (!current.url && envUrlRaw) {
+        try {
+          const validUrl = normalizeAndValidateWorkerUrl(envUrlRaw, { allowPrivateWorkers });
+          if (validUrl) {
+            current.url = validUrl;
+            envApplied = true;
+          }
+        } catch (err) {
+          console.warn(`[OmniDrop Gateway] Ignored invalid GATEWAY_SERVER_${slot}_URL: ${err instanceof Error ? err.message : "invalid"}`);
+        }
+      }
+      if (!keyCache.get(id) && envKeyRaw) {
+        current.encryptedApiKey = encryptGatewaySecret(envKeyRaw, keyInfo.key);
+        keyCache.set(id, envKeyRaw);
+        envApplied = true;
+      }
+      if (envNameRaw && current.name === `Server ${slot}`) {
+        current.name = envNameRaw.slice(0, 48);
+        envApplied = true;
+      }
+      if (!loadedFromDisk && envEnabledRaw !== void 0) {
+        current.enabled = parseBoolEnv(envEnabledRaw, true);
+        envApplied = true;
+      }
+      serversMap.set(id, current);
+      syncRuntimeStatusOnConfigChange(current);
+    }
+    if (envApplied || !loadedFromDisk && hasPersistentDisk) {
+      persistConfig();
+    } else {
+      persistenceWritable = fs2.existsSync(configFilePath);
+    }
+  }
+  loadAndBootstrap();
+  function toPublicView(id) {
+    const cfg = serversMap.get(id);
+    const rt = runtimeMap.get(id) || createInitialRuntime();
+    const plainKey = keyCache.get(id) || "";
+    const effectiveStatus = !cfg.enabled || !cfg.url ? "disabled" : rt.healthStatus;
+    return {
+      slot: cfg.slot,
+      id: cfg.id,
+      name: cfg.name,
+      url: cfg.url,
+      hasApiKey: Boolean(plainKey),
+      apiKeyHint: maskApiKeyHint(plainKey),
+      enabled: cfg.enabled,
+      priority: cfg.priority,
+      healthStatus: effectiveStatus,
+      lastSuccessfulHealthCheck: rt.lastSuccessfulHealthCheck,
+      lastCheckedAt: rt.lastCheckedAt,
+      lastLatencyMs: rt.lastLatencyMs,
+      avgResponseTimeMs: rt.avgResponseTimeMs,
+      requestCount: rt.requestCount,
+      successCount: rt.successCount,
+      errorCount: rt.errorCount,
+      consecutiveFailures: rt.consecutiveFailures,
+      circuitOpenUntil: rt.circuitOpenUntil,
+      lastErrorCode: rt.lastErrorCode,
+      lastErrorReason: rt.lastErrorReason
+    };
+  }
+  function getPublicServers() {
+    return WORKER_SLOTS.map((slot) => toPublicView(slotToWorkerId(slot)));
+  }
+  function getPublicSettings() {
+    return { ...settings };
+  }
+  function getInternalServer(id) {
+    const cfg = serversMap.get(id);
+    if (!cfg) return null;
+    const rt = runtimeMap.get(id) || createInitialRuntime();
+    return {
+      ...cfg,
+      ...rt,
+      apiKey: keyCache.get(id) || ""
+    };
+  }
+  function scoreNode(node) {
+    if (settings.routingStrategy === "priority") {
+      return node.priority * 1e4 + (node.avgResponseTimeMs ?? node.lastLatencyMs ?? 1e3);
+    }
+    const latency = node.avgResponseTimeMs ?? node.lastLatencyMs ?? 500;
+    return latency * 100 + node.priority;
+  }
+  function getInternalRankedCandidates() {
+    const now = nowFn();
+    const healthy = [];
+    const recovering = [];
+    const cooledDown = [];
+    for (const slot of WORKER_SLOTS) {
+      const node = getInternalServer(slotToWorkerId(slot));
+      if (!node || !node.enabled || !node.url) continue;
+      if (node.healthStatus === "healthy") {
+        healthy.push(node);
+      } else if (node.healthStatus === "recovering") {
+        recovering.push(node);
+      } else if (node.healthStatus === "unhealthy") {
+        if (node.circuitOpenUntil === null || now >= node.circuitOpenUntil) {
+          cooledDown.push(node);
+        }
+      }
+    }
+    healthy.sort((a, b) => scoreNode(a) - scoreNode(b));
+    recovering.sort((a, b) => scoreNode(a) - scoreNode(b));
+    cooledDown.sort((a, b) => a.priority - b.priority);
+    return [...healthy, ...recovering, ...cooledDown];
+  }
+  function getGatewaySummary() {
+    const views = getPublicServers();
+    const ranked = getInternalRankedCandidates();
+    const configured = views.filter((v) => Boolean(v.url));
+    const enabled = configured.filter((v) => v.enabled);
+    const onlineCount = enabled.filter((v) => v.healthStatus === "healthy").length;
+    const recoveringCount = enabled.filter((v) => v.healthStatus === "recovering").length;
+    const unhealthyCount = enabled.filter((v) => v.healthStatus === "unhealthy").length;
+    const disabledCount = views.filter((v) => !v.enabled || !v.url).length;
+    let overallStatus = "unconfigured";
+    if (configured.length === 0 || enabled.length === 0) {
+      overallStatus = "unconfigured";
+    } else if (onlineCount > 0 && unhealthyCount === 0 && recoveringCount === 0) {
+      overallStatus = "healthy";
+    } else if (onlineCount > 0 || recoveringCount > 0) {
+      overallStatus = "degraded";
+    } else {
+      overallStatus = "offline";
+    }
+    const active = ranked[0] || null;
+    const totalRequests = views.reduce((s, v) => s + v.requestCount, 0);
+    const totalSuccesses = views.reduce((s, v) => s + v.successCount, 0);
+    const totalErrors = views.reduce((s, v) => s + v.errorCount, 0);
+    const latencies = enabled.map((v) => v.avgResponseTimeMs ?? v.lastLatencyMs).filter((x) => typeof x === "number" && Number.isFinite(x));
+    const avgLatencyMs = latencies.length > 0 ? Math.round(latencies.reduce((a, b) => a + b, 0) / latencies.length) : null;
+    return {
+      overallStatus,
+      onlineCount,
+      recoveringCount,
+      unhealthyCount,
+      disabledCount,
+      configuredCount: configured.length,
+      activeServerId: active ? active.id : null,
+      activeServerName: active ? active.name : null,
+      totalRequests,
+      totalSuccesses,
+      totalErrors,
+      avgLatencyMs,
+      lastUpdatedAt: nowFn()
+    };
+  }
+  function updateServer(id, input) {
+    const existing = serversMap.get(id);
+    if (!existing) {
+      throw new Error(`Unknown worker slot: ${id}`);
+    }
+    const next = { ...existing };
+    if (typeof input.name === "string") {
+      const cleanName = input.name.trim().slice(0, 48);
+      if (!cleanName) throw new Error("Server name cannot be empty");
+      next.name = cleanName;
+    }
+    if (typeof input.url === "string") {
+      const normalized = input.url.trim() ? normalizeAndValidateWorkerUrl(input.url, { allowPrivateWorkers }) : "";
+      if (normalized !== next.url) {
+        const rt = createInitialRuntime();
+        runtimeMap.set(id, rt);
+      }
+      next.url = normalized;
+    }
+    if (input.clearApiKey) {
+      next.encryptedApiKey = "";
+      keyCache.set(id, "");
+    } else if (typeof input.apiKey === "string" && input.apiKey.trim()) {
+      const cleanKey = input.apiKey.trim();
+      next.encryptedApiKey = encryptGatewaySecret(cleanKey, keyInfo.key);
+      keyCache.set(id, cleanKey);
+    }
+    if (typeof input.enabled === "boolean") {
+      next.enabled = input.enabled;
+    }
+    if (typeof input.priority === "number" && Number.isFinite(input.priority)) {
+      next.priority = Math.min(10, Math.max(1, Math.round(input.priority)));
+    }
+    serversMap.set(id, next);
+    syncRuntimeStatusOnConfigChange(next);
+    persistConfig();
+    return toPublicView(id);
+  }
+  function updateSettings(input) {
+    settings = sanitizeGatewaySettings(input, settings);
+    persistConfig();
+    return getPublicSettings();
+  }
+  function updateEmaLatency(rt, latencyMs) {
+    const clean = Math.max(1, Math.round(latencyMs));
+    rt.lastLatencyMs = clean;
+    rt.avgResponseTimeMs = rt.avgResponseTimeMs === null ? clean : Math.round(rt.avgResponseTimeMs * 0.7 + clean * 0.3);
+  }
+  function recordHealthProbeResult(id, result) {
+    const cfg = serversMap.get(id);
+    const rt = runtimeMap.get(id) || createInitialRuntime();
+    const now = nowFn();
+    if (!cfg || !cfg.enabled || !cfg.url) {
+      rt.healthStatus = "disabled";
+      runtimeMap.set(id, rt);
+      return toPublicView(id);
+    }
+    rt.lastCheckedAt = now;
+    if (result.ok) {
+      updateEmaLatency(rt, result.latencyMs);
+      rt.lastSuccessfulHealthCheck = now;
+      rt.consecutiveFailures = 0;
+      rt.consecutiveSuccesses += 1;
+      rt.circuitOpenUntil = null;
+      rt.lastErrorCode = null;
+      rt.lastErrorReason = null;
+      if (rt.healthStatus === "unhealthy") {
+        rt.healthStatus = rt.consecutiveSuccesses >= 2 ? "healthy" : "recovering";
+      } else {
+        rt.healthStatus = "healthy";
+      }
+    } else {
+      rt.consecutiveSuccesses = 0;
+      rt.consecutiveFailures += 1;
+      rt.lastLatencyMs = Math.max(0, Math.round(result.latencyMs));
+      rt.lastErrorCode = result.errorCode || "HEALTH_FAILED";
+      rt.lastErrorReason = result.errorReason || "Health check failed";
+      rt.healthStatus = "unhealthy";
+      rt.circuitOpenUntil = now + settings.circuitCooldownMs;
+    }
+    runtimeMap.set(id, rt);
+    return toPublicView(id);
+  }
+  function recordProxySuccess(id, latencyMs) {
+    const cfg = serversMap.get(id);
+    const rt = runtimeMap.get(id) || createInitialRuntime();
+    const now = nowFn();
+    rt.requestCount += 1;
+    rt.successCount += 1;
+    rt.consecutiveFailures = 0;
+    rt.consecutiveSuccesses += 1;
+    rt.circuitOpenUntil = null;
+    rt.lastErrorCode = null;
+    rt.lastErrorReason = null;
+    rt.lastSuccessfulHealthCheck = now;
+    updateEmaLatency(rt, latencyMs);
+    if (cfg && cfg.enabled && cfg.url) {
+      rt.healthStatus = "healthy";
+    }
+    runtimeMap.set(id, rt);
+  }
+  function recordProxyFailure(id, errorCode, errorReason, openCircuitImmediately = false) {
+    const cfg = serversMap.get(id);
+    const rt = runtimeMap.get(id) || createInitialRuntime();
+    const now = nowFn();
+    rt.requestCount += 1;
+    rt.errorCount += 1;
+    rt.consecutiveSuccesses = 0;
+    rt.consecutiveFailures += 1;
+    rt.lastErrorCode = errorCode;
+    rt.lastErrorReason = errorReason;
+    if (cfg && cfg.enabled && cfg.url) {
+      if (openCircuitImmediately || rt.consecutiveFailures >= settings.circuitBreakerThreshold) {
+        rt.healthStatus = "unhealthy";
+        rt.circuitOpenUntil = now + settings.circuitCooldownMs;
+      } else if (rt.healthStatus === "healthy") {
+        rt.healthStatus = "recovering";
+      }
+    }
+    runtimeMap.set(id, rt);
+  }
+  return {
+    getPublicServers,
+    getPublicServer: (id) => toPublicView(id),
+    getPublicSettings,
+    getInternalServer,
+    getInternalRankedCandidates,
+    getGatewaySummary,
+    updateServer,
+    updateSettings,
+    recordHealthProbeResult,
+    recordProxySuccess,
+    recordProxyFailure,
+    meta: {
+      hasPersistentDisk,
+      persistenceWritable,
+      lastPersistenceError,
+      keySource: keyInfo.source
+    }
+  };
+}
+
+// server/gateway/health.ts
+import http from "node:http";
+import https from "node:https";
+import { URL as URL2 } from "node:url";
+function probeHttpHealth(baseUrl, apiKey, timeoutMs) {
+  return new Promise((resolve) => {
+    const startNs = process.hrtime.bigint();
+    let settled = false;
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      const elapsedMs = Math.max(1, Math.round(Number(process.hrtime.bigint() - startNs) / 1e6));
+      resolve({ ...res, latencyMs: elapsedMs });
+    };
+    let target;
+    try {
+      target = new URL2(`${baseUrl}/health`);
+    } catch {
+      finish({ ok: false, errorCode: "INVALID_URL", errorReason: "Invalid worker URL" });
+      return;
+    }
+    const transport = target.protocol === "https:" ? https : http;
+    const headers = {
+      Accept: "application/json",
+      "User-Agent": "OmniDrop-Gateway-Health/1.0"
+    };
+    if (apiKey) {
+      headers["x-api-key"] = apiKey;
+    }
+    const req = transport.request(
+      {
+        protocol: target.protocol,
+        hostname: target.hostname,
+        port: target.port || (target.protocol === "https:" ? 443 : 80),
+        path: `${target.pathname}${target.search}`,
+        method: "GET",
+        headers,
+        timeout: timeoutMs
+      },
+      (res) => {
+        const chunks = [];
+        let bytes = 0;
+        res.on("data", (chunk) => {
+          if (bytes < 4096) {
+            chunks.push(chunk);
+            bytes += chunk.length;
+          }
+        });
+        res.on("end", () => {
+          const status = res.statusCode || 0;
+          if (status >= 200 && status < 300) {
+            finish({ ok: true });
+          } else {
+            finish({
+              ok: false,
+              errorCode: `HTTP_${status}`,
+              errorReason: `Health endpoint returned HTTP ${status}`
+            });
+          }
+        });
+        res.on("error", (err) => {
+          finish({
+            ok: false,
+            errorCode: err?.code || "STREAM_ERROR",
+            errorReason: err.message || "Response stream failed"
+          });
+        });
+      }
+    );
+    req.on("timeout", () => {
+      req.destroy(new Error("ETIMEDOUT"));
+      finish({ ok: false, errorCode: "ETIMEDOUT", errorReason: "Health check timed out" });
+    });
+    req.on("error", (err) => {
+      finish({
+        ok: false,
+        errorCode: err.code || "CONNECT_ERROR",
+        errorReason: err.message || "Connection failed"
+      });
+    });
+    req.end();
+  });
+}
+function createGatewayHealthManager(store) {
+  let timer = null;
+  let runningCheckAll = false;
+  async function checkServer(id) {
+    const node = store.getInternalServer(id);
+    if (!node || !node.enabled || !node.url) {
+      return store.getPublicServer(id);
+    }
+    const cfg = store.getPublicSettings();
+    const probe = await probeHttpHealth(node.url, node.apiKey, cfg.connectTimeoutMs);
+    return store.recordHealthProbeResult(id, probe);
+  }
+  async function checkAllServers() {
+    if (runningCheckAll) {
+      return store.getPublicServers();
+    }
+    runningCheckAll = true;
+    try {
+      const results = await Promise.all(
+        WORKER_SLOTS.map((slot) => checkServer(slotToWorkerId(slot)))
+      );
+      return results;
+    } finally {
+      runningCheckAll = false;
+    }
+  }
+  function scheduleNext() {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    const intervalMs = store.getPublicSettings().healthCheckIntervalMs;
+    timer = setTimeout(async () => {
+      try {
+        await checkAllServers();
+      } catch {
+      } finally {
+        if (timer !== null) {
+          scheduleNext();
+        }
+      }
+    }, intervalMs);
+    timer.unref?.();
+  }
+  function startScheduler(runImmediate = true) {
+    stopScheduler();
+    if (runImmediate) {
+      void checkAllServers().catch(() => {
+      });
+    }
+    scheduleNext();
+  }
+  function stopScheduler() {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  }
+  return {
+    checkServer,
+    checkAllServers,
+    startScheduler,
+    stopScheduler
+  };
+}
+
+// server.ts
+var __filename = fileURLToPath(import.meta.url);
+var __dirname = path3.dirname(__filename);
+var ROOT_DIR = path3.basename(__dirname) === "dist-server" ? path3.resolve(__dirname, "..") : __dirname;
 var ALLOWED_DOMAINS = [
   "tiktok.com",
   "vt.tiktok.com",
@@ -202,6 +1760,72 @@ var ALLOWED_DOMAINS = [
   "facebook.com",
   "fb.watch"
 ];
+function isExecutableFile(filePath) {
+  try {
+    fs3.accessSync(filePath, fs3.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function resolveYtdlpBin(candidates) {
+  for (const candidate of candidates) {
+    if (!fs3.existsSync(candidate)) continue;
+    if (isExecutableFile(candidate)) return candidate;
+    try {
+      fs3.chmodSync(candidate, 493);
+      if (isExecutableFile(candidate)) return candidate;
+    } catch {
+    }
+  }
+  return "yt-dlp";
+}
+function checkBinaryAvailable(bin) {
+  if (bin.includes(path3.sep)) {
+    return isExecutableFile(bin);
+  }
+  try {
+    const res = spawnSync(bin, ["--version"], { timeout: 3e3, stdio: "ignore" });
+    return res.status === 0 || res.error === void 0;
+  } catch {
+    return false;
+  }
+}
+function cleanupTempFilesWithPrefix(tempDir, prefixName) {
+  try {
+    const files = fs3.readdirSync(tempDir);
+    for (const f of files) {
+      if (f.startsWith(prefixName)) {
+        try {
+          fs3.unlinkSync(path3.join(tempDir, f));
+        } catch {
+        }
+      }
+    }
+  } catch {
+  }
+}
+function sweepOrphanedTempFiles(tempDir = os.tmpdir(), maxAgeMs = 30 * 60 * 1e3) {
+  let removed = 0;
+  try {
+    const now = Date.now();
+    const files = fs3.readdirSync(tempDir);
+    for (const f of files) {
+      if (!f.startsWith("omnidrop_")) continue;
+      const fullPath = path3.join(tempDir, f);
+      try {
+        const st = fs3.statSync(fullPath);
+        if (st.isFile() && now - st.mtimeMs > maxAgeMs) {
+          fs3.unlinkSync(fullPath);
+          removed += 1;
+        }
+      } catch {
+      }
+    }
+  } catch {
+  }
+  return removed;
+}
 function validateUrl(rawUrl) {
   if (!rawUrl || typeof rawUrl !== "string") {
     throw { status: 400, message: "Missing or empty URL" };
@@ -225,58 +1849,147 @@ function validateUrl(rawUrl) {
   }
   return cleanUrl;
 }
-function verifyApiKey(req, res, next) {
-  if (APP_API_KEY) {
-    const key = req.headers["x-api-key"];
-    if (key !== APP_API_KEY) {
-      return res.status(401).json({ error: "Invalid or missing API key (x-api-key header required)" });
-    }
-  }
-  next();
-}
-var handleHealth = (req, res) => {
-  const startNs = process.hrtime.bigint();
-  res.json({
-    status: "ok",
-    service: "omnidrop-express",
-    version: "1.0.0",
-    buildId: "omnidrop-prod-mjs",
-    timestamp: (/* @__PURE__ */ new Date()).toISOString(),
-    routes: {
-      health: true,
-      info: true,
-      download: true,
-      speedtest: true,
-      devStatus: true
-    },
-    devAuth: {
-      mounted: true,
-      routes: ["/api/dev", "/dev"],
-      configured: true,
-      authRequired: false,
-      apiKeyProtected: Boolean(APP_API_KEY)
-    }
-  });
-  const elapsedMs = Number(process.hrtime.bigint() - startNs) / 1e6;
-  console.log(`[OmniDrop Health] ${req.method} ${req.path} -> ${res.statusCode} (${elapsedMs.toFixed(1)}ms)`);
-};
-app.get("/health", handleHealth);
-app.get("/api/health", handleHealth);
-var handleSpeedtest = async (req, res) => {
-  const { default: cryptoMod } = await import("node:crypto");
-  const rawSize = parseInt(String(req.query?.size || "2000000"), 10);
-  const size = Number.isFinite(rawSize) && rawSize > 0 ? Math.min(rawSize, 5e6) : 2e6;
-  res.setHeader("Content-Type", "application/octet-stream");
-  res.setHeader("Content-Length", String(size));
-  res.setHeader("Content-Encoding", "identity");
-  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
-  res.send(cryptoMod.randomBytes(size));
-};
-app.get("/speedtest", verifyApiKey, handleSpeedtest);
-app.get("/api/speedtest", verifyApiKey, handleSpeedtest);
-var handleInfo = async (req, res) => {
+function terminateChildProcess(child) {
   try {
-    const url = validateUrl(req.body?.url);
+    if (!child.killed) {
+      child.kill("SIGTERM");
+    }
+    const forceTimer = setTimeout(() => {
+      try {
+        if (child.exitCode === null && !child.killed) {
+          child.kill("SIGKILL");
+        }
+      } catch {
+      }
+    }, 1500);
+    forceTimer.unref?.();
+  } catch {
+  }
+}
+function createWorkerApp(options = {}) {
+  const env = options.env || process.env;
+  const app = express2();
+  app.set("trust proxy", 1);
+  const APP_API_KEY = (env.APP_API_KEY || "").trim();
+  const LOCAL_YTDLP = path3.resolve(ROOT_DIR, "bin/yt-dlp");
+  const YTDLP_BIN = options.ytdlpBinPath || resolveYtdlpBin([LOCAL_YTDLP, "/tmp/yt-dlp"]);
+  const maxConcurrentInfo = options.maxConcurrentInfo ?? Math.max(1, parseInt(env.MAX_CONCURRENT_INFO || "4", 10) || 4);
+  const maxConcurrentDownloads = options.maxConcurrentDownloads ?? Math.max(1, parseInt(env.MAX_CONCURRENT_DOWNLOADS || "2", 10) || 2);
+  let activeInfoJobs = 0;
+  let activeDownloadJobs = 0;
+  const activeChildren = /* @__PURE__ */ new Set();
+  const ytdlpReady = YTDLP_BIN === "yt-dlp" ? true : isExecutableFile(YTDLP_BIN);
+  const ffmpegReady = env.NODE_ENV === "test" ? true : checkBinaryAvailable("ffmpeg");
+  const useEmbeddedGateway = options.enableEmbeddedGatewayRoutes ?? env.GATEWAY_EMBEDDED !== "false";
+  const gwStore = useEmbeddedGateway ? createGatewayStore({
+    env,
+    stateDir: options.stateDir,
+    allowPrivateWorkers: options.allowPrivateWorkers
+  }) : null;
+  const gwHealth = gwStore ? createGatewayHealthManager(gwStore) : null;
+  const devAuth = createDevAuthController({
+    env,
+    stateDir: options.stateDir,
+    ytdlpBinPath: YTDLP_BIN,
+    diagnosticsProvider: {
+      getStats: () => ({
+        activeInfoJobs,
+        maxConcurrentInfo,
+        activeDownloadJobs,
+        maxConcurrentDownloads,
+        ffmpegReady
+      })
+    },
+    gateway: gwStore && gwHealth ? {
+      store: gwStore,
+      health: gwHealth
+    } : void 0
+  });
+  app.use("/api/dev", express2.json({ limit: "64kb" }), devAuth.router);
+  app.use("/dev", express2.json({ limit: "64kb" }), devAuth.router);
+  app.use(cors());
+  app.use(express2.json({ limit: "64kb" }));
+  function verifyApiKey(req, res, next) {
+    if (APP_API_KEY) {
+      const providedRaw = req.headers["x-api-key"];
+      const key = typeof providedRaw === "string" ? providedRaw.trim() : "";
+      if (!key || !timingSafeMatch(key, APP_API_KEY)) {
+        return res.status(401).json({ error: "Invalid or missing API key (x-api-key header required)" });
+      }
+    }
+    next();
+  }
+  const handleHealth = (req, res) => {
+    const startNs = process.hrtime.bigint();
+    res.json({
+      status: "ok",
+      service: "omnidrop-worker",
+      role: "worker",
+      version: "2.0.0",
+      buildId: "omnidrop-worker-hardened",
+      timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+      capacity: {
+        activeInfoJobs,
+        maxConcurrentInfo,
+        activeDownloadJobs,
+        maxConcurrentDownloads,
+        availableDownloadSlots: Math.max(0, maxConcurrentDownloads - activeDownloadJobs)
+      },
+      routes: {
+        health: true,
+        info: true,
+        download: true,
+        speedtest: true,
+        devStatus: true
+      },
+      devAuth: {
+        mounted: true,
+        routes: ["/api/dev", "/dev"],
+        configured: devAuth.validation.ready,
+        authRequired: true,
+        apiKeyProtected: Boolean(APP_API_KEY)
+      }
+    });
+    const elapsedMs = Number(process.hrtime.bigint() - startNs) / 1e6;
+    if (env.NODE_ENV !== "test") {
+      console.log(`[OmniDrop Health] ${req.method} ${req.path} -> ${res.statusCode} (${elapsedMs.toFixed(1)}ms)`);
+    }
+  };
+  app.get("/health", handleHealth);
+  app.get("/api/health", handleHealth);
+  const handleSpeedtest = async (req, res) => {
+    const rawSize = parseInt(String(req.query?.size || "2000000"), 10);
+    const size = Number.isFinite(rawSize) && rawSize > 0 ? Math.min(rawSize, 5e6) : 2e6;
+    res.setHeader("Content-Type", "application/octet-stream");
+    res.setHeader("Content-Length", String(size));
+    res.setHeader("Content-Encoding", "identity");
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    res.send(crypto3.randomBytes(size));
+  };
+  app.get("/speedtest", verifyApiKey, handleSpeedtest);
+  app.get("/api/speedtest", verifyApiKey, handleSpeedtest);
+  const handleInfo = async (req, res) => {
+    let url;
+    try {
+      url = validateUrl(req.body?.url);
+    } catch (err) {
+      return res.status(err.status || 400).json({ error: err.message || "Invalid video URL." });
+    }
+    if (activeInfoJobs >= maxConcurrentInfo) {
+      res.setHeader("Retry-After", "3");
+      return res.status(503).json({
+        error: "Worker metadata queue is busy. Retrying shortly...",
+        code: "WORKER_BUSY"
+      });
+    }
+    activeInfoJobs += 1;
+    let released = false;
+    const releaseSlot = () => {
+      if (!released) {
+        released = true;
+        activeInfoJobs = Math.max(0, activeInfoJobs - 1);
+      }
+    };
     const args = [
       "--dump-single-json",
       "--skip-download",
@@ -286,8 +1999,18 @@ var handleInfo = async (req, res) => {
       url
     ];
     const child = spawn(YTDLP_BIN, args, { timeout: 3e4 });
+    activeChildren.add(child);
     let stdout = "";
     let stderr = "";
+    let settled = false;
+    const onClientClose = () => {
+      if (!settled && !res.writableFinished) {
+        settled = true;
+        terminateChildProcess(child);
+        releaseSlot();
+      }
+    };
+    res.once("close", onClientClose);
     child.stdout.on("data", (d) => {
       stdout += d.toString();
     });
@@ -295,6 +2018,11 @@ var handleInfo = async (req, res) => {
       stderr += d.toString();
     });
     child.on("close", (code) => {
+      activeChildren.delete(child);
+      res.off("close", onClientClose);
+      releaseSlot();
+      if (settled || res.headersSent) return;
+      settled = true;
       if (code !== 0) {
         const lowerErr = stderr.toLowerCase();
         if (lowerErr.includes("private") || lowerErr.includes("login required")) {
@@ -311,13 +2039,9 @@ var handleInfo = async (req, res) => {
         const detectedHeights = /* @__PURE__ */ new Set();
         let estFilesize = info.filesize || info.filesize_approx || 0;
         for (const f of formats) {
-          if (typeof f.height === "number") {
-            detectedHeights.add(f.height);
-          }
+          if (typeof f.height === "number") detectedHeights.add(f.height);
           const fsVal = f.filesize || f.filesize_approx || 0;
-          if (fsVal > estFilesize) {
-            estFilesize = fsVal;
-          }
+          if (fsVal > estFilesize) estFilesize = fsVal;
         }
         const qualities = [];
         for (const h of [1080, 720, 480, 360]) {
@@ -352,23 +2076,44 @@ var handleInfo = async (req, res) => {
       }
     });
     child.on("error", (err) => {
+      activeChildren.delete(child);
+      res.off("close", onClientClose);
+      releaseSlot();
+      if (settled || res.headersSent) return;
+      settled = true;
       console.error(`[OmniDrop Extractor] /info spawn failed (code=${err?.code || "UNKNOWN"})`);
       return res.status(500).json({ error: "Failed to spawn video extractor service." });
     });
-  } catch (err) {
-    return res.status(err.status || 500).json({ error: err.message || "Error processing video URL." });
-  }
-};
-app.post("/info", verifyApiKey, handleInfo);
-app.post("/api/info", verifyApiKey, handleInfo);
-var handleDownload = async (req, res) => {
-  let tempFilePath = "";
-  try {
-    const url = validateUrl(req.body?.url);
+  };
+  app.post("/info", verifyApiKey, handleInfo);
+  app.post("/api/info", verifyApiKey, handleInfo);
+  const handleDownload = async (req, res) => {
+    let url;
+    try {
+      url = validateUrl(req.body?.url);
+    } catch (err) {
+      return res.status(err.status || 400).json({ error: err.message || "Invalid video URL." });
+    }
+    if (activeDownloadJobs >= maxConcurrentDownloads) {
+      res.setHeader("Retry-After", "5");
+      return res.status(503).json({
+        error: "Worker download capacity is full. Please retry shortly.",
+        code: "WORKER_BUSY"
+      });
+    }
+    activeDownloadJobs += 1;
+    let released = false;
+    const releaseSlot = () => {
+      if (!released) {
+        released = true;
+        activeDownloadJobs = Math.max(0, activeDownloadJobs - 1);
+      }
+    };
     const quality = (req.body?.quality || "best").toString().toLowerCase().trim();
-    const uniqueId = Math.random().toString(36).substring(2, 10);
+    const uniqueId = `${Date.now().toString(36)}_${crypto3.randomBytes(4).toString("hex")}`;
     const tempDir = os.tmpdir();
-    const tempPrefix = path2.join(tempDir, `omnidrop_${uniqueId}`);
+    const prefixName = `omnidrop_${uniqueId}`;
+    const tempPrefix = path3.join(tempDir, prefixName);
     let formatSpec = "bv*+ba/b";
     let isAudio = false;
     if (quality === "audio") {
@@ -399,13 +2144,39 @@ var handleDownload = async (req, res) => {
     }
     args.push(url);
     const child = spawn(YTDLP_BIN, args, { timeout: 15e4 });
+    activeChildren.add(child);
+    let settled = false;
     let stderr = "";
+    let clientDisconnected = false;
+    const cleanupAll = () => cleanupTempFilesWithPrefix(tempDir, prefixName);
+    const onClientCloseBeforeStream = () => {
+      if (!res.writableFinished && !settled) {
+        clientDisconnected = true;
+        settled = true;
+        terminateChildProcess(child);
+        cleanupAll();
+        releaseSlot();
+      }
+    };
+    res.once("close", onClientCloseBeforeStream);
     child.stderr.on("data", (d) => {
       stderr += d.toString();
     });
     child.on("close", (code) => {
+      activeChildren.delete(child);
+      res.off("close", onClientCloseBeforeStream);
+      if (clientDisconnected || settled || res.headersSent) {
+        cleanupAll();
+        releaseSlot();
+        return;
+      }
+      settled = true;
       if (code !== 0) {
-        return res.status(400).json({
+        cleanupAll();
+        releaseSlot();
+        const lower = stderr.toLowerCase();
+        const statusCode = lower.includes("404") || lower.includes("not found") ? 404 : 400;
+        return res.status(statusCode).json({
           error: "Download failed. The media may be protected, restricted, or unavailable."
         });
       }
@@ -413,65 +2184,88 @@ var handleDownload = async (req, res) => {
       let foundPath = "";
       for (const ext2 of expectedExts) {
         const candidate = `${tempPrefix}${ext2}`;
-        if (fs2.existsSync(candidate)) {
+        if (fs3.existsSync(candidate)) {
           foundPath = candidate;
           break;
         }
       }
       if (!foundPath) {
-        const files = fs2.readdirSync(tempDir);
-        const match = files.find((f) => f.startsWith(`omnidrop_${uniqueId}`));
-        if (match) {
-          foundPath = path2.join(tempDir, match);
+        try {
+          const files = fs3.readdirSync(tempDir);
+          const match = files.find((f) => f.startsWith(prefixName));
+          if (match) foundPath = path3.join(tempDir, match);
+        } catch {
         }
       }
-      if (!foundPath || !fs2.existsSync(foundPath)) {
+      if (!foundPath || !fs3.existsSync(foundPath)) {
+        cleanupAll();
+        releaseSlot();
         return res.status(500).json({ error: "Downloaded file could not be finalized." });
       }
-      tempFilePath = foundPath;
-      const stat = fs2.statSync(foundPath);
-      const ext = path2.extname(foundPath) || (isAudio ? ".mp3" : ".mp4");
+      const stat = fs3.statSync(foundPath);
+      const ext = path3.extname(foundPath) || (isAudio ? ".mp3" : ".mp4");
       const filename = `OmniDrop_${uniqueId}${ext}`;
       const contentType = isAudio ? "audio/mpeg" : "video/mp4";
       res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
       res.setHeader("Content-Type", contentType);
       res.setHeader("Content-Length", stat.size);
-      const fileStream = fs2.createReadStream(foundPath);
-      fileStream.pipe(res);
-      const cleanup = () => {
-        try {
-          if (tempFilePath && fs2.existsSync(tempFilePath)) {
-            fs2.unlinkSync(tempFilePath);
-          }
-        } catch {
-        }
+      const fileStream = fs3.createReadStream(foundPath);
+      const finishStreamCleanup = () => {
+        cleanupAll();
+        releaseSlot();
       };
-      fileStream.on("end", cleanup);
-      fileStream.on("close", cleanup);
-      res.on("finish", cleanup);
-      res.on("error", cleanup);
+      fileStream.on("error", () => {
+        finishStreamCleanup();
+        if (!res.writableEnded) res.destroy();
+      });
+      res.once("close", () => {
+        fileStream.destroy();
+        finishStreamCleanup();
+      });
+      res.once("finish", finishStreamCleanup);
+      fileStream.pipe(res);
     });
     child.on("error", (err) => {
+      activeChildren.delete(child);
+      res.off("close", onClientCloseBeforeStream);
+      cleanupAll();
+      releaseSlot();
+      if (settled || res.headersSent) return;
+      settled = true;
       console.error(`[OmniDrop Extractor] /download spawn failed (code=${err?.code || "UNKNOWN"})`);
       return res.status(500).json({ error: "Failed to execute video download processor." });
     });
-  } catch (err) {
-    if (tempFilePath && fs2.existsSync(tempFilePath)) {
-      try {
-        fs2.unlinkSync(tempFilePath);
-      } catch {
-      }
-    }
-    return res.status(err.status || 500).json({ error: err.message || "Error executing download request." });
-  }
-};
-app.post("/download", verifyApiKey, handleDownload);
-app.post("/api/download", verifyApiKey, handleDownload);
+  };
+  app.post("/download", verifyApiKey, handleDownload);
+  app.post("/api/download", verifyApiKey, handleDownload);
+  return {
+    app,
+    devAuth,
+    ytdlpReady,
+    ffmpegReady,
+    shutdownChildren: () => {
+      for (const c of activeChildren) terminateChildProcess(c);
+      gwHealth?.stopScheduler();
+    },
+    getStats: () => ({ activeInfoJobs, activeDownloadJobs, maxConcurrentInfo, maxConcurrentDownloads })
+  };
+}
 async function startServer() {
-  const httpServer = http.createServer(app);
+  const PORT = parseInt(process.env.PORT || "3000", 10);
+  const removedOrphans = sweepOrphanedTempFiles();
+  const orphanInterval = setInterval(() => sweepOrphanedTempFiles(), 10 * 60 * 1e3);
+  orphanInterval.unref?.();
+  const worker = createWorkerApp();
+  const { app } = worker;
+  const httpServer = http2.createServer(app);
+  httpServer.requestTimeout = 3e5;
+  httpServer.headersTimeout = 3e4;
+  httpServer.keepAliveTimeout = 65e3;
+  console.log(
+    `[OmniDrop Startup] Initializing server (pid=${process.pid}, env=${process.env.NODE_ENV || "development"}, port=${PORT}, ytdlpReady=${worker.ytdlpReady}, ffmpegReady=${worker.ffmpegReady}, sweptOrphans=${removedOrphans})`
+  );
   if (process.env.NODE_ENV !== "production") {
     const { createServer: createViteServer } = await import("vite");
-    const isHmrDisabled = process.env.DISABLE_HMR === "true";
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
@@ -481,16 +2275,16 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path2.resolve(ROOT_DIR, "dist");
-    const indexPath = path2.resolve(distPath, "index.html");
-    if (fs2.existsSync(distPath)) {
+    const distPath = path3.resolve(ROOT_DIR, "dist");
+    const indexPath = path3.resolve(distPath, "index.html");
+    if (fs3.existsSync(distPath)) {
       app.use(express2.static(distPath));
     }
     app.get("*", (req, res) => {
-      if (req.path.startsWith("/api/")) {
+      if (req.path.startsWith("/api/") || req.path.startsWith("/dev/")) {
         return res.status(404).json({ error: "Not found" });
       }
-      if (fs2.existsSync(indexPath)) {
+      if (fs3.existsSync(indexPath)) {
         return res.sendFile(indexPath);
       }
       return res.status(404).json({ error: "Frontend bundle not built" });
@@ -500,15 +2294,33 @@ async function startServer() {
     console.error(
       `[OmniDrop Startup] HTTP bind failed on 0.0.0.0:${PORT} (code=${err.code || "UNKNOWN"}): ${err.message}`
     );
+    clearInterval(orphanInterval);
+    worker.shutdownChildren();
     process.exit(1);
   });
+  const handleSignal = (signal) => {
+    console.log(`[OmniDrop Shutdown] Received ${signal}, closing server...`);
+    clearInterval(orphanInterval);
+    worker.shutdownChildren();
+    httpServer.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 5e3).unref();
+  };
+  process.on("SIGTERM", () => handleSignal("SIGTERM"));
+  process.on("SIGINT", () => handleSignal("SIGINT"));
   httpServer.listen(PORT, "0.0.0.0", () => {
     console.log(
-      `[OmniDrop] Express server listening on 0.0.0.0:${PORT} | routes=/health,/api/health,/info,/download,/speedtest,/api/dev/status | apiKeyProtected=${Boolean(APP_API_KEY)}`
+      `[OmniDrop] Express worker listening on 0.0.0.0:${PORT} | routes=/health,/api/health,/info,/download,/speedtest,/api/dev/status`
     );
   });
 }
-startServer().catch((err) => {
-  console.error("[OmniDrop Startup] Failed to start server:", err instanceof Error ? err.message : String(err));
-  process.exit(1);
-});
+var isEntrypoint = typeof process !== "undefined" && Array.isArray(process.argv) && process.argv[1] && (process.argv[1].endsWith("server.ts") || process.argv[1].endsWith("server.mjs"));
+if (isEntrypoint) {
+  startServer().catch((err) => {
+    console.error("[OmniDrop Startup] Failed to start server:", err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  });
+}
+export {
+  createWorkerApp,
+  sweepOrphanedTempFiles
+};

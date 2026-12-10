@@ -16,8 +16,8 @@ export const Header: React.FC<HeaderProps> = ({
   const [showIOSModal, setShowIOSModal] = React.useState(false);
 
   return (
-    <header className="sticky top-0 z-40 bg-black/95 backdrop-blur-md border-b border-white/[0.06] px-4 py-2.5">
-      <div className="max-w-md mx-auto flex items-center justify-between gap-3">
+    <header className="sticky top-0 z-40 bg-black/95 backdrop-blur-md border-b border-white/[0.06] pt-safe">
+      <div className="max-w-md mx-auto flex items-center justify-between gap-3 px-4 py-2.5">
         {/* Brand Logo */}
         <div className="flex items-center min-w-0">
           <OmniDropLogo

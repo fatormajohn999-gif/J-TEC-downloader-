@@ -15,6 +15,7 @@ import { PhotoLibraryItem } from '../types';
 import { VideoDownloader } from '../plugins/videoDownloader';
 import { Capacitor } from '@capacitor/core';
 import { EmptyState } from './EmptyState';
+import { MediaThumbnail } from './MediaThumbnail';
 
 interface PhotosScreenProps {
   onRefreshTrigger?: number;
@@ -452,11 +453,11 @@ export const PhotosScreen: React.FC<PhotosScreenProps> = ({
                     isSelected ? 'ring-2 ring-accent' : ''
                   }`}
                 >
-                  <img
+                  <MediaThumbnail
                     src={photo.thumbnail || photo.uri}
                     alt={photo.fileName}
-                    className="w-full h-full object-cover"
-                    loading="lazy"
+                    mediaType="photo"
+                    iconClassName="w-5 h-5"
                   />
                   {isMultiSelectMode && (
                     <div
@@ -488,11 +489,11 @@ export const PhotosScreen: React.FC<PhotosScreenProps> = ({
                 className="vis-card p-3 rounded-2xl flex gap-3 items-center cursor-pointer"
               >
                 <div className="relative w-18 h-18 rounded-xl overflow-hidden bg-neutral-900 shrink-0">
-                  <img
+                  <MediaThumbnail
                     src={post.coverPhoto.thumbnail || post.coverPhoto.uri}
                     alt={post.postTitle}
-                    className="w-full h-full object-cover"
-                    loading="lazy"
+                    mediaType="photo"
+                    iconClassName="w-5 h-5"
                   />
                   <span className="absolute bottom-1 left-1 px-1.5 py-0.5 rounded bg-black/75 text-[10px] font-medium text-white tabular-nums">
                     {post.photos.length}P
@@ -541,11 +542,11 @@ export const PhotosScreen: React.FC<PhotosScreenProps> = ({
                             isSelected ? 'ring-2 ring-accent' : ''
                           }`}
                         >
-                          <img
+                          <MediaThumbnail
                             src={photo.thumbnail || photo.uri}
                             alt={photo.fileName}
-                            className="w-full h-full object-cover"
-                            loading="lazy"
+                            mediaType="photo"
+                            iconClassName="w-5 h-5"
                           />
                           {isMultiSelectMode && (
                             <div

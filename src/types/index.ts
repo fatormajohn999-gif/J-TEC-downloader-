@@ -64,6 +64,7 @@ export type FloatingOpacity = 30 | 45 | 70 | 100;
 export type MobileDataPromptMb = 'off' | 50 | 100 | 200;
 
 export interface AppSettings {
+  gatewayUrl?: string;
   backendUrl: string;
   apiKey: string;
   backupBackendUrl?: string;
@@ -109,6 +110,69 @@ export interface AppSettings {
 
   // 4. Privacy
   hideInRecents?: boolean;
+}
+
+export type WorkerId = 'server-1' | 'server-2' | 'server-3' | 'server-4';
+export type WorkerHealthStatus = 'healthy' | 'unhealthy' | 'recovering' | 'disabled';
+
+export interface GatewayWorkerView {
+  slot: 1 | 2 | 3 | 4;
+  id: WorkerId;
+  name: string;
+  url: string;
+  hasApiKey: boolean;
+  apiKeyHint: string;
+  enabled: boolean;
+  priority: number;
+  healthStatus: WorkerHealthStatus;
+  lastSuccessfulHealthCheck: number | null;
+  lastCheckedAt: number | null;
+  lastLatencyMs: number | null;
+  avgResponseTimeMs: number | null;
+  requestCount: number;
+  successCount: number;
+  errorCount: number;
+  consecutiveFailures: number;
+  circuitOpenUntil: number | null;
+  lastErrorCode: string | null;
+  lastErrorReason: string | null;
+}
+
+export interface GatewayConfigSettings {
+  healthCheckIntervalMs: number;
+  connectTimeoutMs: number;
+  responseTimeoutMs: number;
+  failoverEnabled: boolean;
+  maxRetryAttempts: number;
+  routingStrategy: 'latency' | 'priority';
+  circuitBreakerThreshold: number;
+  circuitCooldownMs: number;
+}
+
+export interface GatewaySummaryData {
+  overallStatus: 'healthy' | 'degraded' | 'offline' | 'unconfigured';
+  onlineCount: number;
+  recoveringCount: number;
+  unhealthyCount: number;
+  disabledCount: number;
+  configuredCount: number;
+  activeServerId: WorkerId | null;
+  activeServerName: string | null;
+  totalRequests: number;
+  totalSuccesses: number;
+  totalErrors: number;
+  avgLatencyMs: number | null;
+  lastUpdatedAt: number;
+}
+
+export interface DevSessionSummary {
+  id: string;
+  createdAt: number;
+  expiresAt: number;
+  lastUsedAt: number;
+  userAgent: string;
+  ipHint: string;
+  isCurrent: boolean;
 }
 
 export interface ServerHealthProbe {

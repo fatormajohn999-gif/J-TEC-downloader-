@@ -19,6 +19,7 @@ import { VideoInfo, AppSettings, PlatformType, DownloadHistoryItem, FailedDownlo
 import { isSupportedUrl, fetchVideoInfo, downloadVideoFile, wakeUpServerUntilReady, normalizeUrl, resolveEffectiveQuality } from '../services/api';
 import { VideoDownloader } from '../plugins/videoDownloader';
 import { EmptyState } from './EmptyState';
+import { MediaThumbnail } from './MediaThumbnail';
 
 interface HomeScreenProps {
   settings: AppSettings;
@@ -628,17 +629,12 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         <div className="vis-surface rounded-2xl p-4 space-y-3.5 animate-fade-in">
           <div className="flex gap-3.5 items-center">
             <div className="relative w-20 h-24 rounded-xl overflow-hidden bg-neutral-900 shrink-0">
-              {videoInfo?.thumbnail ? (
-                <img
-                  src={videoInfo.thumbnail}
-                  alt={videoInfo.title}
-                  className="w-full h-full object-cover"
-                />
-              ) : (
-                <div className="w-full h-full flex items-center justify-center text-neutral-600">
-                  {videoInfo?.type === 'photo' ? <Images className="w-7 h-7" /> : <Film className="w-7 h-7 text-accent" />}
-                </div>
-              )}
+              <MediaThumbnail
+                src={videoInfo?.thumbnail}
+                alt={videoInfo?.title || 'Media preview'}
+                mediaType={videoInfo?.type === 'photo' ? 'photo' : selectedQuality === 'audio' ? 'audio' : 'video'}
+                iconClassName="w-6 h-6"
+              />
 
               {videoInfo && videoInfo.duration > 0 && (
                 <span className="absolute bottom-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/75 text-[10px] font-medium text-white tabular-nums">
@@ -722,13 +718,12 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
               >
                 <div className="flex items-center gap-3 min-w-0">
                   <div className="w-12 h-12 rounded-xl bg-neutral-900 overflow-hidden shrink-0">
-                    {item.thumbnail ? (
-                      <img src={item.thumbnail} alt="" className="w-full h-full object-cover" />
-                    ) : (
-                      <div className="w-full h-full flex items-center justify-center text-neutral-600">
-                        <Film className="w-5 h-5" />
-                      </div>
-                    )}
+                    <MediaThumbnail
+                      src={item.thumbnail}
+                      alt={item.title}
+                      mediaType={item.quality === 'photo' ? 'photo' : item.quality === 'audio' ? 'audio' : 'video'}
+                      iconClassName="w-5 h-5"
+                    />
                   </div>
                   <div className="min-w-0">
                     <h5 className="text-sm font-medium text-white truncate">

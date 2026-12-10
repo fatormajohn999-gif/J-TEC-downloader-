@@ -18,6 +18,7 @@ import { FirstRunSetupModal, SETUP_COMPLETED_STORAGE_KEY } from './components/Fi
 import { DeveloperScreen } from './components/DeveloperScreen';
 import { AppSettings, AppUpdateInfo, DownloadHistoryItem, PlatformType } from './types';
 import { checkServerHealth, isSupportedUrl } from './services/api';
+import { sanitizeMediaThumbnailSrc } from './utils/thumbnail';
 import { VideoDownloader } from './plugins/videoDownloader';
 import {
   checkForAppUpdate,
@@ -32,6 +33,7 @@ const STORAGE_KEY_HISTORY = 'omnidrop_history_v1';
 const TAB_ORDER: NavTab[] = ['home', 'videos', 'photos', 'settings', 'about'];
 
 const DEFAULT_SETTINGS: AppSettings = {
+  gatewayUrl: '',
   backendUrl: '',
   apiKey: '',
   backupBackendUrl: '',
@@ -88,9 +90,12 @@ export default function App() {
       const saved = localStorage.getItem(STORAGE_KEY_SETTINGS);
       if (saved) {
         const parsed = JSON.parse(saved);
+        const effectivePrimary = (parsed?.gatewayUrl || parsed?.backendUrl || '').trim();
         loaded = {
           ...DEFAULT_SETTINGS,
           ...parsed,
+          gatewayUrl: effectivePrimary,
+          backendUrl: effectivePrimary,
           accentColor:
             !parsed?.accentColor || parsed.accentColor === 'cyan'
               ? 'orange'
@@ -162,8 +167,11 @@ export default function App() {
     });
   }, []);
 
-  const syncNativePrefsPayload = (s: AppSettings) => ({
-    backendUrl: s.backendUrl,
+  const syncNativePrefsPayload = (s: AppSettings) => {
+    const primaryUrl = (s.gatewayUrl || s.backendUrl || '').trim();
+    return {
+    gatewayUrl: primaryUrl,
+    backendUrl: primaryUrl,
     apiKey: s.apiKey,
     backupBackendUrl: s.backupBackendUrl ?? '',
     backupApiKey: s.backupApiKey ?? '',
@@ -195,16 +203,23 @@ export default function App() {
     playerAutoPip: s.playerAutoPip ?? true,
     playerGesturesEnabled: s.playerGesturesEnabled ?? true,
     hideInRecents: s.hideInRecents ?? false,
-  });
+    };
+  };
 
   // Persist settings (keep secrets in memory + native storage only, never localStorage)
   const handleUpdateSettings = (newSettings: AppSettings) => {
-    setSettings(newSettings);
-    applyAppearanceToDom(newSettings);
+    const primaryUrl = (newSettings.gatewayUrl || newSettings.backendUrl || '').trim();
+    const normalizedSettings: AppSettings = {
+      ...newSettings,
+      gatewayUrl: primaryUrl,
+      backendUrl: primaryUrl,
+    };
+    setSettings(normalizedSettings);
+    applyAppearanceToDom(normalizedSettings);
     try {
-      const { apiKey: _k, backupApiKey: _bk, ...safeToPersist } = newSettings;
+      const { apiKey: _k, backupApiKey: _bk, ...safeToPersist } = normalizedSettings;
       localStorage.setItem(STORAGE_KEY_SETTINGS, JSON.stringify(safeToPersist));
-      VideoDownloader.saveNativeSettings(syncNativePrefsPayload(newSettings)).catch(() => {});
+      VideoDownloader.saveNativeSettings(syncNativePrefsPayload(normalizedSettings)).catch(() => {});
     } catch {}
   };
 
@@ -214,12 +229,12 @@ export default function App() {
       try {
         const nativeCfg = await VideoDownloader.getNativeServerConfig().catch(() => null);
         if (nativeCfg) {
-          const nativePrimary = (nativeCfg.backendUrl || '').trim();
+          const nativePrimary = (nativeCfg.gatewayUrl || nativeCfg.backendUrl || '').trim();
           const nativeBackup = (nativeCfg.backupBackendUrl || '').trim();
           const hasNativeServer = Boolean(nativePrimary || nativeBackup);
           const nextPrimary = hasNativeServer
             ? nativePrimary
-            : (settings.backendUrl || '').trim();
+            : (settings.gatewayUrl || settings.backendUrl || '').trim();
           const nextBackup = hasNativeServer
             ? nativeBackup
             : (settings.backupBackendUrl || '').trim();
@@ -228,12 +243,13 @@ export default function App() {
               ? nativeCfg.autoSwitchToBackup
               : settings.autoSwitchToBackup ?? true;
           if (
-            nextPrimary !== (settings.backendUrl || '').trim() ||
+            nextPrimary !== (settings.gatewayUrl || settings.backendUrl || '').trim() ||
             nextBackup !== (settings.backupBackendUrl || '').trim() ||
             nextAutoSwitch !== (settings.autoSwitchToBackup ?? true)
           ) {
             effective = {
               ...settings,
+              gatewayUrl: nextPrimary,
               backendUrl: nextPrimary,
               backupBackendUrl: nextBackup,
               autoSwitchToBackup: nextAutoSwitch,
@@ -317,18 +333,28 @@ export default function App() {
       const merged = [...prev];
       for (const n of nativeItems) {
         const nTime = n.savedAt || n.downloadedAt || Date.now();
-        const exists = merged.some((m) => {
+        const safeNativeThumb = sanitizeMediaThumbnailSrc(n.thumbnail) ?? '';
+        const existingIdx = merged.findIndex((m) => {
           if (m.id && n.id && m.id === n.id) return true;
           const mTime = m.savedAt || m.downloadedAt;
           return m.url === n.url && Math.abs(mTime - nTime) < 3000;
         });
-        if (!exists) {
+        if (existingIdx < 0) {
           merged.push({
             ...n,
+            thumbnail: safeNativeThumb,
             id: n.id || Math.random().toString(36).substring(2, 9),
             downloadedAt: nTime,
             savedAt: nTime,
           });
+        } else if (safeNativeThumb && merged[existingIdx].thumbnail !== safeNativeThumb) {
+          merged[existingIdx] = {
+            ...merged[existingIdx],
+            ...n,
+            thumbnail: safeNativeThumb,
+            downloadedAt: nTime,
+            savedAt: nTime,
+          };
         }
       }
       merged.sort((a, b) => (b.downloadedAt || 0) - (a.downloadedAt || 0));
@@ -394,6 +420,7 @@ export default function App() {
   }) => {
     const newItem: DownloadHistoryItem = {
       ...item,
+      thumbnail: sanitizeMediaThumbnailSrc(item.thumbnail) ?? '',
       id: Math.random().toString(36).substring(2, 9),
       downloadedAt: Date.now(),
       savedAt: Date.now(),

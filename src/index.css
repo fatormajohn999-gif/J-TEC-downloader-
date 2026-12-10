@@ -50,6 +50,11 @@ html[data-accent="red"] {
   --od-accent-rgb: 239, 68, 68;
 }
 
+html {
+  color-scheme: dark;
+  background-color: var(--od-bg-canvas);
+}
+
 html,
 body {
   background-color: var(--od-bg-canvas);
@@ -57,6 +62,11 @@ body {
   font-family: 'DM Sans', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   overscroll-behavior-y: contain;
   -webkit-tap-highlight-color: transparent;
+}
+
+#root {
+  min-height: 100dvh;
+  background-color: var(--od-bg-canvas);
 }
 
 h1, h2, h3, h4, h5, h6, .font-display {
@@ -98,6 +108,13 @@ html.reduce-motion *::after {
   }
   .tab-enter-left {
     animation: slideLeft 180ms ease-out both;
+  }
+
+  .pt-safe {
+    padding-top: env(safe-area-inset-top, 0px);
+  }
+  .pb-safe {
+    padding-bottom: env(safe-area-inset-bottom, 0px);
   }
 
   .no-scrollbar::-webkit-scrollbar {

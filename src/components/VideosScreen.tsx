@@ -29,6 +29,7 @@ import { VideoLibraryItem, CollectionItem } from '../types';
 import { VideoDownloader } from '../plugins/videoDownloader';
 import { Capacitor } from '@capacitor/core';
 import { EmptyState } from './EmptyState';
+import { MediaThumbnail } from './MediaThumbnail';
 
 interface VideosScreenProps {
   onRefreshTrigger?: number;
@@ -975,18 +976,12 @@ export const VideosScreen: React.FC<VideosScreenProps> = ({
                             isSelected ? 'ring-2 ring-accent' : ''
                           }`}
                         >
-                          {video.thumbnail ? (
-                            <img
-                              src={video.thumbnail}
-                              alt={video.title}
-                              className="w-full h-full object-cover"
-                              loading="lazy"
-                            />
-                          ) : (
-                            <div className="w-full h-full flex items-center justify-center text-neutral-700">
-                              <Film className="w-7 h-7" />
-                            </div>
-                          )}
+                          <MediaThumbnail
+                            src={video.thumbnail}
+                            alt={video.title}
+                            mediaType="video"
+                            iconClassName="w-6 h-6"
+                          />
 
                           {/* Bottom readability gradient matching VISHO */}
                           <div className="absolute inset-x-0 bottom-0 h-12 bg-gradient-to-t from-black/80 via-black/30 to-transparent pointer-events-none" />
@@ -1059,18 +1054,12 @@ export const VideosScreen: React.FC<VideosScreenProps> = ({
                           }`}
                         >
                           <div className="relative w-16 h-20 rounded-xl overflow-hidden bg-neutral-900 shrink-0">
-                            {video.thumbnail ? (
-                              <img
-                                src={video.thumbnail}
-                                alt={video.title}
-                                className="w-full h-full object-cover"
-                                loading="lazy"
-                              />
-                            ) : (
-                              <div className="w-full h-full flex items-center justify-center text-neutral-600">
-                                <Film className="w-5 h-5" />
-                              </div>
-                            )}
+                            <MediaThumbnail
+                              src={video.thumbnail}
+                              alt={video.title}
+                              mediaType="video"
+                              iconClassName="w-5 h-5"
+                            />
                             {video.durationMs > 0 && (
                               <span className="absolute bottom-1 left-1 px-1 py-0.5 rounded bg-black/80 text-[10px] text-white tabular-nums">
                                 {formatDuration(video.durationMs)}

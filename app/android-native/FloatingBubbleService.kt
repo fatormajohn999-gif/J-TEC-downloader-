@@ -3577,12 +3577,17 @@ class FloatingBubbleService : Service() {
                     recentDownloads[normalizedUrl] = savedTimestamp
                     lastFinishedFileUri = firstUri
 
+                    val localPhotoThumb = if (firstUri.isNotBlank()) VideoDownloaderPlugin.extractPhotoThumbnailBase64(this@FloatingBubbleService, firstUri) else ""
+                    val safeRemoteThumb = VideoDownloaderPlugin.sanitizeRemoteThumbnailUrl(thumbnail)
+                    val effectiveThumb = if (VideoDownloaderPlugin.isValidDataImageUri(localPhotoThumb)) localPhotoThumb else safeRemoteThumb
+
                     val metaObj = JSONObject().apply {
                         this.put("type", "photo")
                         this.put("title", title)
                         this.put("platform", "TikTok")
                         this.put("uploader", uploader)
-                        this.put("thumbnailUrl", thumbnail)
+                        this.put("thumbnail", effectiveThumb)
+                        this.put("thumbnailUrl", safeRemoteThumb)
                         this.put("sourceUrl", normalizedUrl)
                         this.put("imageCount", totalPhotos)
                         this.put("downloadTime", savedTimestamp)
@@ -3596,7 +3601,7 @@ class FloatingBubbleService : Service() {
                         this.put("type", "photo")
                         this.put("url", normalizedUrl)
                         this.put("title", title)
-                        this.put("thumbnail", thumbnail)
+                        this.put("thumbnail", effectiveThumb)
                         this.put("uploader", uploader)
                         this.put("platform", "TikTok")
                         this.put("quality", "photo")
@@ -3620,7 +3625,7 @@ class FloatingBubbleService : Service() {
                             message = if (totalPhotos == 1) "Saved 1 photo" else "Saved $totalPhotos photos",
                             filePath = firstUri,
                             isImage = true,
-                            thumbnailUrl = thumbnail,
+                            thumbnailUrl = safeRemoteThumb,
                             photoUris = photoUriStrings
                         )
                     }
@@ -3836,11 +3841,20 @@ class FloatingBubbleService : Service() {
                 recentDownloads[normalizedUrl] = savedTimestamp
                 lastFinishedFileUri = finalUriStr
 
+                val safeRemoteThumb = VideoDownloaderPlugin.sanitizeRemoteThumbnailUrl(thumbnail)
+                val localVideoThumb = if (!isAudio && finalDestFile != null) {
+                    VideoDownloaderPlugin.extractPrivateVideoInfo(this@FloatingBubbleService, finalDestFile!!).second
+                } else {
+                    ""
+                }
+                val effectiveThumb = if (VideoDownloaderPlugin.isValidDataImageUri(localVideoThumb)) localVideoThumb else safeRemoteThumb
+
                 val metaObj = JSONObject().apply {
                     this.put("title", title)
                     this.put("platform", cleanPlatform)
                     this.put("uploader", uploader)
-                    this.put("thumbnailUrl", thumbnail)
+                    this.put("thumbnail", effectiveThumb)
+                    this.put("thumbnailUrl", safeRemoteThumb)
                     this.put("sourceUrl", normalizedUrl)
                     this.put("downloadTime", savedTimestamp)
                     this.put("fileName", savedDisplayName)
@@ -3852,7 +3866,7 @@ class FloatingBubbleService : Service() {
                     this.put("id", "dl_$savedTimestamp")
                     this.put("url", normalizedUrl)
                     this.put("title", title)
-                    this.put("thumbnail", thumbnail)
+                    this.put("thumbnail", effectiveThumb)
                     this.put("uploader", uploader)
                     this.put("platform", cleanPlatform)
                     this.put("quality", effectiveQuality)
