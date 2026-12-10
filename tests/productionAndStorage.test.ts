@@ -269,3 +269,34 @@ test('Native Android downloads default videos to private app storage and only co
   assert.ok(/omnidrop_private_videos/.test(workflowYml));
   assert.ok(/path="omnidrop_videos\/"/.test(workflowYml));
 });
+
+test('server.ts and Dockerfile ensure executable yt-dlp resolution instead of failing with EACCES', () => {
+  const serverTs = fs.readFileSync(path.join(ROOT, 'server.ts'), 'utf8');
+  assert.match(serverTs, /function isExecutableFile\(/);
+  assert.match(serverTs, /fs\.constants\.X_OK/);
+  assert.match(serverTs, /function resolveYtdlpBin\(/);
+  assert.match(serverTs, /fs\.chmodSync\(candidate,\s*0o755\)/);
+
+  const dockerfile = fs.readFileSync(path.join(ROOT, 'Dockerfile'), 'utf8');
+  assert.match(dockerfile, /chmod \+x bin\/yt-dlp/);
+});
+
+test('Android download pipeline fails over on connect-phase timeouts and preserves native API keys on blank JS sync', () => {
+  const httpRespKt = fs.readFileSync(path.join(ROOT, 'app/android-native/HttpResponseData.kt'), 'utf8');
+  assert.match(httpRespKt, /val isConnectTimeout:\s*Boolean\s*=\s*false/);
+
+  const pluginKt = fs.readFileSync(path.join(ROOT, 'app/android-native/VideoDownloaderPlugin.kt'), 'utf8');
+  assert.match(pluginKt, /isConnectTimeout\s*=\s*isConnTimeout/);
+  assert.match(pluginKt, /\(infoResp\.isConnectionError \|\| infoResp\.isConnectTimeout\) && hasNextCandidate/);
+  assert.match(pluginKt, /\(resp\.isConnectionError \|\| resp\.isConnectTimeout\) && hasNextCandidate/);
+  assert.match(pluginKt, /val existingPrimaryKey = prefs\.getString\("api_key",\s*""\)/);
+  assert.match(pluginKt, /val effectiveApiKey = when/);
+  assert.match(pluginKt, /val effectiveBackupApiKey = when/);
+  assert.match(pluginKt, /call\.getString\("apiKey"\)\?\.trim\(\)\?\.takeIf \{ it\.isNotEmpty\(\) \}/);
+  assert.match(pluginKt, /call\.getString\("backupApiKey"\)\?\.trim\(\)\?\.takeIf \{ it\.isNotEmpty\(\) \}/);
+
+  const serviceKt = fs.readFileSync(path.join(ROOT, 'app/android-native/FloatingBubbleService.kt'), 'utf8');
+  assert.match(serviceKt, /\(infoResp\.isConnectionError \|\| infoResp\.isConnectTimeout\) && hasNextCandidate/);
+  assert.match(serviceKt, /\(resp\.isConnectionError \|\| resp\.isConnectTimeout\) && hasNextCandidate/);
+  assert.match(serviceKt, /val primarySnap = VideoDownloaderPlugin\.normalizeBaseServerUrl\(urlSnapshot\)/);
+});

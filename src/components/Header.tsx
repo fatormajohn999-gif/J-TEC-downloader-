@@ -1,6 +1,7 @@
 import React from 'react';
 import { Smartphone, Share2, Search, Settings } from 'lucide-react';
 import { usePWAInstall } from '../hooks/usePWAInstall';
+import { OmniDropLogo } from './OmniDropLogo';
 
 interface HeaderProps {
   onOpenSettings: () => void;
@@ -17,14 +18,13 @@ export const Header: React.FC<HeaderProps> = ({
   return (
     <header className="sticky top-0 z-40 bg-black/95 backdrop-blur-md border-b border-white/[0.06] px-4 py-2.5">
       <div className="max-w-md mx-auto flex items-center justify-between gap-3">
-        {/* Clean Wordmark */}
-        <div className="flex items-center gap-2 min-w-0">
-          <span className="font-display text-xl font-extrabold tracking-tight text-white flex items-center whitespace-nowrap">
-            OmniDrop
-            <span className="inline-flex items-center justify-center w-5 h-5 rounded-full bg-accent text-white text-[10px] ml-1.5">
-              ▶
-            </span>
-          </span>
+        {/* Brand Logo */}
+        <div className="flex items-center min-w-0">
+          <OmniDropLogo
+            variant="horizontal"
+            showBackground={false}
+            className="h-8 w-auto shrink-0"
+          />
         </div>
 
         {/* Simple monochrome icon actions */}

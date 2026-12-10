@@ -3101,6 +3101,7 @@ class FloatingBubbleService : Service() {
                     // Step 1: Optional POST /info with 25s timeout (failure never blocks download)
                     var platform = ""
                     val availableQualities = HashSet<String>()
+                    var infoAbortToNextServer = false
 
                     try {
                         val infoEndpoint = "$currentBaseUrl/info"
@@ -3140,8 +3141,20 @@ class FloatingBubbleService : Service() {
                                     }
                                 }
                             }
+                        } else if ((infoResp.isConnectionError || infoResp.isConnectTimeout) && hasNextCandidate) {
+                            infoAbortToNextServer = true
                         }
                     } catch (_: Throwable) {}
+
+                    if (infoAbortToNextServer && hasNextCandidate) {
+                        val nextLabel = if (candidates[serverIdx + 1].role == "backup") "backup" else "primary"
+                        val switchMsg = "Switching to $nextLabel server..."
+                        wakeRetryStatusText = switchMsg
+                        mainHandler.post {
+                            progressStatusText?.text = switchMsg
+                        }
+                        continue
+                    }
 
                     if (isDownloadCancelled) throw InterruptedException("Cancelled")
 
@@ -3312,8 +3325,8 @@ class FloatingBubbleService : Service() {
                             return@execute
                         }
 
-                        // Immediate failover on DNS or connection error
-                        if (resp.isConnectionError && hasNextCandidate) {
+                        // Immediate failover on DNS, connection error, or connect-phase timeout
+                        if ((resp.isConnectionError || resp.isConnectTimeout) && hasNextCandidate) {
                             val nextLabel = if (candidates[serverIdx + 1].role == "backup") "backup" else "primary"
                             val switchMsg = "Switching to $nextLabel server..."
                             wakeRetryStatusText = switchMsg
@@ -4305,7 +4318,8 @@ class FloatingBubbleService : Service() {
                 } catch (_: Throwable) {}
             }
 
-            val endpoint = "${urlSnapshot.removeSuffix("/")}/health"
+            val primarySnap = VideoDownloaderPlugin.normalizeBaseServerUrl(urlSnapshot)
+            val endpoint = "$primarySnap/health"
             val pingHeaders = HashMap<String, String>().apply {
                 this["User-Agent"] = "OmniDrop-KeepAlive/1.0"
                 if (keySnapshot.isNotBlank()) {

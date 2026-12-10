@@ -19,12 +19,35 @@ app.set('trust proxy', 1);
 const PORT = parseInt(process.env.PORT || '3000', 10);
 const APP_API_KEY = (process.env.APP_API_KEY || '').trim();
 
-// Locate yt-dlp binary (local workspace bin or /tmp or system)
+function isExecutableFile(filePath: string): boolean {
+  try {
+    fs.accessSync(filePath, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function resolveYtdlpBin(candidates: string[]): string {
+  for (const candidate of candidates) {
+    if (!fs.existsSync(candidate)) continue;
+    if (isExecutableFile(candidate)) return candidate;
+    try {
+      fs.chmodSync(candidate, 0o755);
+      if (isExecutableFile(candidate)) return candidate;
+    } catch {
+      // Ignore chmod failure and continue to next candidate
+    }
+  }
+  return 'yt-dlp';
+}
+
+// Locate executable yt-dlp binary (local workspace bin, /tmp, or system PATH)
 const LOCAL_YTDLP = path.resolve(ROOT_DIR, 'bin/yt-dlp');
-const YTDLP_BIN = fs.existsSync(LOCAL_YTDLP) ? LOCAL_YTDLP : (fs.existsSync('/tmp/yt-dlp') ? '/tmp/yt-dlp' : 'yt-dlp');
+const YTDLP_BIN = resolveYtdlpBin([LOCAL_YTDLP, '/tmp/yt-dlp']);
 
 const devAuth = createDevAuthController({ ytdlpBinPath: YTDLP_BIN });
-const ytdlpReady = YTDLP_BIN === 'yt-dlp' || fs.existsSync(YTDLP_BIN);
+const ytdlpReady = YTDLP_BIN === 'yt-dlp' || isExecutableFile(YTDLP_BIN);
 console.log(
   `[OmniDrop Startup] Initializing server (pid=${process.pid}, env=${process.env.NODE_ENV || 'development'}, port=${PORT}, ytdlpReady=${ytdlpReady}, apiKeyProtected=${Boolean(APP_API_KEY)}, devRoutes=[/api/dev,/dev]).`
 );
@@ -211,7 +234,8 @@ const handleInfo = async (req: Request, res: Response) => {
       }
     });
 
-    child.on('error', () => {
+    child.on('error', (err: NodeJS.ErrnoException) => {
+      console.error(`[OmniDrop Extractor] /info spawn failed (code=${err?.code || 'UNKNOWN'})`);
       return res.status(500).json({ error: 'Failed to spawn video extractor service.' });
     });
   } catch (err: any) {
@@ -328,7 +352,8 @@ const handleDownload = async (req: Request, res: Response) => {
       res.on('error', cleanup);
     });
 
-    child.on('error', () => {
+    child.on('error', (err: NodeJS.ErrnoException) => {
+      console.error(`[OmniDrop Extractor] /download spawn failed (code=${err?.code || 'UNKNOWN'})`);
       return res.status(500).json({ error: 'Failed to execute video download processor.' });
     });
   } catch (err: any) {

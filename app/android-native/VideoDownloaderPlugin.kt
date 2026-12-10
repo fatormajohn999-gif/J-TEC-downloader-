@@ -483,13 +483,15 @@ class VideoDownloaderPlugin : Plugin() {
                 try { conn?.disconnect() } catch (_: Throwable) {}
                 val online = hasInternetConnection(context)
                 var isTimeout = false
+                var isConnTimeout = false
                 var isNoInternet = false
                 var isConnErr = false
                 val friendly = when (t) {
                     is SocketTimeoutException -> {
                         isTimeout = true
-                        val isConnectPhase = t.message?.contains("connect", ignoreCase = true) == true ||
-                            elapsed <= (connectTimeoutMs + 2500L)
+                        val msgHasConnect = t.message?.contains("connect", ignoreCase = true) == true
+                        isConnTimeout = msgHasConnect || (connectTimeoutMs < readTimeoutMs && elapsed <= (connectTimeoutMs + 2500L))
+                        val isConnectPhase = msgHasConnect || elapsed <= (connectTimeoutMs + 2500L)
                         val timeoutSec = if (isConnectPhase) {
                             (connectTimeoutMs / 1000).coerceAtLeast(1)
                         } else {
@@ -546,6 +548,7 @@ class VideoDownloaderPlugin : Plugin() {
                     bodyBytes = null,
                     errorDetail = t.message,
                     isTimeout = isTimeout,
+                    isConnectTimeout = isConnTimeout,
                     isNoInternet = isNoInternet,
                     isConnectionError = isConnErr,
                     friendlyError = friendly,
@@ -1696,6 +1699,7 @@ class VideoDownloaderPlugin : Plugin() {
 
                         var platform = ""
                         val availableQualities = HashSet<String>()
+                        var infoAbortToNextServer = false
 
                         try {
                             val infoEndpoint = "$currentBaseUrl/info"
@@ -1738,8 +1742,16 @@ class VideoDownloaderPlugin : Plugin() {
                                         }
                                     }
                                 }
+                            } else if ((infoResp.isConnectionError || infoResp.isConnectTimeout) && hasNextCandidate) {
+                                infoAbortToNextServer = true
                             }
                         } catch (_: Throwable) {}
+
+                        if (infoAbortToNextServer && hasNextCandidate) {
+                            val nextLabel = if (candidates[serverIdx + 1].role == "backup") "backup" else "primary"
+                            notifyProgressUpdate(14, "Switching to $nextLabel server...")
+                            continue
+                        }
 
                         if (control.cancelled.get()) throw InterruptedException("Cancelled")
 
@@ -1878,7 +1890,7 @@ class VideoDownloaderPlugin : Plugin() {
                                 return@Thread
                             }
 
-                            if (resp.isConnectionError && hasNextCandidate) {
+                            if ((resp.isConnectionError || resp.isConnectTimeout) && hasNextCandidate) {
                                 val nextLabel = if (candidates[serverIdx + 1].role == "backup") "backup" else "primary"
                                 val switchText = "Switching to $nextLabel server..."
                                 notifyProgressUpdate(14, switchText)
@@ -2916,11 +2928,28 @@ class VideoDownloaderPlugin : Plugin() {
         val keepBackupAwake = call.getBoolean("keepBackupAwake", false) ?: false
 
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val existingPrimaryKey = prefs.getString("api_key", "") ?: ""
+        val existingBackupKey = prefs.getString(PREF_BACKUP_API_KEY, "") ?: ""
+        val clearApiKey = call.getBoolean("clearApiKey", false) ?: false
+        val clearBackupApiKey = call.getBoolean("clearBackupApiKey", false) ?: false
+
+        // Never overwrite stored native API keys with empty strings on startup/UI sync unless explicitly cleared
+        val effectiveApiKey = when {
+            apiKey.trim().isNotBlank() -> apiKey.trim()
+            clearApiKey || backendUrl.trim().isBlank() -> ""
+            else -> existingPrimaryKey
+        }
+        val effectiveBackupApiKey = when {
+            backupApiKey.trim().isNotBlank() -> backupApiKey.trim()
+            clearBackupApiKey || backupBackendUrl.trim().isBlank() -> ""
+            else -> existingBackupKey
+        }
+
         prefs.edit().apply {
             this.putString("backend_url", backendUrl)
-            this.putString("api_key", apiKey)
+            this.putString("api_key", effectiveApiKey)
             this.putString(PREF_BACKUP_URL, backupBackendUrl)
-            this.putString(PREF_BACKUP_API_KEY, backupApiKey)
+            this.putString(PREF_BACKUP_API_KEY, effectiveBackupApiKey)
             this.putBoolean(PREF_AUTO_SWITCH_BACKUP, autoSwitchToBackup)
             this.putBoolean(PREF_KEEP_BACKUP_AWAKE, keepBackupAwake)
             if (!autoSwitchToBackup || backupBackendUrl.trim().isBlank()) {
@@ -2961,7 +2990,7 @@ class VideoDownloaderPlugin : Plugin() {
 
         FloatingBubbleService.instance?.updateSettings(
             backendUrl,
-            apiKey,
+            effectiveApiKey,
             defaultQuality,
             autoDownload,
             floatingAutoClear,
@@ -2972,7 +3001,7 @@ class VideoDownloaderPlugin : Plugin() {
             floatingSize,
             floatingOpacity,
             backupBackendUrl,
-            backupApiKey,
+            effectiveBackupApiKey,
             autoSwitchToBackup,
             keepBackupAwake
         )
@@ -3266,9 +3295,9 @@ class VideoDownloaderPlugin : Plugin() {
         val quality = call.getString("quality") ?: "best"
         val rawTitle = call.getString("title") ?: "video"
         val backendUrl = call.getString("backendUrl") ?: ""
-        val apiKey = call.getString("apiKey")
-        val backupBackendUrl = call.getString("backupBackendUrl")
-        val backupApiKey = call.getString("backupApiKey")
+        val apiKey = call.getString("apiKey")?.trim()?.takeIf { it.isNotEmpty() }
+        val backupBackendUrl = call.getString("backupBackendUrl")?.trim()?.takeIf { it.isNotEmpty() }
+        val backupApiKey = call.getString("backupApiKey")?.trim()?.takeIf { it.isNotEmpty() }
         val autoSwitchToBackup = if (call.data.has("autoSwitchToBackup")) {
             call.getBoolean("autoSwitchToBackup", true)
         } else {

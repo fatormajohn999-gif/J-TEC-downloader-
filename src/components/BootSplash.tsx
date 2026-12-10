@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { OmniDropLogo } from './OmniDropLogo';
 
 interface BootSplashProps {
   reduceAnimations?: boolean;
@@ -41,19 +42,18 @@ export const BootSplash: React.FC<BootSplashProps> = ({
 
   return (
     <div
-      className={`fixed inset-0 z-[100] bg-black flex flex-col items-center justify-center px-6 transition-opacity duration-250 ${
+      className={`fixed inset-0 z-[100] bg-[#111214] flex flex-col items-center justify-center px-6 transition-opacity duration-250 ${
         fadingOut ? 'opacity-0 pointer-events-none' : 'opacity-100'
       }`}
     >
-      <div className="w-full max-w-xs flex flex-col items-center space-y-6">
-        <div className="w-16 h-16 rounded-2xl bg-[#161616] border border-white/[0.08] flex items-center justify-center">
-          <span className="text-2xl text-accent font-extrabold">▶</span>
-        </div>
+      <div className="w-full max-w-xs flex flex-col items-center space-y-5">
+        <OmniDropLogo
+          variant="full"
+          showBackground={false}
+          className="w-64 h-64 -mb-6"
+        />
 
-        <div className="text-center space-y-1">
-          <div className="font-display text-xl font-extrabold tracking-tight text-white">
-            OmniDrop
-          </div>
+        <div className="text-center">
           <div className="text-xs text-neutral-400">
             Preparing your media library
           </div>

@@ -15,6 +15,7 @@ data class HttpResponseData(
     val bodyBytes: ByteArray? = null,
     val errorDetail: String? = null,
     val isTimeout: Boolean = false,
+    val isConnectTimeout: Boolean = false,
     val isNoInternet: Boolean = false,
     val isConnectionError: Boolean = false,
     val friendlyError: String = "",

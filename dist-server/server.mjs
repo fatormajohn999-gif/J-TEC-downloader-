@@ -162,10 +162,30 @@ var app = express2();
 app.set("trust proxy", 1);
 var PORT = parseInt(process.env.PORT || "3000", 10);
 var APP_API_KEY = (process.env.APP_API_KEY || "").trim();
+function isExecutableFile(filePath) {
+  try {
+    fs2.accessSync(filePath, fs2.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function resolveYtdlpBin(candidates) {
+  for (const candidate of candidates) {
+    if (!fs2.existsSync(candidate)) continue;
+    if (isExecutableFile(candidate)) return candidate;
+    try {
+      fs2.chmodSync(candidate, 493);
+      if (isExecutableFile(candidate)) return candidate;
+    } catch {
+    }
+  }
+  return "yt-dlp";
+}
 var LOCAL_YTDLP = path2.resolve(ROOT_DIR, "bin/yt-dlp");
-var YTDLP_BIN = fs2.existsSync(LOCAL_YTDLP) ? LOCAL_YTDLP : fs2.existsSync("/tmp/yt-dlp") ? "/tmp/yt-dlp" : "yt-dlp";
+var YTDLP_BIN = resolveYtdlpBin([LOCAL_YTDLP, "/tmp/yt-dlp"]);
 var devAuth = createDevAuthController({ ytdlpBinPath: YTDLP_BIN });
-var ytdlpReady = YTDLP_BIN === "yt-dlp" || fs2.existsSync(YTDLP_BIN);
+var ytdlpReady = YTDLP_BIN === "yt-dlp" || isExecutableFile(YTDLP_BIN);
 console.log(
   `[OmniDrop Startup] Initializing server (pid=${process.pid}, env=${process.env.NODE_ENV || "development"}, port=${PORT}, ytdlpReady=${ytdlpReady}, apiKeyProtected=${Boolean(APP_API_KEY)}, devRoutes=[/api/dev,/dev]).`
 );
@@ -331,7 +351,8 @@ var handleInfo = async (req, res) => {
         return res.status(500).json({ error: "Failed to parse video metadata response." });
       }
     });
-    child.on("error", () => {
+    child.on("error", (err) => {
+      console.error(`[OmniDrop Extractor] /info spawn failed (code=${err?.code || "UNKNOWN"})`);
       return res.status(500).json({ error: "Failed to spawn video extractor service." });
     });
   } catch (err) {
@@ -430,7 +451,8 @@ var handleDownload = async (req, res) => {
       res.on("finish", cleanup);
       res.on("error", cleanup);
     });
-    child.on("error", () => {
+    child.on("error", (err) => {
+      console.error(`[OmniDrop Extractor] /download spawn failed (code=${err?.code || "UNKNOWN"})`);
       return res.status(500).json({ error: "Failed to execute video download processor." });
     });
   } catch (err) {
