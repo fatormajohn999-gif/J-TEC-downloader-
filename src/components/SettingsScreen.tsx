@@ -14,6 +14,10 @@ import {
   AlertTriangle,
   X,
   Compass,
+  Server,
+  CheckCircle2,
+  AlertCircle,
+  Check,
 } from 'lucide-react';
 import {
   AccentTheme,
@@ -32,6 +36,11 @@ import {
   setSkippedUpdateVersion,
   getCachedUpdateInfo,
 } from '../services/updateService';
+import {
+  validateBackendUrl,
+  testDirectBackendConnection,
+  DirectConnectionState,
+} from '../services/api';
 import { Capacitor } from '@capacitor/core';
 
 interface SettingsScreenProps {
@@ -98,6 +107,31 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   onOpenSetupGuide,
 }) => {
   const isNative = Capacitor.isNativePlatform();
+
+  // Single Direct Backend Server state
+  const [backendUrlInput, setBackendUrlInput] = useState<string>(settings.backendUrl || '');
+  const [backendSavedMsg, setBackendSavedMsg] = useState<string | null>(null);
+  const [backendSaveError, setBackendSaveError] = useState<string | null>(null);
+  const [connState, setConnState] = useState<DirectConnectionState>('idle');
+  const [connMessage, setConnMessage] = useState<string>('');
+  const [connLatencyMs, setConnLatencyMs] = useState<number | null>(null);
+  const [lastConnectedAt, setLastConnectedAt] = useState<number | undefined>(settings.lastConnectedAt);
+  const [isTestingBackend, setIsTestingBackend] = useState<boolean>(false);
+  const connAbortRef = React.useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    setBackendUrlInput(settings.backendUrl || '');
+  }, [settings.backendUrl]);
+
+  useEffect(() => {
+    setLastConnectedAt(settings.lastConnectedAt);
+  }, [settings.lastConnectedAt]);
+
+  useEffect(() => {
+    return () => {
+      connAbortRef.current?.abort();
+    };
+  }, []);
 
   // Appearance state
   const [accentColor, setAccentColor] = useState<AccentTheme>(settings.accentColor || 'orange');
@@ -350,6 +384,152 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
     onUpdateSettings(updated);
   };
 
+  const handleSaveBackendUrl = () => {
+    setBackendSavedMsg(null);
+    setBackendSaveError(null);
+    const trimmed = backendUrlInput.trim();
+    const validation = validateBackendUrl(trimmed);
+    if (!validation.valid) {
+      setBackendSaveError(validation.error || 'Please enter a valid HTTPS backend URL.');
+      return;
+    }
+    const normalized = validation.normalizedUrl;
+    const isSameAsSaved = normalized === (settings.backendUrl || '').trim();
+    setBackendUrlInput(normalized);
+    const nextConnectedAt = isSameAsSaved ? lastConnectedAt : undefined;
+    if (!isSameAsSaved) {
+      setLastConnectedAt(undefined);
+      setConnState('idle');
+      setConnMessage('');
+      setConnLatencyMs(null);
+    }
+    persistSettings({
+      backendUrl: normalized,
+      gatewayUrl: '',
+      backupBackendUrl: '',
+      autoSwitchToBackup: false,
+      keepBackupAwake: false,
+      lastConnectedAt: nextConnectedAt,
+    });
+    setBackendSavedMsg('Saved locally on this device.');
+    setTimeout(() => setBackendSavedMsg(null), 3500);
+  };
+
+  const handleTestBackendConnection = async () => {
+    setBackendSaveError(null);
+    setBackendSavedMsg(null);
+    const validation = validateBackendUrl(backendUrlInput);
+    if (!validation.valid) {
+      setConnState('invalid_url');
+      setConnMessage(validation.error || 'Please enter a valid HTTPS backend URL.');
+      setConnLatencyMs(null);
+      return;
+    }
+
+    connAbortRef.current?.abort();
+    const controller = new AbortController();
+    connAbortRef.current = controller;
+
+    setIsTestingBackend(true);
+    setConnState('connecting');
+    setConnMessage('Connecting to server...');
+    setConnLatencyMs(null);
+
+    try {
+      const result = await testDirectBackendConnection(validation.normalizedUrl, {
+        initialTimeoutMs: 10_000,
+        maxWakeDurationMs: 90_000,
+        signal: controller.signal,
+        onProgress: (p) => {
+          setConnState(p.state);
+          setConnMessage(p.message);
+        },
+      });
+      setConnState(result.state);
+      setConnMessage(result.message);
+      setConnLatencyMs(result.ok ? result.latencyMs : null);
+      if (result.ok) {
+        // Persist lastConnectedAt only when this matches the saved URL; never erase saved URL on failure
+        if (result.normalizedUrl === (settings.backendUrl || '').trim()) {
+          setLastConnectedAt(result.checkedAt);
+          persistSettings({ lastConnectedAt: result.checkedAt });
+        }
+      }
+    } finally {
+      if (connAbortRef.current === controller) {
+        connAbortRef.current = null;
+      }
+      setIsTestingBackend(false);
+    }
+  };
+
+  const handleCancelConnectionTest = () => {
+    connAbortRef.current?.abort();
+    setIsTestingBackend(false);
+    setConnState('idle');
+    setConnMessage('Connection test cancelled.');
+  };
+
+  const formatConnectionTimestamp = (ts?: number): string => {
+    if (!ts || ts <= 0) return 'Never';
+    const diffSec = Math.floor((Date.now() - ts) / 1000);
+    if (diffSec < 60) return 'Just now';
+    if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+    return new Date(ts).toLocaleString([], {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  };
+
+  const connectionStatusLabel = (() => {
+    switch (connState) {
+      case 'connecting':
+        return 'Connecting...';
+      case 'waking':
+        return 'Waking server';
+      case 'online':
+        return 'Connected';
+      case 'no_internet':
+        return 'No internet';
+      case 'dns_failure':
+        return 'DNS failure';
+      case 'timeout':
+        return 'Connection timeout';
+      case 'sleeping':
+        return 'Server sleeping';
+      case 'auth_error':
+        return 'Authentication failed';
+      case 'http_error':
+        return 'Server error';
+      case 'invalid_url':
+        return 'Invalid backend URL';
+      default:
+        return settings.backendUrl ? 'Not tested' : 'Not configured';
+    }
+  })();
+
+  const connectionStatusTone = (() => {
+    switch (connState) {
+      case 'online':
+        return 'text-emerald-400';
+      case 'connecting':
+      case 'waking':
+      case 'sleeping':
+        return 'text-amber-400';
+      case 'no_internet':
+      case 'dns_failure':
+      case 'timeout':
+      case 'auth_error':
+      case 'http_error':
+      case 'invalid_url':
+        return 'text-red-400';
+      default:
+        return 'text-neutral-400';
+    }
+  })();
+
   const handleToggleBubble = async () => {
     try {
       if (!isBubbleActive) {
@@ -508,6 +688,126 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
       <div className="pt-1 px-0.5">
         <h2 className="text-lg font-bold text-white">Settings</h2>
       </div>
+
+      {/* 0. BACKEND SERVER (Single Direct Backend) */}
+      <section className="vis-surface rounded-2xl p-4 space-y-3">
+        <div className="flex items-center justify-between gap-2 pb-2 border-b border-white/[0.06]">
+          <div className="flex items-center gap-2 min-w-0">
+            <Server className="w-4 h-4 text-accent shrink-0" />
+            <h3 className="text-sm font-bold text-white truncate">Backend Server</h3>
+          </div>
+          <span className={`text-xs font-medium shrink-0 ${connectionStatusTone}`}>
+            {connectionStatusLabel}
+          </span>
+        </div>
+
+        <div className="space-y-2.5">
+          <div>
+            <label htmlFor="backend-server-url" className="block text-sm font-medium text-white mb-1">
+              Backend URL
+            </label>
+            <p className="text-xs text-neutral-400 mb-2 leading-snug">
+              Paste your HTTPS downloader server URL (for example your Render service URL).
+            </p>
+            <input
+              id="backend-server-url"
+              type="url"
+              inputMode="url"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              value={backendUrlInput}
+              onChange={(e) => {
+                setBackendUrlInput(e.target.value);
+                if (backendSaveError) setBackendSaveError(null);
+                if (backendSavedMsg) setBackendSavedMsg(null);
+                if (connState !== 'idle' && !isTestingBackend) {
+                  setConnState('idle');
+                  setConnMessage('');
+                  setConnLatencyMs(null);
+                }
+              }}
+              placeholder="https://your-service.onrender.com"
+              className="vis-input w-full px-3.5 py-2.5 rounded-xl text-sm"
+            />
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleSaveBackendUrl}
+              className="vis-btn flex-1 py-2.5 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5"
+            >
+              <Check className="w-3.5 h-3.5" />
+              <span>Save</span>
+            </button>
+            {isTestingBackend ? (
+              <button
+                type="button"
+                onClick={handleCancelConnectionTest}
+                className="vis-btn-secondary flex-1 py-2.5 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5"
+              >
+                <X className="w-3.5 h-3.5" />
+                <span>Cancel</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={handleTestBackendConnection}
+                className="vis-btn-secondary flex-1 py-2.5 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Test Connection</span>
+              </button>
+            )}
+          </div>
+
+          {backendSavedMsg && (
+            <div className="flex items-center gap-2 text-xs text-emerald-400">
+              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+              <span>{backendSavedMsg}</span>
+            </div>
+          )}
+
+          {backendSaveError && (
+            <div className="p-2.5 rounded-xl bg-red-500/10 border border-red-500/20 flex items-start gap-2 text-xs text-red-300 leading-snug">
+              <AlertCircle className="w-3.5 h-3.5 text-red-400 shrink-0 mt-0.5" />
+              <span>{backendSaveError}</span>
+            </div>
+          )}
+
+          {(isTestingBackend || connMessage) && (
+            <div
+              className={`p-2.5 rounded-xl border flex items-start gap-2 text-xs leading-snug ${
+                connState === 'online'
+                  ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-300'
+                  : connState === 'connecting' || connState === 'waking' || connState === 'sleeping'
+                  ? 'bg-amber-500/10 border-amber-500/20 text-amber-200'
+                  : connState === 'idle'
+                  ? 'bg-white/[0.04] border-white/[0.08] text-neutral-300'
+                  : 'bg-red-500/10 border-red-500/20 text-red-300'
+              }`}
+            >
+              {isTestingBackend ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0 mt-0.5" />
+              ) : connState === 'online' ? (
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
+              ) : (
+                <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              )}
+              <span>{connMessage}</span>
+            </div>
+          )}
+
+          <div className="pt-1 flex items-center justify-between text-xs text-neutral-400 border-t border-white/[0.06]">
+            <span>Last successful connection</span>
+            <span className="text-neutral-200 tabular-nums">
+              {formatConnectionTimestamp(lastConnectedAt)}
+              {connState === 'online' && connLatencyMs !== null ? ` (${connLatencyMs} ms)` : ''}
+            </span>
+          </div>
+        </div>
+      </section>
 
       {/* 1. DOWNLOADS */}
       <section className="vis-surface rounded-2xl p-4 space-y-3">

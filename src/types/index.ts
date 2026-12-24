@@ -74,6 +74,7 @@ export type MobileDataPromptMb = 'off' | 50 | 100 | 200;
 export interface AppSettings {
   gatewayUrl?: string;
   backendUrl: string;
+  lastConnectedAt?: number;
   apiKey: string;
   gatewayAName?: string;
   backupBackendUrl?: string;

@@ -950,10 +950,11 @@ class FloatingBubbleService : Service() {
             autoDownloadEnabled = p.getBoolean(PREF_AUTO_DOWNLOAD, true)
             backendUrl = p.getString(PREF_BACKEND_URL, "") ?: ""
             apiKey = p.getString(PREF_API_KEY, "") ?: ""
-            backupBackendUrl = p.getString(PREF_BACKUP_URL, "") ?: ""
-            backupApiKey = p.getString(PREF_BACKUP_API_KEY, "") ?: ""
-            autoSwitchToBackup = p.getBoolean(PREF_AUTO_SWITCH_BACKUP, true)
-            keepBackupAwake = p.getBoolean(PREF_KEEP_BACKUP_AWAKE, false)
+            // Single direct backend mode: ignore legacy backup/failover prefs on startup
+            backupBackendUrl = ""
+            backupApiKey = ""
+            autoSwitchToBackup = false
+            keepBackupAwake = false
             defaultQuality = p.getString(PREF_DEFAULT_QUALITY, "best") ?: "best"
             autoClearEnabled = p.getBoolean(PREF_FLOATING_AUTO_CLEAR, true)
             vibrateEnabled = p.getBoolean(PREF_FLOATING_VIBRATE, true)
@@ -1001,18 +1002,11 @@ class FloatingBubbleService : Service() {
     ) {
         backendUrl = newUrl.trim()
         apiKey = newApiKey.trim()
-        if (newBackupUrl != null) {
-            backupBackendUrl = newBackupUrl.trim()
-        }
-        if (newBackupApiKey != null) {
-            backupApiKey = newBackupApiKey.trim()
-        }
-        if (newAutoSwitchToBackup != null) {
-            autoSwitchToBackup = newAutoSwitchToBackup
-        }
-        if (newKeepBackupAwake != null) {
-            keepBackupAwake = newKeepBackupAwake
-        }
+        // Single direct backend mode: disable legacy backup URL & background keep-alive pings
+        backupBackendUrl = ""
+        backupApiKey = ""
+        autoSwitchToBackup = false
+        keepBackupAwake = false
         defaultQuality = newQuality
         autoDownloadEnabled = newAutoDownload
         autoClearEnabled = newAutoClear
@@ -1031,10 +1025,10 @@ class FloatingBubbleService : Service() {
         prefs?.edit()?.apply {
             this.putString(PREF_BACKEND_URL, backendUrl)
             this.putString(PREF_API_KEY, apiKey)
-            this.putString(PREF_BACKUP_URL, backupBackendUrl)
-            this.putString(PREF_BACKUP_API_KEY, backupApiKey)
-            this.putBoolean(PREF_AUTO_SWITCH_BACKUP, autoSwitchToBackup)
-            this.putBoolean(PREF_KEEP_BACKUP_AWAKE, keepBackupAwake)
+            this.putString(PREF_BACKUP_URL, "")
+            this.putString(PREF_BACKUP_API_KEY, "")
+            this.putBoolean(PREF_AUTO_SWITCH_BACKUP, false)
+            this.putBoolean(PREF_KEEP_BACKUP_AWAKE, false)
             this.putString(PREF_DEFAULT_QUALITY, defaultQuality)
             this.putBoolean(PREF_AUTO_DOWNLOAD, autoDownloadEnabled)
             this.putBoolean(PREF_FLOATING_AUTO_CLEAR, autoClearEnabled)
@@ -4467,30 +4461,6 @@ class FloatingBubbleService : Service() {
                 } catch (_: Throwable) {}
             }
 
-            // Optional keep-alive ping for backup server (only if "Keep backup awake too" is enabled)
-            val backupSnap = VideoDownloaderPlugin.normalizeBaseServerUrl(backupBackendUrl)
-            val backupKeySnap = backupApiKey.trim()
-            if (keepBackupAwake && backupSnap.isNotBlank() && backupSnap != VideoDownloaderPlugin.normalizeBaseServerUrl(urlSnapshot)) {
-                try {
-                    val backupEndpoint = "$backupSnap/health"
-                    val backupHeaders = HashMap<String, String>().apply {
-                        this["User-Agent"] = "OmniDrop-KeepAlive/1.0"
-                        if (backupKeySnap.isNotBlank()) {
-                            this["x-api-key"] = backupKeySnap
-                        }
-                    }
-                    VideoDownloaderPlugin.httpRequest(
-                        context = this@FloatingBubbleService,
-                        method = "GET",
-                        url = backupEndpoint,
-                        headers = backupHeaders,
-                        connectTimeoutMs = 15000,
-                        readTimeoutMs = 20000,
-                        streamBody = false
-                    )
-                } catch (_: Throwable) {}
-            }
-
             if (!isServiceDestroyed) {
                 keepAliveHandler?.postDelayed(keepAliveRunnable, KEEP_ALIVE_INTERVAL_MS)
             }
@@ -4507,22 +4477,15 @@ class FloatingBubbleService : Service() {
     fun refreshActiveServerUI() {
         mainHandler.post {
             try {
-                val role = VideoDownloaderPlugin.getStickyActiveRole(this@FloatingBubbleService)
-                if (role == "backup" && backupBackendUrl.trim().isNotBlank() && autoSwitchToBackup) {
-                    activeServerStatusText?.text = "BACKUP"
-                    activeServerStatusText?.setTextColor(Color.parseColor("#FBBF24"))
-                    activeServerLedDot?.background = createCircleDrawable(Color.parseColor("#F59E0B"))
-                } else {
-                    activeServerStatusText?.text = "PRIMARY"
-                    activeServerStatusText?.setTextColor(Color.parseColor("#FF8A65"))
-                    val dotColor = when {
-                        backendUrl.trim().isBlank() -> Color.parseColor("#64748B")
-                        keepAliveLastStatus == "NO_RESPONSE" || keepAliveLastStatus == "OFFLINE" -> Color.parseColor("#EF4444")
-                        keepAliveLastStatus == "OK" -> Color.parseColor("#10B981")
-                        else -> Color.parseColor("#FF5722")
-                    }
-                    activeServerLedDot?.background = createCircleDrawable(dotColor)
+                activeServerStatusText?.text = "BACKEND"
+                activeServerStatusText?.setTextColor(Color.parseColor("#FF8A65"))
+                val dotColor = when {
+                    backendUrl.trim().isBlank() -> Color.parseColor("#64748B")
+                    keepAliveLastStatus == "NO_RESPONSE" || keepAliveLastStatus == "OFFLINE" -> Color.parseColor("#EF4444")
+                    keepAliveLastStatus == "OK" -> Color.parseColor("#10B981")
+                    else -> Color.parseColor("#FF5722")
                 }
+                activeServerLedDot?.background = createCircleDrawable(dotColor)
             } catch (_: Throwable) {}
         }
     }
@@ -4532,23 +4495,15 @@ class FloatingBubbleService : Service() {
         val hasUrl = backendUrl.trim().isNotBlank()
         val timeFormat = SimpleDateFormat("HH:mm", Locale.getDefault())
 
-        // Refresh active server badge (PRIMARY vs BACKUP)
-        val stickyRole = VideoDownloaderPlugin.getStickyActiveRole(this@FloatingBubbleService)
-        if (stickyRole == "backup" && backupBackendUrl.trim().isNotBlank() && autoSwitchToBackup) {
-            activeServerStatusText?.text = "BACKUP"
-            activeServerStatusText?.setTextColor(Color.parseColor("#FBBF24"))
-            activeServerLedDot?.background = createCircleDrawable(Color.parseColor("#F59E0B"))
-        } else {
-            activeServerStatusText?.text = "PRIMARY"
-            activeServerStatusText?.setTextColor(Color.parseColor("#FF8A65"))
-            val dotColor = when {
-                !hasUrl -> Color.parseColor("#64748B")
-                keepAliveLastStatus == "NO_RESPONSE" || keepAliveLastStatus == "OFFLINE" -> Color.parseColor("#EF4444")
-                keepAliveLastStatus == "OK" -> Color.parseColor("#10B981")
-                else -> Color.parseColor("#FF5722")
-            }
-            activeServerLedDot?.background = createCircleDrawable(dotColor)
+        activeServerStatusText?.text = "BACKEND"
+        activeServerStatusText?.setTextColor(Color.parseColor("#FF8A65"))
+        val dotColor = when {
+            !hasUrl -> Color.parseColor("#64748B")
+            keepAliveLastStatus == "NO_RESPONSE" || keepAliveLastStatus == "OFFLINE" -> Color.parseColor("#EF4444")
+            keepAliveLastStatus == "OK" -> Color.parseColor("#10B981")
+            else -> Color.parseColor("#FF5722")
         }
+        activeServerLedDot?.background = createCircleDrawable(dotColor)
 
         // 1. LED + Keep-Alive label
         if (isTabEnabled && hasUrl && !isServiceDestroyed) {

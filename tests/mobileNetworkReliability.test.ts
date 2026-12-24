@@ -174,37 +174,37 @@ test('SIMULATED: temporary packet loss during inspection retries and recovers', 
   }
 });
 
-test('SIMULATED: DNS failure on primary fails over immediately to backup', async () => {
+test('SIMULATED: DNS failure on configured backend fails cleanly without silent backup failover', async () => {
   const calledUrls: string[] = [];
   const origFetch = globalThis.fetch;
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     const url = String(input);
     calledUrls.push(url);
-    if (url.includes('primary-sim.example.com')) {
-      const dnsErr = new Error('getaddrinfo ENOTFOUND primary-sim.example.com');
-      (dnsErr as any).cause = { code: 'ENOTFOUND' };
-      throw dnsErr;
-    }
-    return new Response(JSON.stringify(makeInfoJson('Backup Saved The Day')), {
-      status: 200,
-      headers: { 'Content-Type': 'application/json' },
-    });
+    const dnsErr = new Error('getaddrinfo ENOTFOUND primary-sim.example.com');
+    (dnsErr as any).cause = { code: 'ENOTFOUND' };
+    throw dnsErr;
   }) as typeof fetch;
 
   try {
-    const info = await fetchVideoInfo('https://www.tiktok.com/@user/video/456789', BASE_SETTINGS, {
-      maxRetriesPerServer: 2,
-      baseRetryDelayMs: 10,
-      maxRetryDelayMs: 20,
-    });
-    assert.equal(info.title, 'Backup Saved The Day');
-    assert.equal(calledUrls.length, 2);
-    assert.ok(calledUrls[0].includes('primary-sim.example.com'));
-    assert.ok(calledUrls[1].includes('backup-sim.example.com'));
+    await assert.rejects(
+      () =>
+        fetchVideoInfo('https://www.tiktok.com/@user/video/456789', BASE_SETTINGS, {
+          maxRetriesPerServer: 2,
+          baseRetryDelayMs: 10,
+          maxRetryDelayMs: 20,
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof OmniDropNetworkError);
+        assert.equal(err.code, 'DNS_FAILURE');
+        return true;
+      }
+    );
+    assert.ok(calledUrls.length >= 1);
+    assert.ok(calledUrls.every((u) => u.includes('primary-sim.example.com')));
+    assert.ok(calledUrls.every((u) => !u.includes('backup-sim.example.com')));
     const diags = getRecentNetworkDiagnostics();
     assert.equal(diags[0].errorCategory, 'DNS_FAILURE');
-    assert.equal(diags[1].failoverUsed, true);
-    assert.equal(diags[1].serverRole, 'backup');
+    assert.equal(diags[0].failoverUsed, false);
   } finally {
     globalThis.fetch = origFetch;
   }
@@ -313,11 +313,11 @@ test('SIMULATED: permanent 4xx error is NOT retried', async () => {
   }
 });
 
-test('SIMULATED: both servers down fails cleanly without infinite loop', async () => {
-  let calls = 0;
+test('SIMULATED: configured backend down fails cleanly without infinite loop or backup failover', async () => {
+  const calledUrls: string[] = [];
   const origFetch = globalThis.fetch;
-  globalThis.fetch = (async () => {
-    calls++;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    calledUrls.push(String(input));
     return new Response('Bad Gateway', { status: 502 });
   }) as typeof fetch;
 
@@ -336,7 +336,8 @@ test('SIMULATED: both servers down fails cleanly without infinite loop', async (
         return true;
       }
     );
-    assert.equal(calls, 4); // 2 attempts primary + 2 attempts backup
+    assert.equal(calledUrls.length, 2); // 2 attempts against single configured backend only
+    assert.ok(calledUrls.every((u) => u.includes('primary-sim.example.com')));
   } finally {
     globalThis.fetch = origFetch;
   }

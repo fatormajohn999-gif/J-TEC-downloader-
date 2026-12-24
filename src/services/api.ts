@@ -116,9 +116,21 @@ export function isSupportedUrl(url: string): boolean {
   }
 }
 
+export function extractFirstUrl(rawText: string): string {
+  if (!rawText || typeof rawText !== 'string') return '';
+  const trimmed = rawText.trim();
+  const matches = trimmed.match(/https?:\/\/[^\s<>"']+/gi);
+  if (!matches || matches.length === 0) return trimmed;
+  const cleaned = matches
+    .map((m) => m.replace(/[).,!?;:\]\}]+$/g, ''))
+    .filter(Boolean);
+  const firstSupported = cleaned.find((m) => isSupportedUrl(m));
+  return firstSupported || cleaned[0] || trimmed;
+}
+
 export function normalizeUrl(rawUrl: string): string {
   if (!rawUrl || typeof rawUrl !== 'string') return '';
-  const trimmed = rawUrl.trim();
+  const trimmed = extractFirstUrl(rawUrl);
   try {
     const parsed = new URL(trimmed);
     const host = parsed.hostname.toLowerCase();
@@ -166,6 +178,85 @@ export function detectPlatform(url: string): PlatformType {
   return 'other';
 }
 
+export interface BackendUrlValidationResult {
+  valid: boolean;
+  normalizedUrl: string;
+  error?: string;
+}
+
+export function validateBackendUrl(rawUrl: string): BackendUrlValidationResult {
+  if (!rawUrl || typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    return {
+      valid: false,
+      normalizedUrl: '',
+      error: 'Please enter a backend server URL (for example https://your-service.onrender.com).',
+    };
+  }
+  let candidate = rawUrl.trim();
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(candidate)) {
+    // Has an explicit scheme; validate below
+  } else if (candidate.includes('://')) {
+    return {
+      valid: false,
+      normalizedUrl: '',
+      error: 'Invalid backend URL format. Use https:// followed by your server hostname.',
+    };
+  } else {
+    candidate = 'https://' + candidate;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    return {
+      valid: false,
+      normalizedUrl: '',
+      error: 'Invalid backend URL format. Example: https://your-service.onrender.com',
+    };
+  }
+
+  const protocol = parsed.protocol.toLowerCase();
+  const host = parsed.hostname.toLowerCase();
+  const isLocalHost =
+    host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+
+  if (protocol !== 'https:' && protocol !== 'http:') {
+    return {
+      valid: false,
+      normalizedUrl: '',
+      error: 'Backend URL must use https://.',
+    };
+  }
+  if (protocol === 'http:' && !isLocalHost) {
+    return {
+      valid: false,
+      normalizedUrl: '',
+      error: 'Please use an HTTPS backend URL (https://...) for secure connections.',
+    };
+  }
+  if (!host || (!isLocalHost && !host.includes('.'))) {
+    return {
+      valid: false,
+      normalizedUrl: '',
+      error: 'Please enter a valid server hostname (for example https://your-service.onrender.com).',
+    };
+  }
+  if (parsed.username || parsed.password) {
+    return {
+      valid: false,
+      normalizedUrl: '',
+      error: 'Backend URL must not include embedded credentials.',
+    };
+  }
+
+  const cleanPath = parsed.pathname.replace(/\/+$/, '');
+  return {
+    valid: true,
+    normalizedUrl: `${parsed.origin}${cleanPath}`,
+  };
+}
+
 export function cleanBackendUrl(rawUrl: string): string {
   if (!rawUrl || !rawUrl.trim()) return '';
   let url = rawUrl.trim();
@@ -175,10 +266,14 @@ export function cleanBackendUrl(rawUrl: string): string {
   return url.replace(/\/+$/, '');
 }
 
+/**
+ * Single direct backend mode: always returns the user-configured backendUrl.
+ * Legacy gatewayUrl is ignored so developer settings cannot override normal app traffic.
+ */
 export function getEffectivePrimaryUrl(
-  settings: Pick<AppSettings, 'gatewayUrl' | 'backendUrl'>
+  settings: Pick<AppSettings, 'backendUrl' | 'gatewayUrl'>
 ): string {
-  return cleanBackendUrl(settings.gatewayUrl || settings.backendUrl || '');
+  return cleanBackendUrl(settings.backendUrl || '');
 }
 
 export interface ServerTarget {
@@ -193,27 +288,12 @@ export function buildCandidateServers(
 ): ServerTarget[] {
   const isNative = options?.isNative ?? Capacitor.isNativePlatform();
   const primaryBase = getEffectivePrimaryUrl(settings);
-  const backupBase = cleanBackendUrl(settings.backupBackendUrl || '');
-  const autoSwitch = settings.autoSwitchToBackup ?? true;
-  const hasPrimary = Boolean(primaryBase);
-  const hasBackup = Boolean(backupBase) && (autoSwitch || !hasPrimary);
-
-  const primaryTarget: ServerTarget | null = hasPrimary || !isNative
-    ? { role: 'primary', baseUrl: primaryBase, apiKey: (settings.apiKey || '').trim() }
-    : null;
-  const backupTarget: ServerTarget | null = hasBackup
-    ? { role: 'backup', baseUrl: backupBase, apiKey: (settings.backupApiKey || '').trim() }
-    : null;
-
-  const active = options?.stickyActive ?? getStickyActiveServer(settings);
-  if (active === 'backup' && backupTarget) {
-    return primaryTarget ? [backupTarget, primaryTarget] : [backupTarget];
+  if (primaryBase) {
+    return [{ role: 'primary', baseUrl: primaryBase, apiKey: (settings.apiKey || '').trim() }];
   }
-  if (primaryTarget && backupTarget) {
-    return [primaryTarget, backupTarget];
+  if (!isNative) {
+    return [{ role: 'primary', baseUrl: '', apiKey: (settings.apiKey || '').trim() }];
   }
-  if (primaryTarget) return [primaryTarget];
-  if (backupTarget) return [backupTarget];
   return [];
 }
 
@@ -244,43 +324,13 @@ export function getAuthServerCandidates(
 ): AuthServerCandidate[] {
   const isNative = options?.isNative ?? Capacitor.isNativePlatform();
   const primaryBase = getEffectivePrimaryUrl(settings);
-  const backupBase = cleanBackendUrl(settings.backupBackendUrl || '');
-  const autoSwitch = settings.autoSwitchToBackup ?? true;
-  const active = options?.stickyActive ?? getStickyActiveServer(settings);
-
   const list: AuthServerCandidate[] = [];
-  const pushUnique = (role: 'primary' | 'backup', baseUrl: string) => {
-    if (!list.some((item) => item.baseUrl === baseUrl)) {
-      list.push({ role, baseUrl });
-    }
-  };
-
-  if (isNative) {
-    const hasPrimary = Boolean(primaryBase);
-    const hasBackup = Boolean(backupBase) && (autoSwitch || !hasPrimary);
-
-    if (active === 'backup' && hasBackup) {
-      pushUnique('backup', backupBase);
-      if (hasPrimary) pushUnique('primary', primaryBase);
-    } else {
-      if (hasPrimary) pushUnique('primary', primaryBase);
-      if (hasBackup) pushUnique('backup', backupBase);
-    }
-    return list;
+  if (primaryBase) {
+    list.push({ role: 'primary', baseUrl: primaryBase });
   }
-
-  // Web / PWA: honor configured primary/backup first (respecting sticky backup), then same-origin ''
-  const hasPrimary = Boolean(primaryBase);
-  const hasBackup = Boolean(backupBase) && (autoSwitch || !hasPrimary);
-
-  if (active === 'backup' && hasBackup) {
-    pushUnique('backup', backupBase);
-    if (hasPrimary) pushUnique('primary', primaryBase);
-  } else {
-    if (hasPrimary) pushUnique('primary', primaryBase);
-    if (hasBackup) pushUnique('backup', backupBase);
+  if (!isNative && !list.some((item) => item.baseUrl === '')) {
+    list.push({ role: 'primary', baseUrl: '' });
   }
-  pushUnique('primary', '');
   return list;
 }
 
@@ -310,61 +360,32 @@ export async function resolveAuthoritativeServerConfig(
     const nativeCfg = await fetchNativeCfg().catch(() => null);
 
     if (nativeCfg) {
-      const nativePrimary = cleanBackendUrl(nativeCfg.gatewayUrl || nativeCfg.backendUrl || '');
-      const nativeBackup = cleanBackendUrl(nativeCfg.backupBackendUrl || '');
-      const nativeAutoSwitch =
-        typeof nativeCfg.autoSwitchToBackup === 'boolean'
-          ? nativeCfg.autoSwitchToBackup
-          : settings.autoSwitchToBackup ?? true;
-      const nativeSticky: 'primary' | 'backup' =
-        options?.stickyActive ??
-        (nativeCfg.activeServer === 'backup' && nativeAutoSwitch && Boolean(nativeBackup)
-          ? 'backup'
-          : 'primary');
-
-      const cleanedNativeCandidates: AuthServerCandidate[] = [];
-      if (Array.isArray(nativeCfg.candidates)) {
-        for (const item of nativeCfg.candidates) {
-          const clean = cleanBackendUrl(item?.baseUrl || '');
-          const role: 'primary' | 'backup' = item?.role === 'backup' ? 'backup' : 'primary';
-          if (clean && !cleanedNativeCandidates.some((c) => c.baseUrl === clean)) {
-            cleanedNativeCandidates.push({ role, baseUrl: clean });
-          }
-        }
-      }
-
-      if (cleanedNativeCandidates.length > 0 || nativePrimary || nativeBackup) {
+      const nativePrimary = cleanBackendUrl(nativeCfg.backendUrl || '');
+      if (nativePrimary) {
         const merged: AppSettings = {
           ...settings,
-          gatewayUrl: nativePrimary,
+          gatewayUrl: '',
           backendUrl: nativePrimary,
-          backupBackendUrl: nativeBackup,
-          autoSwitchToBackup: nativeAutoSwitch,
-          // Never preserve potentially stale/empty frontend API keys when native prefs are authoritative;
-          // native x-api-key values remain in Kotlin buildCandidateServers(context).
+          backupBackendUrl: '',
+          autoSwitchToBackup: false,
+          keepBackupAwake: false,
           apiKey: '',
           backupApiKey: '',
         };
-        const candidates =
-          cleanedNativeCandidates.length > 0
-            ? cleanedNativeCandidates
-            : getAuthServerCandidates(merged, { isNative: true, stickyActive: nativeSticky });
-
         return {
           settings: merged,
-          stickyActive: nativeSticky,
-          candidates,
+          stickyActive: 'primary',
+          candidates: [{ role: 'primary', baseUrl: nativePrimary }],
           source: 'native',
         };
       }
     }
   }
 
-  const stickyActive = options?.stickyActive ?? getStickyActiveServer(settings);
   return {
     settings,
-    stickyActive,
-    candidates: getAuthServerCandidates(settings, { isNative, stickyActive }),
+    stickyActive: 'primary',
+    candidates: getAuthServerCandidates(settings, { isNative, stickyActive: 'primary' }),
     source: 'settings',
   };
 }
@@ -1259,64 +1280,28 @@ export async function executeDevApiRequest(
   throw lastErr || new Error('NETWORK_ERROR');
 }
 
-export function getStickyActiveServer(settings: AppSettings): 'primary' | 'backup' {
-  const autoSwitch = settings.autoSwitchToBackup ?? true;
-  const hasBackup = Boolean(cleanBackendUrl(settings.backupBackendUrl || ''));
-  if (!autoSwitch || !hasBackup) return 'primary';
-
-  try {
-    const raw = localStorage.getItem(ACTIVE_SERVER_STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (
-        parsed?.activeServer === 'backup' &&
-        typeof parsed?.setAt === 'number' &&
-        Date.now() - parsed.setAt < STICKY_BACKUP_WINDOW_MS
-      ) {
-        return 'backup';
-      }
-    }
-  } catch {}
+export function getStickyActiveServer(_settings: AppSettings): 'primary' | 'backup' {
   return 'primary';
 }
 
-export function getStickyActiveServerRemainingMs(settings: AppSettings): number {
-  if (getStickyActiveServer(settings) !== 'backup') return 0;
-  try {
-    const raw = localStorage.getItem(ACTIVE_SERVER_STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (typeof parsed?.setAt === 'number') {
-        return Math.max(0, STICKY_BACKUP_WINDOW_MS - (Date.now() - parsed.setAt));
-      }
-    }
-  } catch {}
+export function getStickyActiveServerRemainingMs(_settings: AppSettings): number {
   return 0;
 }
 
-export function setStickyActiveServer(role: 'primary' | 'backup') {
+export function setStickyActiveServer(_role: 'primary' | 'backup') {
   try {
     localStorage.setItem(
       ACTIVE_SERVER_STORAGE_KEY,
       JSON.stringify({
-        activeServer: role,
-        setAt: role === 'backup' ? Date.now() : 0,
+        activeServer: 'primary',
+        setAt: 0,
       })
     );
   } catch {}
-  VideoDownloader.setActiveServerStatus({ activeServer: role }).catch(() => {});
+  VideoDownloader.setActiveServerStatus({ activeServer: 'primary' }).catch(() => {});
 }
 
 export function getActiveServerTarget(settings: AppSettings): ServerTarget {
-  const active = getStickyActiveServer(settings);
-  const backupBase = cleanBackendUrl(settings.backupBackendUrl || '');
-  if (active === 'backup' && backupBase && (settings.autoSwitchToBackup ?? true)) {
-    return {
-      role: 'backup',
-      baseUrl: backupBase,
-      apiKey: (settings.backupApiKey || '').trim(),
-    };
-  }
   return {
     role: 'primary',
     baseUrl: getEffectivePrimaryUrl(settings),
@@ -1522,22 +1507,34 @@ export async function checkServerHealth(
   settings: AppSettings,
   options?: { nativeDevRequestFn?: NativeDevRequestFn }
 ): Promise<ServerHealthCheckResult> {
+  const configuredUrl = getEffectivePrimaryUrl(settings);
   const shouldUseNative = Boolean(options?.nativeDevRequestFn) || Capacitor.isNativePlatform();
   if (shouldUseNative) {
+    if (!configuredUrl && !options?.nativeDevRequestFn) {
+      return {
+        ok: false,
+        latencyMs: 0,
+        error: 'Backend server URL is not configured',
+        serverRole: 'primary',
+        errorCode: 'CONFIG_MISSING',
+        serverState: 'unknown',
+      };
+    }
     const nativeFn: NativeDevRequestFn =
       options?.nativeDevRequestFn ?? ((opts) => VideoDownloader.nativeDevRequest(opts));
     const nativeRes = await nativeFn({
       endpoint: '/health',
       method: 'GET',
-      timeoutMs: 15000,
+      timeoutMs: 12000,
       allowFailover: false,
+      targetRole: 'primary',
     });
     if (nativeRes.missingConfig) {
       return {
         ok: false,
         latencyMs: 0,
-        error: 'Download service is not configured yet',
-        serverRole: nativeRes.serverRole || 'primary',
+        error: 'Backend server URL is not configured',
+        serverRole: 'primary',
         errorCode: 'CONFIG_MISSING',
         serverState: 'unknown',
       };
@@ -1545,6 +1542,8 @@ export async function checkServerHealth(
     if (!nativeRes.ok || nativeRes.status === null) {
       const code: NetworkErrorCode = nativeRes.isOffline
         ? 'OFFLINE'
+        : nativeRes.isDnsFailure
+        ? 'DNS_FAILURE'
         : nativeRes.errorCategory && nativeRes.errorCategory !== 'UNKNOWN'
         ? (nativeRes.errorCategory as NetworkErrorCode)
         : nativeRes.isTimeout
@@ -1553,8 +1552,15 @@ export async function checkServerHealth(
       return {
         ok: false,
         latencyMs: nativeRes.elapsedMs,
-        error: code === 'OFFLINE' ? 'No internet' : nativeRes.isTimeout ? 'Timeout' : 'Offline',
-        serverRole: nativeRes.serverRole,
+        error:
+          code === 'OFFLINE'
+            ? 'No internet'
+            : code === 'DNS_FAILURE'
+            ? 'DNS lookup failed'
+            : nativeRes.isTimeout
+            ? 'Timeout'
+            : 'Offline',
+        serverRole: 'primary',
         errorCode: code,
         serverState: shouldWakeCode(code) ? 'sleeping' : 'unknown',
         transport: nativeRes.transport,
@@ -1564,7 +1570,7 @@ export async function checkServerHealth(
       return {
         ok: true,
         latencyMs: nativeRes.elapsedMs,
-        serverRole: nativeRes.serverRole,
+        serverRole: 'primary',
         serverState: 'awake',
         transport: nativeRes.transport,
       };
@@ -1574,7 +1580,7 @@ export async function checkServerHealth(
       ok: false,
       latencyMs: nativeRes.elapsedMs,
       error: `HTTP ${nativeRes.status}`,
-      serverRole: nativeRes.serverRole,
+      serverRole: 'primary',
       errorCode: code,
       serverState: code === 'SERVER_SLEEPING' ? 'sleeping' : 'awake',
       transport: nativeRes.transport,
@@ -1587,22 +1593,423 @@ export async function checkServerHealth(
     return {
       ok: false,
       latencyMs: 0,
-      error: 'Download service is not configured yet',
-      serverRole: target.role,
+      error: 'Backend server URL is not configured',
+      serverRole: 'primary',
       errorCode: 'CONFIG_MISSING',
       serverState: 'unknown',
     };
   }
-  const res = await probeEndpointHealth(target.baseUrl, target.apiKey, target.role);
+  const res = await probeEndpointHealth(target.baseUrl, target.apiKey, 'primary');
   return {
     ok: res.ok,
     latencyMs: res.latencyMs,
     error: res.error,
-    serverRole: target.role,
+    serverRole: 'primary',
     errorCode: res.errorCode,
     serverState: res.serverState,
     transport: getActiveTransportHint(),
   };
+}
+
+export type DirectConnectionState =
+  | 'idle'
+  | 'connecting'
+  | 'waking'
+  | 'online'
+  | 'no_internet'
+  | 'dns_failure'
+  | 'timeout'
+  | 'sleeping'
+  | 'auth_error'
+  | 'http_error'
+  | 'invalid_url';
+
+export interface DirectConnectionProgress {
+  state: 'connecting' | 'waking';
+  attempt: number;
+  elapsedMs: number;
+  message: string;
+}
+
+export interface DirectConnectionResult {
+  ok: boolean;
+  state: DirectConnectionState;
+  normalizedUrl: string;
+  httpStatus?: number;
+  latencyMs: number;
+  elapsedMs: number;
+  attempts: number;
+  apiKeyProtected?: boolean;
+  checkedAt: number;
+  message: string;
+}
+
+export interface DirectConnectionTestOptions {
+  initialTimeoutMs?: number;
+  maxWakeDurationMs?: number;
+  baseBackoffMs?: number;
+  maxBackoffMs?: number;
+  signal?: AbortSignal;
+  onProgress?: (progress: DirectConnectionProgress) => void;
+  fetchImpl?: typeof fetch;
+  nativeApiRequestFn?: typeof VideoDownloader.nativeApiRequest;
+  isNative?: boolean;
+  isOfflineFn?: () => boolean;
+}
+
+export async function testDirectBackendConnection(
+  rawUrl: string,
+  options?: DirectConnectionTestOptions
+): Promise<DirectConnectionResult> {
+  const validation = validateBackendUrl(rawUrl);
+  if (!validation.valid) {
+    return {
+      ok: false,
+      state: 'invalid_url',
+      normalizedUrl: '',
+      latencyMs: 0,
+      elapsedMs: 0,
+      attempts: 0,
+      checkedAt: Date.now(),
+      message: validation.error || 'Invalid backend URL.',
+    };
+  }
+
+  const normalizedUrl = validation.normalizedUrl;
+  const isNative = options?.isNative ?? Capacitor.isNativePlatform();
+  const useNative = Boolean(options?.nativeApiRequestFn) || (isNative && !options?.fetchImpl);
+  const fetchFn = options?.fetchImpl ?? fetch;
+  const offlineCheck = options?.isOfflineFn ?? isBrowserOffline;
+
+  const initialTimeoutMs = options?.initialTimeoutMs ?? 10_000;
+  const maxWakeDurationMs = options?.maxWakeDurationMs ?? 90_000;
+  const baseBackoffMs = options?.baseBackoffMs ?? 2_000;
+  const maxBackoffMs = options?.maxBackoffMs ?? 8_000;
+  const signal = options?.signal;
+  const startedAt = Date.now();
+  let attempt = 0;
+
+  while (true) {
+    if (signal?.aborted) {
+      return {
+        ok: false,
+        state: 'timeout',
+        normalizedUrl,
+        latencyMs: 0,
+        elapsedMs: Date.now() - startedAt,
+        attempts: attempt,
+        checkedAt: Date.now(),
+        message: 'Connection test cancelled.',
+      };
+    }
+
+    attempt++;
+    const elapsedBeforeAttempt = Date.now() - startedAt;
+    const isWakeAttempt = attempt > 1;
+    options?.onProgress?.({
+      state: isWakeAttempt ? 'waking' : 'connecting',
+      attempt,
+      elapsedMs: elapsedBeforeAttempt,
+      message: isWakeAttempt
+        ? `Waking server... (${Math.max(1, Math.round(elapsedBeforeAttempt / 1000))}s elapsed)`
+        : 'Connecting to server...',
+    });
+
+    const attemptStart = Date.now();
+    let status: number | null = null;
+    let bodyText = '';
+    let errorCode: NetworkErrorCode | null = null;
+    let errStatusMessage = '';
+
+    if (useNative) {
+      const nativeApiFn =
+        options?.nativeApiRequestFn ?? ((opts) => VideoDownloader.nativeApiRequest(opts));
+      try {
+        const nativeRes = await nativeApiFn({
+          endpoint: '/health',
+          method: 'GET',
+          connectTimeoutMs: initialTimeoutMs,
+          readTimeoutMs: initialTimeoutMs,
+          allowFailover: false,
+          overrideBaseUrl: normalizedUrl,
+        });
+        const attemptElapsed = nativeRes.elapsedMs || Date.now() - attemptStart;
+        if (nativeRes.missingConfig) {
+          return {
+            ok: false,
+            state: 'invalid_url',
+            normalizedUrl,
+            latencyMs: attemptElapsed,
+            elapsedMs: Date.now() - startedAt,
+            attempts: attempt,
+            checkedAt: Date.now(),
+            message: 'Please enter and save a valid backend server URL.',
+          };
+        }
+        if (nativeRes.status !== null && nativeRes.status > 0) {
+          status = nativeRes.status;
+          bodyText = nativeRes.body || '';
+        } else if (nativeRes.isOffline) {
+          errorCode = 'OFFLINE';
+        } else if (nativeRes.isDnsFailure) {
+          errorCode = 'DNS_FAILURE';
+        } else if (nativeRes.errorCategory && nativeRes.errorCategory !== 'UNKNOWN') {
+          errorCode = nativeRes.errorCategory as NetworkErrorCode;
+        } else if (nativeRes.isConnectTimeout) {
+          errorCode = 'CONNECT_TIMEOUT';
+        } else if (nativeRes.isTimeout) {
+          errorCode = 'READ_TIMEOUT';
+        } else {
+          errorCode = 'CONNECTION_RESET';
+        }
+      } catch (err: any) {
+        errorCode = classifyRawError(err, {
+          wasExternalAbort: Boolean(signal?.aborted),
+          phase: 'connect',
+          isOffline: offlineCheck(),
+        });
+      }
+    } else {
+      const controller = new AbortController();
+      let timedOut = false;
+      let externalAborted = false;
+      const onExternalAbort = () => {
+        externalAborted = true;
+        controller.abort();
+      };
+      signal?.addEventListener('abort', onExternalAbort, { once: true });
+      const timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, initialTimeoutMs);
+
+      try {
+        const res = await fetchFn(`${normalizedUrl}/health`, {
+          method: 'GET',
+          cache: 'no-store',
+          signal: controller.signal,
+        });
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onExternalAbort);
+        status = res.status;
+        try {
+          bodyText = await res.text();
+        } catch {
+          bodyText = '';
+        }
+      } catch (err: any) {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onExternalAbort);
+        errorCode = classifyRawError(err, {
+          wasExternalAbort: externalAborted || Boolean(signal?.aborted),
+          wasTimeout: timedOut,
+          phase: 'connect',
+          isOffline: offlineCheck(),
+        });
+      }
+    }
+
+    const attemptLatency = Math.max(0, Date.now() - attemptStart);
+    const totalElapsed = Date.now() - startedAt;
+
+    // 1. Confirmed HTTP 2xx -> Server Online
+    if (status !== null && status >= 200 && status < 300) {
+      let apiKeyProtected: boolean | undefined;
+      const { parsed } = parseJsonBodySafely(bodyText);
+      if (parsed && typeof parsed === 'object' && typeof (parsed as any).apiKeyProtected === 'boolean') {
+        apiKeyProtected = (parsed as any).apiKeyProtected;
+      }
+      return {
+        ok: true,
+        state: 'online',
+        normalizedUrl,
+        httpStatus: status,
+        latencyMs: attemptLatency,
+        elapsedMs: totalElapsed,
+        attempts: attempt,
+        apiKeyProtected,
+        checkedAt: Date.now(),
+        message: apiKeyProtected
+          ? `Server online (${attemptLatency} ms) — API key required for downloads.`
+          : `Server online (${attemptLatency} ms).`,
+      };
+    }
+
+    // 2. Non-2xx HTTP status
+    if (status !== null) {
+      if (status === 401 || status === 403) {
+        return {
+          ok: false,
+          state: 'auth_error',
+          normalizedUrl,
+          httpStatus: status,
+          latencyMs: attemptLatency,
+          elapsedMs: totalElapsed,
+          attempts: attempt,
+          checkedAt: Date.now(),
+          message: `Authentication failed (HTTP ${status}). Check server access settings.`,
+        };
+      }
+
+      const httpCode = classifyHttpStatus(status);
+      if (httpCode === 'SERVER_SLEEPING') {
+        const remainingMs = maxWakeDurationMs - totalElapsed;
+        if (remainingMs > 0 && !signal?.aborted) {
+          const delayMs = Math.min(
+            remainingMs,
+            computeBackoffDelayMs(attempt, { baseMs: baseBackoffMs, maxMs: maxBackoffMs })
+          );
+          options?.onProgress?.({
+            state: 'waking',
+            attempt,
+            elapsedMs: totalElapsed,
+            message: `Waking server... (${Math.max(1, Math.round(totalElapsed / 1000))}s elapsed)`,
+          });
+          try {
+            await sleepWithAbort(delayMs, signal);
+            continue;
+          } catch {
+            return {
+              ok: false,
+              state: 'sleeping',
+              normalizedUrl,
+              httpStatus: status,
+              latencyMs: attemptLatency,
+              elapsedMs: Date.now() - startedAt,
+              attempts: attempt,
+              checkedAt: Date.now(),
+              message: 'Connection test cancelled while waking server.',
+            };
+          }
+        }
+        return {
+          ok: false,
+          state: 'sleeping',
+          normalizedUrl,
+          httpStatus: status,
+          latencyMs: attemptLatency,
+          elapsedMs: totalElapsed,
+          attempts: attempt,
+          checkedAt: Date.now(),
+          message: `Server is still starting up (HTTP ${status}) after ${Math.round(totalElapsed / 1000)}s.`,
+        };
+      }
+
+      errStatusMessage =
+        status === 404
+          ? 'Server responded, but /health endpoint was not found (HTTP 404).'
+          : `Server returned HTTP ${status}.`;
+      return {
+        ok: false,
+        state: 'http_error',
+        normalizedUrl,
+        httpStatus: status,
+        latencyMs: attemptLatency,
+        elapsedMs: totalElapsed,
+        attempts: attempt,
+        checkedAt: Date.now(),
+        message: errStatusMessage,
+      };
+    }
+
+    // 3. Transport / network errors
+    if (errorCode === 'CANCELLED') {
+      return {
+        ok: false,
+        state: 'timeout',
+        normalizedUrl,
+        latencyMs: attemptLatency,
+        elapsedMs: totalElapsed,
+        attempts: attempt,
+        checkedAt: Date.now(),
+        message: 'Connection test cancelled.',
+      };
+    }
+    if (errorCode === 'OFFLINE') {
+      return {
+        ok: false,
+        state: 'no_internet',
+        normalizedUrl,
+        latencyMs: attemptLatency,
+        elapsedMs: totalElapsed,
+        attempts: attempt,
+        checkedAt: Date.now(),
+        message: 'No internet connection. Turn on mobile data or Wi-Fi and try again.',
+      };
+    }
+    if (errorCode === 'DNS_FAILURE') {
+      return {
+        ok: false,
+        state: 'dns_failure',
+        normalizedUrl,
+        latencyMs: attemptLatency,
+        elapsedMs: totalElapsed,
+        attempts: attempt,
+        checkedAt: Date.now(),
+        message: 'Could not find this server address (DNS failure). Check the URL spelling.',
+      };
+    }
+    if (errorCode === 'SSL_ERROR') {
+      return {
+        ok: false,
+        state: 'http_error',
+        normalizedUrl,
+        latencyMs: attemptLatency,
+        elapsedMs: totalElapsed,
+        attempts: attempt,
+        checkedAt: Date.now(),
+        message: 'Secure HTTPS connection failed (TLS/SSL error).',
+      };
+    }
+
+    // Timeout or connection reset on Render free tier may indicate a sleeping server
+    const canWakeRetry =
+      errorCode === 'CONNECT_TIMEOUT' ||
+      errorCode === 'READ_TIMEOUT' ||
+      errorCode === 'CONNECTION_RESET';
+    const remainingMs = maxWakeDurationMs - totalElapsed;
+    if (canWakeRetry && remainingMs > 0 && !signal?.aborted) {
+      const delayMs = Math.min(
+        remainingMs,
+        computeBackoffDelayMs(attempt, { baseMs: baseBackoffMs, maxMs: maxBackoffMs })
+      );
+      options?.onProgress?.({
+        state: 'waking',
+        attempt,
+        elapsedMs: totalElapsed,
+        message: `Waking server... (${Math.max(1, Math.round(totalElapsed / 1000))}s elapsed)`,
+      });
+      try {
+        await sleepWithAbort(delayMs, signal);
+        continue;
+      } catch {
+        return {
+          ok: false,
+          state: 'timeout',
+          normalizedUrl,
+          latencyMs: attemptLatency,
+          elapsedMs: Date.now() - startedAt,
+          attempts: attempt,
+          checkedAt: Date.now(),
+          message: 'Connection test cancelled.',
+        };
+      }
+    }
+
+    return {
+      ok: false,
+      state: 'timeout',
+      normalizedUrl,
+      latencyMs: attemptLatency,
+      elapsedMs: totalElapsed,
+      attempts: attempt,
+      checkedAt: Date.now(),
+      message:
+        errorCode === 'CONNECT_TIMEOUT' || errorCode === 'READ_TIMEOUT'
+          ? `Connection timed out after ${Math.round(totalElapsed / 1000)}s. Server may be asleep or unreachable.`
+          : 'Could not reach the backend server. Please check the URL and your mobile data.',
+    };
+  }
 }
 
 async function probeNativeRoleHealth(
@@ -1672,49 +2079,20 @@ export async function testBothServers(
     options?.nativeDevRequestFn ?? ((opts) => VideoDownloader.nativeDevRequest(opts));
 
   const primaryUrl = getEffectivePrimaryUrl(settings);
-  const backupUrl = cleanBackendUrl(settings.backupBackendUrl || '');
   const primaryKey = (settings.apiKey || '').trim();
-  const backupKey = (settings.backupApiKey || '').trim();
 
-  const primaryPromise: Promise<ServerHealthProbe> =
+  const primary: ServerHealthProbe =
     useNativeBridge && !primaryKey
       ? (primaryUrl || options?.nativeDevRequestFn
-          ? probeNativeRoleHealth('primary', nativeFn)
-          : Promise.resolve({ configured: false, ok: false, latencyMs: 0, error: 'Not configured' }))
+          ? await probeNativeRoleHealth('primary', nativeFn)
+          : { configured: false, ok: false, latencyMs: 0, error: 'Not configured' })
       : primaryUrl || !isNative
-      ? probeEndpointHealth(primaryUrl, primaryKey, 'primary')
-      : Promise.resolve({ configured: false, ok: false, latencyMs: 0, error: 'Not configured' });
+      ? await probeEndpointHealth(primaryUrl, primaryKey, 'primary')
+      : { configured: false, ok: false, latencyMs: 0, error: 'Not configured' };
 
-  const backupPromise: Promise<ServerHealthProbe> =
-    useNativeBridge && !backupKey
-      ? (backupUrl || options?.nativeDevRequestFn
-          ? probeNativeRoleHealth('backup', nativeFn)
-          : Promise.resolve({ configured: false, ok: false, latencyMs: 0, error: 'Not configured' }))
-      : backupUrl
-      ? probeEndpointHealth(backupUrl, backupKey, 'backup')
-      : Promise.resolve({ configured: false, ok: false, latencyMs: 0, error: 'Not configured' });
-
-  const [primary, backup] = await Promise.all([primaryPromise, backupPromise]);
-
-  let nextActive: 'primary' | 'backup' = getStickyActiveServer(settings);
-  const autoSwitch = settings.autoSwitchToBackup ?? true;
-
-  if (autoSwitch && (backupUrl || backup.configured)) {
-    if (!primary.ok && backup.ok) {
-      nextActive = 'backup';
-      setStickyActiveServer('backup');
-    } else if (primary.ok && nextActive === 'primary') {
-      setStickyActiveServer('primary');
-    } else if (primary.ok && !backup.ok) {
-      nextActive = 'primary';
-      setStickyActiveServer('primary');
-    }
-  } else {
-    nextActive = 'primary';
-    setStickyActiveServer('primary');
-  }
-
-  return { primary, backup, activeServer: nextActive };
+  const backup: ServerHealthProbe = { configured: false, ok: false, latencyMs: 0, error: 'Disabled (single backend mode)' };
+  setStickyActiveServer('primary');
+  return { primary, backup, activeServer: 'primary' };
 }
 
 export interface WakeUpServerOptions {
@@ -1733,17 +2111,13 @@ export async function wakeUpServerUntilReady(
   options?: WakeUpServerOptions
 ): Promise<boolean> {
   const isNative = Capacitor.isNativePlatform();
-  if (
-    isNative &&
-    !getEffectivePrimaryUrl(settings) &&
-    !cleanBackendUrl(settings.backupBackendUrl || '')
-  ) {
+  if (isNative && !getEffectivePrimaryUrl(settings)) {
     options?.onStatus?.({
       phase: 'failed',
       attempt: 0,
       maxAttempts: 0,
       elapsedMs: 0,
-      message: 'Download service is not configured yet.',
+      message: 'Backend server URL is not configured yet.',
       errorCode: 'CONFIG_MISSING',
     });
     return false;
@@ -1959,7 +2333,8 @@ export async function fetchVideoInfo(
       body: JSON.stringify({ url: normalized }),
       connectTimeoutMs,
       readTimeoutMs: timeoutMs,
-      allowFailover: settings.autoSwitchToBackup ?? true,
+      allowFailover: false,
+      targetRole: 'primary',
     });
 
     if (nativeRes.missingConfig) {
@@ -2159,10 +2534,6 @@ export async function fetchVideoInfo(
             continue;
           }
 
-          if (hasNextServer && netErr.shouldFailover) {
-            options?.onStatus?.('Switching to backup server.');
-            break;
-          }
           throw netErr;
         }
 
@@ -2247,12 +2618,6 @@ export async function fetchVideoInfo(
           throw netErr;
         }
 
-        // Fail over immediately on DNS/connection-refused when a backup exists
-        if (hasNextServer && (code === 'DNS_FAILURE' || code === 'CONNECT_TIMEOUT' || code === 'CONNECTION_RESET')) {
-          options?.onStatus?.('Switching to backup server.');
-          break;
-        }
-
         const remainingMs = maxDurationMs - (Date.now() - operationStart);
         if (isRetryableCode(code) && attempt < totalAttemptsForServer && remainingMs > 0) {
           const delayMs = Math.min(
@@ -2261,11 +2626,6 @@ export async function fetchVideoInfo(
           );
           await sleepWithAbort(delayMs, signal);
           continue;
-        }
-
-        if (hasNextServer && netErr.shouldFailover) {
-          options?.onStatus?.('Switching to backup server.');
-          break;
         }
 
         throw netErr;
@@ -2352,12 +2712,11 @@ export async function downloadVideoFile(
   const cachedInfo = options?.cachedVideoInfo ?? null;
   const transport = getActiveTransportHint();
 
-  // 1. Native Capacitor platform: Stream straight to storage via MediaStore Kotlin plugin (with native failover)
+  // 1. Native Capacitor platform: Stream straight to storage via MediaStore Kotlin plugin (single direct backend)
   if (isNative) {
     const primaryUrl = getEffectivePrimaryUrl(settings);
-    const backupUrl = cleanBackendUrl(settings.backupBackendUrl || '');
-    if (!primaryUrl && !backupUrl) {
-      throw new OmniDropNetworkError('Download service is not configured on this device.', {
+    if (!primaryUrl) {
+      throw new OmniDropNetworkError('Backend server URL is not configured. Open Settings > Backend Server.', {
         code: 'CONFIG_MISSING',
         retryable: false,
         shouldWakeServer: false,
@@ -2391,12 +2750,12 @@ export async function downloadVideoFile(
         url: normalized,
         quality,
         title,
-        gatewayUrl: primaryUrl,
+        gatewayUrl: '',
         backendUrl: primaryUrl,
         apiKey: (settings.apiKey || '').trim(),
-        backupBackendUrl: backupUrl,
-        backupApiKey: (settings.backupApiKey || '').trim(),
-        autoSwitchToBackup: settings.autoSwitchToBackup ?? true,
+        backupBackendUrl: '',
+        backupApiKey: '',
+        autoSwitchToBackup: false,
         skipInfoPrefetch: Boolean(cachedInfo),
         cachedPlatform: cachedInfo?.platform || '',
         cachedUploader: cachedInfo?.uploader || '',
@@ -2405,20 +2764,16 @@ export async function downloadVideoFile(
         cachedDuration: cachedInfo?.duration || 0,
       });
 
-      if (res?.usedServer) {
-        setStickyActiveServer(res.usedServer);
-      }
-
       recordClientNetworkDiagnostic({
-        serverRole: res?.usedServer || 'primary',
-        baseUrl: res?.usedServer === 'backup' ? backupUrl : primaryUrl,
+        serverRole: 'primary',
+        baseUrl: primaryUrl,
         endpoint: '/download',
         method: 'POST',
         transport,
         totalDurationMs: res?.durationMs ?? 0,
         status: 200,
         retryCount: 0,
-        failoverUsed: Boolean(res?.failoverUsed),
+        failoverUsed: false,
         errorCategory: 'ok',
         serverState: 'awake',
       });
@@ -2500,12 +2855,11 @@ export async function downloadVideoFile(
       }
 
       if (onProgress) {
-        const label = candidate.role === 'backup' ? '[BACKUP] ' : '';
         onProgress(
           15,
           attempt === 1
-            ? `${label}Connecting to server.`
-            : `${label}Server is waking up. (${attempt}/${maxAttempts})`
+            ? 'Connecting to server.'
+            : `Server is waking up. (${attempt}/${maxAttempts})`
         );
       }
 
@@ -2583,7 +2937,7 @@ export async function downloadVideoFile(
               if (onProgress) {
                 onProgress(
                   18,
-                  `${candidate.role === 'backup' ? '[BACKUP] ' : ''}Server is waking up. (${attempt + 1}/${maxAttempts})`
+                  `Server is waking up. (${attempt + 1}/${maxAttempts})`
                 );
               }
               await sleepWithAbort(delayMs, signal);
@@ -2610,13 +2964,9 @@ export async function downloadVideoFile(
           });
         }
 
-        // Success -> mark working server
-        setStickyActiveServer(candidate.role);
-
         const respWorkerId = (res.headers.get('x-omnidrop-worker') || '') as WorkerId | '';
         const respWorkerName = res.headers.get('x-omnidrop-worker-name') || '';
-        const respGateway =
-          res.headers.get('x-omnidrop-gateway') || (candidate.role === 'primary' ? 'gateway-a' : 'gateway-b');
+        const respGateway = res.headers.get('x-omnidrop-gateway') || '';
         const respRequestId = res.headers.get('x-omnidrop-request-id') || jobIdempotencyKey;
         const respDuration = res.headers.get('x-omnidrop-duration-ms');
 
@@ -2852,11 +3202,6 @@ export async function downloadVideoFile(
           throw lastError;
         }
 
-        if (hasNextServer && (code === 'DNS_FAILURE' || code === 'CONNECT_TIMEOUT' || code === 'CONNECTION_RESET')) {
-          if (onProgress) onProgress(20, 'Primary unreachable — switching to backup...');
-          break;
-        }
-
         const remainingMs = maxDurationMs - (Date.now() - operationStart);
         if (isRetryableCode(code) && attempt < maxAttempts && remainingMs > 0) {
           const delayMs = Math.min(
@@ -2867,15 +3212,8 @@ export async function downloadVideoFile(
           continue;
         }
 
-        if (hasNextServer && lastError.shouldFailover) {
-          break;
-        }
         throw lastError;
       }
-    }
-
-    if (hasNextServer && onProgress) {
-      onProgress(20, 'Switching to backup server...');
     }
   }
 

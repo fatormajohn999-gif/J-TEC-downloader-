@@ -71,7 +71,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
 }) => {
   const isNative = Capacitor.isNativePlatform();
   const isServiceMissingOnNative =
-    isNative && (!settings.backendUrl || !settings.backendUrl.trim()) && (!settings.backupBackendUrl || !settings.backupBackendUrl.trim());
+    isNative && (!settings.backendUrl || !settings.backendUrl.trim());
 
   const [inputUrl, setInputUrl] = useState<string>('');
   const [isLoadingInfo, setIsLoadingInfo] = useState<boolean>(false);
@@ -230,7 +230,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
     }
 
     if (isServiceMissingOnNative) {
-      setErrorMessage('Download service is not set up yet. Please try again later.');
+      setErrorMessage('Backend server is not configured. Open Settings > Backend Server to add your server URL.');
       return;
     }
 

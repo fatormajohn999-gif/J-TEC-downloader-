@@ -188,40 +188,16 @@ class VideoDownloaderPlugin : Plugin() {
         }
 
         fun getStickyActiveRole(context: Context): String {
-            return try {
-                val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                val backupUrl = prefs.getString(PREF_BACKUP_URL, "")?.trim() ?: ""
-                val autoSwitch = prefs.getBoolean(PREF_AUTO_SWITCH_BACKUP, true)
-                if (!autoSwitch || backupUrl.isBlank()) {
-                    return "primary"
-                }
-                val savedRole = prefs.getString(PREF_ACTIVE_SERVER, "primary") ?: "primary"
-                val setAt = prefs.getLong(PREF_ACTIVE_SERVER_AT, 0L)
-                val now = System.currentTimeMillis()
-                if (savedRole == "backup" && setAt > 0L && (now - setAt) < STICKY_BACKUP_WINDOW_MS) {
-                    "backup"
-                } else {
-                    if (savedRole == "backup") {
-                        prefs.edit().apply {
-                            this.putString(PREF_ACTIVE_SERVER, "primary")
-                            this.putLong(PREF_ACTIVE_SERVER_AT, 0L)
-                            this.apply()
-                        }
-                    }
-                    "primary"
-                }
-            } catch (_: Throwable) {
-                "primary"
-            }
+            // Single direct backend mode: always use the single configured backend URL.
+            return "primary"
         }
 
         fun setStickyActiveRole(context: Context, role: String) {
             try {
-                val cleanRole = if (role == "backup") "backup" else "primary"
                 val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 prefs.edit().apply {
-                    this.putString(PREF_ACTIVE_SERVER, cleanRole)
-                    this.putLong(PREF_ACTIVE_SERVER_AT, if (cleanRole == "backup") System.currentTimeMillis() else 0L)
+                    this.putString(PREF_ACTIVE_SERVER, "primary")
+                    this.putLong(PREF_ACTIVE_SERVER_AT, 0L)
                     this.apply()
                 }
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
@@ -241,46 +217,17 @@ class VideoDownloaderPlugin : Plugin() {
             backupApiKeyOverride: String? = null,
             autoSwitchOverride: Boolean? = null
         ): List<ServerEndpoint> {
+            // Single direct backend mode: ignore legacy gateway_url, backup_backend_url, and autoSwitch.
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val savedGateway = prefs.getString(PREF_GATEWAY_URL, "") ?: ""
             val savedBackend = prefs.getString("backend_url", "") ?: ""
-            val rawPrimary = if (primaryOverride != null) {
-                primaryOverride
-            } else if (savedGateway.isNotBlank()) {
-                savedGateway
-            } else {
-                savedBackend
-            }
+            val rawPrimary = if (primaryOverride != null) primaryOverride else savedBackend
             val rawPrimaryKey = if (primaryKeyOverride != null) primaryKeyOverride else (prefs.getString("api_key", "") ?: "")
-            val rawBackup = if (backupOverride != null) backupOverride else (prefs.getString(PREF_BACKUP_URL, "") ?: "")
-            val effectiveBackupKeyOverride = backupApiKeyOverride ?: backupKeyOverride
-            val rawBackupKey = if (effectiveBackupKeyOverride != null) effectiveBackupKeyOverride else (prefs.getString(PREF_BACKUP_API_KEY, "") ?: "")
-            val autoSwitch = autoSwitchOverride ?: prefs.getBoolean(PREF_AUTO_SWITCH_BACKUP, true)
-
             val primaryNorm = normalizeBaseServerUrl(rawPrimary)
-            val backupNorm = normalizeBaseServerUrl(rawBackup)
-
-            val primaryEp = if (primaryNorm.isNotBlank()) {
-                ServerEndpoint("primary", primaryNorm, rawPrimaryKey.trim())
+            return if (primaryNorm.isNotBlank()) {
+                listOf(ServerEndpoint("primary", primaryNorm, rawPrimaryKey.trim()))
             } else {
-                null
+                emptyList()
             }
-            val backupEp = if (autoSwitch && backupNorm.isNotBlank() && backupNorm != primaryNorm) {
-                ServerEndpoint("backup", backupNorm, rawBackupKey.trim())
-            } else {
-                null
-            }
-
-            if (primaryEp != null && backupEp != null) {
-                return if (getStickyActiveRole(context) == "backup") {
-                    listOf(backupEp, primaryEp)
-                } else {
-                    listOf(primaryEp, backupEp)
-                }
-            }
-            if (primaryEp != null) return listOf(primaryEp)
-            if (backupEp != null) return listOf(backupEp)
-            return emptyList()
         }
 
         data class NetworkSnapshot(
@@ -829,8 +776,27 @@ class VideoDownloaderPlugin : Plugin() {
             }
         }
 
+        private fun extractFirstUrlFromShareText(rawText: String): String {
+            val trimmed = rawText.trim()
+            val urlRegex = Regex("https?://[^\\s<>\"']+", RegexOption.IGNORE_CASE)
+            val matches = urlRegex.findAll(trimmed)
+                .map { it.value.trimEnd('.', ',', '!', '?', ';', ':', ')', ']', '}') }
+                .filter { it.isNotBlank() }
+                .toList()
+            if (matches.isEmpty()) return trimmed
+            val supportedDomains = listOf(
+                "tiktok.com", "vt.tiktok.com", "youtube.com", "youtu.be",
+                "instagram.com", "facebook.com", "fb.watch"
+            )
+            val preferred = matches.firstOrNull { candidate ->
+                val host = try { Uri.parse(candidate).host?.lowercase(Locale.US) ?: "" } catch (_: Exception) { "" }
+                supportedDomains.any { d -> host == d || host.endsWith(".$d") }
+            }
+            return preferred ?: matches.first()
+        }
+
         fun normalizeUrl(rawUrl: String): String {
-            val trimmed = rawUrl.trim()
+            val trimmed = extractFirstUrlFromShareText(rawUrl)
             try {
                 val uri = Uri.parse(trimmed)
                 val host = uri.host?.lowercase() ?: return trimmed
@@ -3413,9 +3379,8 @@ class VideoDownloaderPlugin : Plugin() {
 
     @PluginMethod
     fun saveNativeSettings(call: PluginCall) {
-        val rawGatewayUrl = call.getString("gatewayUrl") ?: ""
         val rawBackendUrl = call.getString("backendUrl") ?: ""
-        val backendUrl = if (rawGatewayUrl.trim().isNotBlank()) rawGatewayUrl.trim() else rawBackendUrl.trim()
+        val backendUrl = rawBackendUrl.trim()
         val apiKey = call.getString("apiKey") ?: ""
         val defaultQuality = call.getString("defaultQuality") ?: "best"
         val autoDownload = call.getBoolean("autoDownload", true) ?: true
@@ -3446,11 +3411,11 @@ class VideoDownloaderPlugin : Plugin() {
         val playerGesturesEnabled = call.getBoolean("playerGesturesEnabled", true) ?: true
         val hideInRecents = call.getBoolean("hideInRecents", false) ?: false
 
-        // Backup server & failover prefs
-        val backupBackendUrl = call.getString("backupBackendUrl") ?: ""
-        val backupApiKey = call.getString("backupApiKey") ?: ""
-        val autoSwitchToBackup = call.getBoolean("autoSwitchToBackup", true) ?: true
-        val keepBackupAwake = call.getBoolean("keepBackupAwake", false) ?: false
+        // Single direct backend mode: disable legacy gateway/backup failover prefs
+        val backupBackendUrl = ""
+        val backupApiKey = ""
+        val autoSwitchToBackup = false
+        val keepBackupAwake = false
 
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val existingPrimaryKey = prefs.getString("api_key", "") ?: ""
@@ -3471,17 +3436,15 @@ class VideoDownloaderPlugin : Plugin() {
         }
 
         prefs.edit().apply {
-            this.putString(PREF_GATEWAY_URL, backendUrl)
+            this.putString(PREF_GATEWAY_URL, "")
             this.putString("backend_url", backendUrl)
             this.putString("api_key", effectiveApiKey)
-            this.putString(PREF_BACKUP_URL, backupBackendUrl)
+            this.putString(PREF_BACKUP_URL, "")
             this.putString(PREF_BACKUP_API_KEY, effectiveBackupApiKey)
-            this.putBoolean(PREF_AUTO_SWITCH_BACKUP, autoSwitchToBackup)
-            this.putBoolean(PREF_KEEP_BACKUP_AWAKE, keepBackupAwake)
-            if (!autoSwitchToBackup || backupBackendUrl.trim().isBlank()) {
-                this.putString(PREF_ACTIVE_SERVER, "primary")
-                this.putLong(PREF_ACTIVE_SERVER_AT, 0L)
-            }
+            this.putBoolean(PREF_AUTO_SWITCH_BACKUP, false)
+            this.putBoolean(PREF_KEEP_BACKUP_AWAKE, false)
+            this.putString(PREF_ACTIVE_SERVER, "primary")
+            this.putLong(PREF_ACTIVE_SERVER_AT, 0L)
             this.putString("default_quality", defaultQuality)
             this.putBoolean("auto_download", autoDownload)
             this.putBoolean("auto_download_on_paste", autoDownloadOnPaste)
@@ -5914,12 +5877,8 @@ class VideoDownloaderPlugin : Plugin() {
     fun getNativeServerConfig(call: PluginCall) {
         try {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val rawGateway = prefs.getString(PREF_GATEWAY_URL, "") ?: ""
             val rawPrimary = prefs.getString("backend_url", "") ?: ""
-            val resolvedPrimary = normalizeBaseServerUrl(if (rawGateway.isNotBlank()) rawGateway else rawPrimary)
-            val resolvedBackup = normalizeBaseServerUrl(prefs.getString(PREF_BACKUP_URL, "") ?: "")
-            val autoSwitch = prefs.getBoolean(PREF_AUTO_SWITCH_BACKUP, true)
-            val activeRole = getStickyActiveRole(context)
+            val resolvedPrimary = normalizeBaseServerUrl(rawPrimary)
             val candidates = buildCandidateServers(context)
             val candidatesArr = JSArray()
             for (ep in candidates) {
@@ -5929,11 +5888,11 @@ class VideoDownloaderPlugin : Plugin() {
                 })
             }
             val ret = JSObject().apply {
-                this.put("gatewayUrl", resolvedPrimary)
+                this.put("gatewayUrl", "")
                 this.put("backendUrl", resolvedPrimary)
-                this.put("backupBackendUrl", resolvedBackup)
-                this.put("autoSwitchToBackup", autoSwitch)
-                this.put("activeServer", activeRole)
+                this.put("backupBackendUrl", "")
+                this.put("autoSwitchToBackup", false)
+                this.put("activeServer", "primary")
                 this.put("candidates", candidatesArr)
             }
             call.resolve(ret)
@@ -5942,7 +5901,7 @@ class VideoDownloaderPlugin : Plugin() {
                 this.put("gatewayUrl", "")
                 this.put("backendUrl", "")
                 this.put("backupBackendUrl", "")
-                this.put("autoSwitchToBackup", true)
+                this.put("autoSwitchToBackup", false)
                 this.put("activeServer", "primary")
                 this.put("candidates", JSArray())
             })
@@ -6070,7 +6029,7 @@ class VideoDownloaderPlugin : Plugin() {
                     return@Thread
                 }
 
-                val maxAttempts = if (allowFailover) orderedTargets.size else 1
+                val maxAttempts = 1
                 var lastHttpResp: HttpResponseData? = null
                 var lastHttpTarget: ServerEndpoint? = null
                 var lastNetResp: HttpResponseData? = null
@@ -6248,8 +6207,8 @@ class VideoDownloaderPlugin : Plugin() {
         }
         val connectTimeoutMs = (call.getInt("connectTimeoutMs", 20000) ?: 20000).coerceIn(2000, 60000)
         val readTimeoutMs = (call.getInt("readTimeoutMs", 35000) ?: 35000).coerceIn(2000, 120000)
-        val allowFailover = call.getBoolean("allowFailover", true) ?: true
-        val targetRoleOnly = call.getString("targetRole")?.trim()?.lowercase(Locale.US)
+        val overrideBaseRaw = call.getString("overrideBaseUrl")?.trim() ?: ""
+        val overrideBaseNorm = if (overrideBaseRaw.isNotBlank()) normalizeBaseServerUrl(overrideBaseRaw) else ""
 
         val safeCallerHeaders = HashMap<String, String>()
         val callerHeadersObj = call.getObject("headers")
@@ -6266,11 +6225,25 @@ class VideoDownloaderPlugin : Plugin() {
         val ctx = context.applicationContext ?: context
         Thread {
             try {
-                val baseCandidates = buildCandidateServers(ctx)
-                val orderedTargets = if (!targetRoleOnly.isNullOrBlank()) {
-                    baseCandidates.filter { it.role == targetRoleOnly }
+                val orderedTargets: List<ServerEndpoint> = if (overrideBaseNorm.isNotBlank()) {
+                    val uri = try { Uri.parse(overrideBaseNorm) } catch (_: Exception) { null }
+                    val scheme = uri?.scheme?.lowercase(Locale.US) ?: ""
+                    val host = uri?.host?.lowercase(Locale.US) ?: ""
+                    val isLocal = host == "localhost" || host == "127.0.0.1"
+                    if (host.isBlank() || (scheme != "https" && !(scheme == "http" && isLocal))) {
+                        call.reject("Backend URL must use https://")
+                        return@Thread
+                    }
+                    // Never send stored API keys to an arbitrary unsaved overrideBaseUrl
+                    val savedPrimary = buildCandidateServers(ctx).firstOrNull()
+                    val keyForOverride = if (savedPrimary != null && savedPrimary.baseUrl == overrideBaseNorm) {
+                        savedPrimary.apiKey
+                    } else {
+                        ""
+                    }
+                    listOf(ServerEndpoint("primary", overrideBaseNorm, keyForOverride))
                 } else {
-                    baseCandidates
+                    buildCandidateServers(ctx)
                 }
 
                 if (orderedTargets.isEmpty()) {
@@ -6289,7 +6262,8 @@ class VideoDownloaderPlugin : Plugin() {
                     return@Thread
                 }
 
-                val maxTargets = if (allowFailover) orderedTargets.size else 1
+                // Single direct backend mode: never fail over to another server
+                val maxTargets = 1
                 var lastResp: HttpResponseData? = null
                 var lastTarget: ServerEndpoint = orderedTargets[0]
                 var failoverUsed = false
@@ -6325,23 +6299,6 @@ class VideoDownloaderPlugin : Plugin() {
 
                     if (resp.isNoInternet) {
                         break
-                    }
-                    if (resp.statusCode in 200..299) {
-                        if (allowFailover && server.role == "backup") {
-                            val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                            if (prefs.getBoolean(PREF_AUTO_SWITCH_BACKUP, true)) {
-                                setStickyActiveRole(ctx, "backup")
-                            }
-                        }
-                        break
-                    }
-                    val shouldTryNext = hasNext && (
-                        resp.statusCode <= 0 ||
-                        resp.statusCode in listOf(502, 503, 504) ||
-                        resp.statusCode >= 500
-                    )
-                    if (shouldTryNext) {
-                        continue
                     }
                     break
                 }

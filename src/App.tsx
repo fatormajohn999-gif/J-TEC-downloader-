@@ -17,7 +17,7 @@ import { BootSplash } from './components/BootSplash';
 import { FirstRunSetupModal, SETUP_COMPLETED_STORAGE_KEY } from './components/FirstRunSetupModal';
 import { DeveloperScreen } from './components/DeveloperScreen';
 import { AppSettings, AppUpdateInfo, DownloadHistoryItem, PlatformType } from './types';
-import { checkServerHealth, isSupportedUrl, getLastDownloadAttribution } from './services/api';
+import { checkServerHealth, isSupportedUrl, normalizeUrl, getLastDownloadAttribution } from './services/api';
 import { sanitizeMediaThumbnailSrc } from './utils/thumbnail';
 import { VideoDownloader } from './plugins/videoDownloader';
 import {
@@ -38,7 +38,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   apiKey: '',
   backupBackendUrl: '',
   backupApiKey: '',
-  autoSwitchToBackup: true,
+  autoSwitchToBackup: false,
   keepBackupAwake: false,
   defaultQuality: 'best',
   dataSaver: false,
@@ -90,12 +90,16 @@ export default function App() {
       const saved = localStorage.getItem(STORAGE_KEY_SETTINGS);
       if (saved) {
         const parsed = JSON.parse(saved);
-        const effectivePrimary = (parsed?.gatewayUrl || parsed?.backendUrl || '').trim();
+        // One-time safe migration: preserve existing saved URL, preferring backendUrl over legacy gatewayUrl
+        const effectivePrimary = (parsed?.backendUrl || parsed?.gatewayUrl || '').trim();
         loaded = {
           ...DEFAULT_SETTINGS,
           ...parsed,
-          gatewayUrl: effectivePrimary,
+          gatewayUrl: '',
           backendUrl: effectivePrimary,
+          backupBackendUrl: '',
+          autoSwitchToBackup: false,
+          keepBackupAwake: false,
           accentColor:
             !parsed?.accentColor || parsed.accentColor === 'cyan'
               ? 'orange'
@@ -169,15 +173,15 @@ export default function App() {
   }, []);
 
   const syncNativePrefsPayload = (s: AppSettings) => {
-    const primaryUrl = (s.gatewayUrl || s.backendUrl || '').trim();
+    const primaryUrl = (s.backendUrl || '').trim();
     return {
-    gatewayUrl: primaryUrl,
+    gatewayUrl: '',
     backendUrl: primaryUrl,
     apiKey: s.apiKey,
-    backupBackendUrl: s.backupBackendUrl ?? '',
-    backupApiKey: s.backupApiKey ?? '',
-    autoSwitchToBackup: s.autoSwitchToBackup ?? true,
-    keepBackupAwake: s.keepBackupAwake ?? false,
+    backupBackendUrl: '',
+    backupApiKey: '',
+    autoSwitchToBackup: false,
+    keepBackupAwake: false,
     defaultQuality: s.defaultQuality,
     autoDownload: true,
     autoDownloadOnPaste: s.autoDownloadOnPaste,
@@ -209,11 +213,15 @@ export default function App() {
 
   // Persist settings (keep secrets in memory + native storage only, never localStorage)
   const handleUpdateSettings = (newSettings: AppSettings) => {
-    const primaryUrl = (newSettings.gatewayUrl || newSettings.backendUrl || '').trim();
+    const primaryUrl = (newSettings.backendUrl || '').trim();
     const normalizedSettings: AppSettings = {
       ...newSettings,
-      gatewayUrl: primaryUrl,
+      gatewayUrl: '',
       backendUrl: primaryUrl,
+      backupBackendUrl: '',
+      backupApiKey: '',
+      autoSwitchToBackup: false,
+      keepBackupAwake: false,
     };
     setSettings(normalizedSettings);
     applyAppearanceToDom(normalizedSettings);
@@ -224,36 +232,28 @@ export default function App() {
     } catch {}
   };
 
+  // Disconnected handler for preserved DeveloperScreen: never allows legacy developer options
+  // to override the user's normal Backend Server setting or re-enable gateway/backup routing.
+  const handleLegacyDeveloperUpdateSettings = useCallback((_ignored: AppSettings) => {
+    // Intentionally isolated from normal single-backend app configuration.
+  }, []);
+
   useEffect(() => {
     (async () => {
       let effective = settings;
       try {
         const nativeCfg = await VideoDownloader.getNativeServerConfig().catch(() => null);
         if (nativeCfg) {
-          const nativePrimary = (nativeCfg.gatewayUrl || nativeCfg.backendUrl || '').trim();
-          const nativeBackup = (nativeCfg.backupBackendUrl || '').trim();
-          const hasNativeServer = Boolean(nativePrimary || nativeBackup);
-          const nextPrimary = hasNativeServer
-            ? nativePrimary
-            : (settings.gatewayUrl || settings.backendUrl || '').trim();
-          const nextBackup = hasNativeServer
-            ? nativeBackup
-            : (settings.backupBackendUrl || '').trim();
-          const nextAutoSwitch =
-            hasNativeServer && typeof nativeCfg.autoSwitchToBackup === 'boolean'
-              ? nativeCfg.autoSwitchToBackup
-              : settings.autoSwitchToBackup ?? true;
-          if (
-            nextPrimary !== (settings.gatewayUrl || settings.backendUrl || '').trim() ||
-            nextBackup !== (settings.backupBackendUrl || '').trim() ||
-            nextAutoSwitch !== (settings.autoSwitchToBackup ?? true)
-          ) {
+          const nativePrimary = (nativeCfg.backendUrl || '').trim();
+          const currentPrimary = (settings.backendUrl || '').trim();
+          if (nativePrimary && nativePrimary !== currentPrimary) {
             effective = {
               ...settings,
-              gatewayUrl: nextPrimary,
-              backendUrl: nextPrimary,
-              backupBackendUrl: nextBackup,
-              autoSwitchToBackup: nextAutoSwitch,
+              gatewayUrl: '',
+              backendUrl: nativePrimary,
+              backupBackendUrl: '',
+              autoSwitchToBackup: false,
+              keepBackupAwake: false,
             };
             setSettings(effective);
             const { apiKey: _k, backupApiKey: _bk, ...safeToPersist } = effective;
@@ -441,16 +441,18 @@ export default function App() {
     } catch {}
   };
 
-  // Background health refresh (exposed to developer diagnostics)
+  // Background health refresh strictly for the single configured backend URL
   const refreshHealth = useCallback(async () => {
+    if (!(settings.backendUrl || '').trim()) return;
     await checkServerHealth(settings).catch(() => null);
   }, [settings]);
 
   useEffect(() => {
+    if (!(settings.backendUrl || '').trim()) return;
     refreshHealth();
     const interval = setInterval(refreshHealth, 60000);
     return () => clearInterval(interval);
-  }, [refreshHealth]);
+  }, [refreshHealth, settings.backendUrl]);
 
   // Handle Share Target query params (?text=... or ?url=...)
   useEffect(() => {
@@ -458,8 +460,7 @@ export default function App() {
     const sharedText = params.get('text') || params.get('url') || '';
     if (sharedText) {
       window.history.replaceState({}, document.title, window.location.pathname);
-      const match = sharedText.match(/(https?:\/\/[^\s]+)/i);
-      const urlToUse = match ? match[1] : sharedText;
+      const urlToUse = normalizeUrl(sharedText);
       if (isSupportedUrl(urlToUse)) {
         setPendingUrl(urlToUse);
         handleSelectTab('home');
@@ -473,15 +474,21 @@ export default function App() {
     (async () => {
       try {
         const last = await VideoDownloader.getLastSharedUrl();
-        if (last && last.url && isSupportedUrl(last.url)) {
-          setPendingUrl(last.url);
-          handleSelectTab('home');
+        if (last && last.url) {
+          const cleanedLast = normalizeUrl(last.url);
+          if (isSupportedUrl(cleanedLast)) {
+            setPendingUrl(cleanedLast);
+            handleSelectTab('home');
+          }
         }
 
         handle = await VideoDownloader.addListener('onUrlReceived', (data) => {
-          if (data && data.url && isSupportedUrl(data.url)) {
-            setPendingUrl(data.url);
-            handleSelectTab('home');
+          if (data && data.url) {
+            const cleanedIncoming = normalizeUrl(data.url);
+            if (isSupportedUrl(cleanedIncoming)) {
+              setPendingUrl(cleanedIncoming);
+              handleSelectTab('home');
+            }
           }
         });
       } catch {}
@@ -499,8 +506,7 @@ export default function App() {
       if (navigator.clipboard && navigator.clipboard.readText) {
         const clip = await navigator.clipboard.readText();
         if (clip) {
-          const match = clip.trim().match(/(https?:\/\/[^\s]+)/i);
-          const link = match ? match[1] : clip.trim();
+          const link = normalizeUrl(clip);
           if (isSupportedUrl(link) && link !== pendingUrl && link !== detectedClipboardUrl) {
             setDetectedClipboardUrl(link);
           }
@@ -650,12 +656,12 @@ export default function App() {
         onClose={() => setShowSetupGuide(false)}
       />
 
-      {/* Hidden Owner-Only Developer Screen (7 taps on App Version in About) */}
+      {/* Preserved Developer Screen source (disconnected from normal app backend settings & routing) */}
       <DeveloperScreen
         isOpen={showDeveloperScreen}
         onClose={() => setShowDeveloperScreen(false)}
         settings={settings}
-        onUpdateSettings={handleUpdateSettings}
+        onUpdateSettings={handleLegacyDeveloperUpdateSettings}
         onRefreshHealth={refreshHealth}
         downloadHistory={history}
       />

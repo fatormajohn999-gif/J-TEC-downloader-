@@ -256,6 +256,7 @@ export interface VideoDownloaderPlugin {
     readTimeoutMs?: number;
     allowFailover?: boolean;
     targetRole?: 'primary' | 'backup';
+    overrideBaseUrl?: string;
   }): Promise<{
     ok: boolean;
     missingConfig?: boolean;
