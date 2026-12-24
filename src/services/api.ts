@@ -24,6 +24,7 @@ import {
   NetworkOriginHint,
   WakePhase,
   WakeUpStatus,
+  FailureSource,
   NetworkDiagnosticEntry,
   OmniDropNetworkError,
   isRetryableCode,
@@ -39,8 +40,19 @@ import {
   computeBackoffDelayMs,
   sleepWithAbort,
   MovingWindowSpeedTracker,
+  sanitizeBackendUrlForLog,
+  redactDiagnosticSecrets,
+  sanitizeDiagnosticBody,
+  inferFailureSource,
+  formatFriendlyHttpError,
+  formatDiagnosticTransportLabel,
+  formatErrorCategoryLabel,
   recordClientNetworkDiagnostic,
   formatDiagnosticLine,
+  parseLegacyDiagnosticLines,
+  getRecentErrorDiagnostics,
+  mergeErrorDiagnostics,
+  formatDiagnosticsReport,
   getRecentNetworkDiagnostics,
   clearMemoryNetworkDiagnostics,
 } from './networkReliability';
@@ -50,6 +62,7 @@ export type {
   NetworkOriginHint,
   WakePhase,
   WakeUpStatus,
+  FailureSource,
   NetworkDiagnosticEntry,
 };
 export {
@@ -67,8 +80,19 @@ export {
   computeBackoffDelayMs,
   sleepWithAbort,
   MovingWindowSpeedTracker,
+  sanitizeBackendUrlForLog,
+  redactDiagnosticSecrets,
+  sanitizeDiagnosticBody,
+  inferFailureSource,
+  formatFriendlyHttpError,
+  formatDiagnosticTransportLabel,
+  formatErrorCategoryLabel,
   recordClientNetworkDiagnostic,
   formatDiagnosticLine,
+  parseLegacyDiagnosticLines,
+  getRecentErrorDiagnostics,
+  mergeErrorDiagnostics,
+  formatDiagnosticsReport,
   getRecentNetworkDiagnostics,
   clearMemoryNetworkDiagnostics,
 };
@@ -1430,6 +1454,19 @@ async function probeEndpointHealth(
     }
     const errorCode = classifyHttpStatus(res.status);
     const serverState: 'sleeping' | 'awake' = errorCode === 'SERVER_SLEEPING' ? 'sleeping' : 'awake';
+    let errText = '';
+    const contentType = res.headers?.get?.('content-type') || null;
+    try {
+      errText = await res.text();
+    } catch {}
+    const { parsed } = parseJsonBodySafely(errText);
+    const detail = (parsed as any)?.detail || (parsed as any)?.error || (parsed as any)?.message || '';
+    const friendly = formatFriendlyHttpError(res.status, {
+      detail,
+      endpoint: endpointPath,
+      contentType,
+      responseBody: errText,
+    });
     recordClientNetworkDiagnostic({
       serverRole: role,
       baseUrl: clean,
@@ -1443,12 +1480,17 @@ async function probeEndpointHealth(
       failoverUsed: false,
       errorCategory: errorCode,
       serverState,
+      reachedBackend: true,
+      failureSource: friendly.failureSource,
+      responseBody: errText || undefined,
+      contentType,
+      userMessage: friendly.message,
     });
     return {
       configured: true,
       ok: false,
       latencyMs,
-      error: errorCode === 'SERVER_SLEEPING' ? `Server starting up (HTTP ${res.status})` : `HTTP ${res.status}`,
+      error: friendly.message,
       errorCode,
       serverState,
     };
@@ -1461,6 +1503,18 @@ async function probeEndpointHealth(
       isOffline: isBrowserOffline(),
     });
     const serverState: 'sleeping' | 'unknown' = shouldWakeCode(code) ? 'sleeping' : 'unknown';
+    const label =
+      code === 'OFFLINE'
+        ? 'No internet connection.'
+        : code === 'DNS_FAILURE'
+        ? 'Could not resolve server address (DNS failure).'
+        : code === 'CONNECT_TIMEOUT'
+        ? 'Connection to server timed out.'
+        : code === 'READ_TIMEOUT'
+        ? 'Server took too long to respond (read timeout).'
+        : code === 'SSL_ERROR'
+        ? 'Secure connection failed (TLS/SSL).'
+        : 'Could not reach server.';
     recordClientNetworkDiagnostic({
       serverRole: role,
       baseUrl: clean,
@@ -1473,15 +1527,10 @@ async function probeEndpointHealth(
       failoverUsed: false,
       errorCategory: code,
       serverState,
+      reachedBackend: false,
+      failureSource: 'network connection',
+      userMessage: label,
     });
-    const label =
-      code === 'OFFLINE'
-        ? 'No internet'
-        : code === 'DNS_FAILURE'
-        ? 'DNS lookup failed'
-        : code === 'CONNECT_TIMEOUT' || code === 'READ_TIMEOUT'
-        ? 'Timeout'
-        : 'Offline';
     return {
       configured: true,
       ok: false,
@@ -1718,6 +1767,8 @@ export async function testDirectBackendConnection(
     const attemptStart = Date.now();
     let status: number | null = null;
     let bodyText = '';
+    let contentType: string | null = null;
+    let attemptTransport = getActiveTransportHint();
     let errorCode: NetworkErrorCode | null = null;
     let errStatusMessage = '';
 
@@ -1734,6 +1785,8 @@ export async function testDirectBackendConnection(
           overrideBaseUrl: normalizedUrl,
         });
         const attemptElapsed = nativeRes.elapsedMs || Date.now() - attemptStart;
+        if (nativeRes.transport) attemptTransport = nativeRes.transport;
+        if (nativeRes.contentType) contentType = nativeRes.contentType;
         if (nativeRes.missingConfig) {
           return {
             ok: false,
@@ -1792,6 +1845,7 @@ export async function testDirectBackendConnection(
         clearTimeout(timer);
         signal?.removeEventListener('abort', onExternalAbort);
         status = res.status;
+        contentType = res.headers?.get?.('content-type') || null;
         try {
           bodyText = await res.text();
         } catch {
@@ -1819,6 +1873,21 @@ export async function testDirectBackendConnection(
       if (parsed && typeof parsed === 'object' && typeof (parsed as any).apiKeyProtected === 'boolean') {
         apiKeyProtected = (parsed as any).apiKeyProtected;
       }
+      recordClientNetworkDiagnostic({
+        serverRole: 'primary',
+        baseUrl: normalizedUrl,
+        endpoint: '/health',
+        method: 'GET',
+        transport: attemptTransport,
+        ttfbMs: attemptLatency,
+        totalDurationMs: attemptLatency,
+        status,
+        retryCount: attempt - 1,
+        failoverUsed: false,
+        errorCategory: 'ok',
+        serverState: 'awake',
+        reachedBackend: true,
+      });
       return {
         ok: true,
         state: 'online',
@@ -1837,6 +1906,35 @@ export async function testDirectBackendConnection(
 
     // 2. Non-2xx HTTP status
     if (status !== null) {
+      const { parsed } = parseJsonBodySafely(bodyText);
+      const detail = (parsed as any)?.detail || (parsed as any)?.error || (parsed as any)?.message || '';
+      const friendly = formatFriendlyHttpError(status, {
+        detail,
+        endpoint: '/health',
+        contentType,
+        responseBody: bodyText,
+      });
+      const httpCode = classifyHttpStatus(status);
+      recordClientNetworkDiagnostic({
+        serverRole: 'primary',
+        baseUrl: normalizedUrl,
+        endpoint: '/health',
+        method: 'GET',
+        transport: attemptTransport,
+        ttfbMs: attemptLatency,
+        totalDurationMs: attemptLatency,
+        status,
+        retryCount: attempt - 1,
+        failoverUsed: false,
+        errorCategory: httpCode,
+        serverState: httpCode === 'SERVER_SLEEPING' ? 'sleeping' : 'awake',
+        reachedBackend: true,
+        failureSource: friendly.failureSource,
+        responseBody: bodyText || undefined,
+        contentType,
+        userMessage: friendly.message,
+      });
+
       if (status === 401 || status === 403) {
         return {
           ok: false,
@@ -1847,11 +1945,10 @@ export async function testDirectBackendConnection(
           elapsedMs: totalElapsed,
           attempts: attempt,
           checkedAt: Date.now(),
-          message: `Authentication failed (HTTP ${status}). Check server access settings.`,
+          message: friendly.message,
         };
       }
 
-      const httpCode = classifyHttpStatus(status);
       if (httpCode === 'SERVER_SLEEPING') {
         const remainingMs = maxWakeDurationMs - totalElapsed;
         if (remainingMs > 0 && !signal?.aborted) {
@@ -1895,10 +1992,7 @@ export async function testDirectBackendConnection(
         };
       }
 
-      errStatusMessage =
-        status === 404
-          ? 'Server responded, but /health endpoint was not found (HTTP 404).'
-          : `Server returned HTTP ${status}.`;
+      errStatusMessage = friendly.message;
       return {
         ok: false,
         state: 'http_error',
@@ -1926,6 +2020,23 @@ export async function testDirectBackendConnection(
       };
     }
     if (errorCode === 'OFFLINE') {
+      const msg = 'No internet connection. Turn on mobile data or Wi-Fi and try again.';
+      recordClientNetworkDiagnostic({
+        serverRole: 'primary',
+        baseUrl: normalizedUrl,
+        endpoint: '/health',
+        method: 'GET',
+        transport: attemptTransport,
+        totalDurationMs: attemptLatency,
+        status: null,
+        retryCount: attempt - 1,
+        failoverUsed: false,
+        errorCategory: 'OFFLINE',
+        serverState: 'unknown',
+        reachedBackend: false,
+        failureSource: 'network connection',
+        userMessage: msg,
+      });
       return {
         ok: false,
         state: 'no_internet',
@@ -1934,10 +2045,27 @@ export async function testDirectBackendConnection(
         elapsedMs: totalElapsed,
         attempts: attempt,
         checkedAt: Date.now(),
-        message: 'No internet connection. Turn on mobile data or Wi-Fi and try again.',
+        message: msg,
       };
     }
     if (errorCode === 'DNS_FAILURE') {
+      const msg = 'Could not find this server address (DNS failure). Check the URL spelling.';
+      recordClientNetworkDiagnostic({
+        serverRole: 'primary',
+        baseUrl: normalizedUrl,
+        endpoint: '/health',
+        method: 'GET',
+        transport: attemptTransport,
+        totalDurationMs: attemptLatency,
+        status: null,
+        retryCount: attempt - 1,
+        failoverUsed: false,
+        errorCategory: 'DNS_FAILURE',
+        serverState: 'unknown',
+        reachedBackend: false,
+        failureSource: 'network connection',
+        userMessage: msg,
+      });
       return {
         ok: false,
         state: 'dns_failure',
@@ -1946,10 +2074,27 @@ export async function testDirectBackendConnection(
         elapsedMs: totalElapsed,
         attempts: attempt,
         checkedAt: Date.now(),
-        message: 'Could not find this server address (DNS failure). Check the URL spelling.',
+        message: msg,
       };
     }
     if (errorCode === 'SSL_ERROR') {
+      const msg = 'Secure HTTPS connection failed (TLS/SSL error).';
+      recordClientNetworkDiagnostic({
+        serverRole: 'primary',
+        baseUrl: normalizedUrl,
+        endpoint: '/health',
+        method: 'GET',
+        transport: attemptTransport,
+        totalDurationMs: attemptLatency,
+        status: null,
+        retryCount: attempt - 1,
+        failoverUsed: false,
+        errorCategory: 'SSL_ERROR',
+        serverState: 'unknown',
+        reachedBackend: false,
+        failureSource: 'network connection',
+        userMessage: msg,
+      });
       return {
         ok: false,
         state: 'http_error',
@@ -1958,9 +2103,33 @@ export async function testDirectBackendConnection(
         elapsedMs: totalElapsed,
         attempts: attempt,
         checkedAt: Date.now(),
-        message: 'Secure HTTPS connection failed (TLS/SSL error).',
+        message: msg,
       };
     }
+
+    const transportErrorMsg =
+      errorCode === 'CONNECT_TIMEOUT'
+        ? `Connection timed out after ${Math.round(totalElapsed / 1000)}s. Server may be asleep or unreachable.`
+        : errorCode === 'READ_TIMEOUT'
+        ? `Server took too long to respond (read timeout after ${Math.round(totalElapsed / 1000)}s).`
+        : 'Could not reach the backend server. Please check the URL and your mobile data.';
+
+    recordClientNetworkDiagnostic({
+      serverRole: 'primary',
+      baseUrl: normalizedUrl,
+      endpoint: '/health',
+      method: 'GET',
+      transport: attemptTransport,
+      totalDurationMs: attemptLatency,
+      status: null,
+      retryCount: attempt - 1,
+      failoverUsed: false,
+      errorCategory: errorCode || 'CONNECTION_RESET',
+      serverState: shouldWakeCode(errorCode || 'CONNECTION_RESET') ? 'sleeping' : 'unknown',
+      reachedBackend: false,
+      failureSource: errorCode === 'READ_TIMEOUT' ? 'OmniDrop backend' : 'network connection',
+      userMessage: transportErrorMsg,
+    });
 
     // Timeout or connection reset on Render free tier may indicate a sleeping server
     const canWakeRetry =
@@ -2004,10 +2173,7 @@ export async function testDirectBackendConnection(
       elapsedMs: totalElapsed,
       attempts: attempt,
       checkedAt: Date.now(),
-      message:
-        errorCode === 'CONNECT_TIMEOUT' || errorCode === 'READ_TIMEOUT'
-          ? `Connection timed out after ${Math.round(totalElapsed / 1000)}s. Server may be asleep or unreachable.`
-          : 'Could not reach the backend server. Please check the URL and your mobile data.',
+      message: transportErrorMsg,
     };
   }
 }
@@ -2350,6 +2516,22 @@ export async function fetchVideoInfo(
       const { parsed } = parseJsonBodySafely(nativeRes.body || '{}');
       if (parsed && typeof parsed === 'object') {
         setStickyActiveServer(nativeRes.serverRole);
+        recordClientNetworkDiagnostic({
+          serverRole: nativeRes.serverRole,
+          baseUrl: nativeRes.baseUrl || getEffectivePrimaryUrl(settings),
+          endpoint: '/info',
+          method: 'POST',
+          transport: nativeRes.transport || transport,
+          connectDurationMs: nativeRes.connectDurationMs,
+          ttfbMs: nativeRes.ttfbMs,
+          totalDurationMs: nativeRes.elapsedMs,
+          status: nativeRes.status,
+          retryCount: 0,
+          failoverUsed: Boolean(nativeRes.failoverUsed),
+          errorCategory: 'ok',
+          serverState: 'awake',
+          reachedBackend: true,
+        });
         return parseVideoInfoPayload(parsed, normalized);
       }
     }
@@ -2357,13 +2539,35 @@ export async function fetchVideoInfo(
     if (nativeRes.status !== null && nativeRes.status > 0) {
       const code = classifyHttpStatus(nativeRes.status);
       const { parsed } = parseJsonBodySafely(nativeRes.body || '');
-      let errorMsg = (parsed as any)?.detail || (parsed as any)?.error || nativeRes.friendlyError || `Server returned ${nativeRes.status}`;
-      if (!(parsed as any)?.detail && !(parsed as any)?.error) {
-        if (nativeRes.status === 404) errorMsg = 'Video not found or was deleted.';
-        else if (nativeRes.status === 403) errorMsg = 'Video is private or restricted.';
-        else if (code === 'SERVER_SLEEPING') errorMsg = `Server returned ${nativeRes.status} (starting up)`;
-      }
-      throw new OmniDropNetworkError(errorMsg, {
+      const detail = (parsed as any)?.detail || (parsed as any)?.error || (parsed as any)?.message || '';
+      const friendly = formatFriendlyHttpError(nativeRes.status, {
+        detail,
+        endpoint: '/info',
+        contentType: nativeRes.contentType,
+        responseBody: nativeRes.body || nativeRes.friendlyError || '',
+      });
+      const serverState: 'sleeping' | 'awake' = code === 'SERVER_SLEEPING' ? 'sleeping' : 'awake';
+      recordClientNetworkDiagnostic({
+        serverRole: nativeRes.serverRole,
+        baseUrl: nativeRes.baseUrl || getEffectivePrimaryUrl(settings),
+        endpoint: '/info',
+        method: 'POST',
+        transport: nativeRes.transport || transport,
+        connectDurationMs: nativeRes.connectDurationMs,
+        ttfbMs: nativeRes.ttfbMs,
+        totalDurationMs: nativeRes.elapsedMs,
+        status: nativeRes.status,
+        retryCount: 0,
+        failoverUsed: Boolean(nativeRes.failoverUsed),
+        errorCategory: code,
+        serverState,
+        reachedBackend: true,
+        failureSource: friendly.failureSource,
+        responseBody: nativeRes.body || nativeRes.friendlyError || undefined,
+        contentType: nativeRes.contentType,
+        userMessage: friendly.message,
+      });
+      throw new OmniDropNetworkError(friendly.message, {
         code,
         status: nativeRes.status,
         serverRole: nativeRes.serverRole,
@@ -2373,7 +2577,7 @@ export async function fetchVideoInfo(
         ttfbMs: nativeRes.ttfbMs,
         totalDurationMs: nativeRes.elapsedMs,
         failoverUsed: Boolean(nativeRes.failoverUsed),
-        serverState: code === 'SERVER_SLEEPING' ? 'sleeping' : 'awake',
+        serverState,
       });
     }
 
@@ -2399,6 +2603,26 @@ export async function fetchVideoInfo(
         : code === 'READ_TIMEOUT'
         ? 'Server took too long to inspect the video link.'
         : nativeRes.friendlyError || 'Could not reach the server.';
+
+    recordClientNetworkDiagnostic({
+      serverRole: nativeRes.serverRole,
+      baseUrl: nativeRes.baseUrl || getEffectivePrimaryUrl(settings),
+      endpoint: '/info',
+      method: 'POST',
+      transport: nativeRes.transport || transport,
+      connectDurationMs: nativeRes.connectDurationMs,
+      ttfbMs: nativeRes.ttfbMs,
+      totalDurationMs: nativeRes.elapsedMs,
+      status: null,
+      retryCount: 0,
+      failoverUsed: Boolean(nativeRes.failoverUsed),
+      errorCategory: code,
+      serverState: shouldWakeCode(code) ? 'sleeping' : 'unknown',
+      reachedBackend: false,
+      failureSource: code === 'READ_TIMEOUT' ? 'OmniDrop backend' : 'network connection',
+      responseBody: nativeRes.body || undefined,
+      userMessage: message,
+    });
 
     throw new OmniDropNetworkError(message, {
       code,
@@ -2475,17 +2699,19 @@ export async function fetchVideoInfo(
         const elapsedMs = Date.now() - attemptStart;
 
         if (!res.ok) {
-          let errorMsg = `Server returned ${res.status}`;
+          const contentType = res.headers?.get?.('content-type') || null;
+          let rawErrText = '';
           try {
-            const data = await res.json();
-            errorMsg = data.detail || data.error || errorMsg;
-          } catch {
-            if (res.status === 404) errorMsg = 'Video not found or was deleted.';
-            else if (res.status === 403) errorMsg = 'Video is private or restricted.';
-            else if (res.status === 502 || res.status === 503 || res.status === 504) {
-              errorMsg = `Server returned ${res.status} (starting up)`;
-            }
-          }
+            rawErrText = await res.text();
+          } catch {}
+          const { parsed } = parseJsonBodySafely(rawErrText);
+          const detail = (parsed as any)?.detail || (parsed as any)?.error || (parsed as any)?.message || '';
+          const friendly = formatFriendlyHttpError(res.status, {
+            detail,
+            endpoint: endpointPath,
+            contentType,
+            responseBody: rawErrText,
+          });
 
           const code = classifyHttpStatus(res.status);
           const serverState: 'sleeping' | 'awake' = code === 'SERVER_SLEEPING' ? 'sleeping' : 'awake';
@@ -2502,9 +2728,14 @@ export async function fetchVideoInfo(
             failoverUsed: isFailoverAttempt,
             errorCategory: code,
             serverState,
+            reachedBackend: true,
+            failureSource: friendly.failureSource,
+            responseBody: rawErrText || undefined,
+            contentType,
+            userMessage: friendly.message,
           });
 
-          const netErr = new OmniDropNetworkError(errorMsg, {
+          const netErr = new OmniDropNetworkError(friendly.message, {
             code,
             status: res.status,
             serverRole: candidate.role,
@@ -2553,6 +2784,7 @@ export async function fetchVideoInfo(
           failoverUsed: isFailoverAttempt,
           errorCategory: 'ok',
           serverState: 'awake',
+          reachedBackend: true,
         });
         return parseVideoInfoPayload(data, normalized);
       } catch (err: any) {
@@ -2572,20 +2804,6 @@ export async function fetchVideoInfo(
         });
         const serverState: 'sleeping' | 'unknown' = shouldWakeCode(code) ? 'sleeping' : 'unknown';
 
-        recordClientNetworkDiagnostic({
-          serverRole: candidate.role,
-          baseUrl: candidate.baseUrl,
-          endpoint: endpointPath,
-          method: 'POST',
-          transport,
-          totalDurationMs: elapsedMs,
-          status: null,
-          retryCount: attempt - 1,
-          failoverUsed: isFailoverAttempt,
-          errorCategory: code,
-          serverState,
-        });
-
         const msg =
           code === 'CANCELLED'
             ? 'Cancelled.'
@@ -2600,6 +2818,23 @@ export async function fetchVideoInfo(
             : code === 'SSL_ERROR'
             ? 'Secure connection failed (TLS/SSL).'
             : err?.message || 'Connection error while inspecting link.';
+
+        recordClientNetworkDiagnostic({
+          serverRole: candidate.role,
+          baseUrl: candidate.baseUrl,
+          endpoint: endpointPath,
+          method: 'POST',
+          transport,
+          totalDurationMs: elapsedMs,
+          status: null,
+          retryCount: attempt - 1,
+          failoverUsed: isFailoverAttempt,
+          errorCategory: code,
+          serverState,
+          reachedBackend: false,
+          failureSource: code === 'READ_TIMEOUT' ? 'OmniDrop backend' : 'network connection',
+          userMessage: msg,
+        });
 
         const netErr = new OmniDropNetworkError(msg, {
           code,
@@ -2792,9 +3027,42 @@ export async function downloadVideoFile(
       if (err instanceof OmniDropNetworkError) {
         throw err;
       }
-      const code = classifyRawError(err, { isOffline: isBrowserOffline() });
-      throw new OmniDropNetworkError(err?.message || 'Download failed.', {
+      const rawMsg = String(err?.message || 'Download failed.');
+      const statusMatch = rawMsg.match(/\bHTTP\s+(\d{3})\b|\breturned\s+(\d{3})\b/i);
+      const parsedStatus = statusMatch ? Number(statusMatch[1] || statusMatch[2]) : null;
+      const code = parsedStatus
+        ? classifyHttpStatus(parsedStatus)
+        : classifyRawError(err, { isOffline: isBrowserOffline() });
+      const friendly =
+        parsedStatus !== null
+          ? formatFriendlyHttpError(parsedStatus, {
+              detail: rawMsg,
+              endpoint: '/download',
+              responseBody: rawMsg,
+            })
+          : null;
+      const userMsg = friendly?.message || rawMsg;
+      recordClientNetworkDiagnostic({
+        serverRole: 'primary',
+        baseUrl: primaryUrl,
+        endpoint: '/download',
+        method: 'POST',
+        transport,
+        totalDurationMs: 0,
+        status: parsedStatus,
+        retryCount: 0,
+        failoverUsed: false,
+        errorCategory: code,
+        serverState: shouldWakeCode(code) ? 'sleeping' : parsedStatus ? 'awake' : 'unknown',
+        reachedBackend: parsedStatus !== null && parsedStatus > 0,
+        failureSource: friendly?.failureSource,
+        responseBody: rawMsg || undefined,
+        userMessage: userMsg,
+      });
+      throw new OmniDropNetworkError(userMsg, {
         code,
+        status: parsedStatus,
+        endpoint: '/download',
         transport,
         serverState: shouldWakeCode(code) ? 'sleeping' : 'unknown',
         cause: err,
@@ -2891,12 +3159,19 @@ export async function downloadVideoFile(
 
         if (!res.ok) {
           signal?.removeEventListener('abort', onExternalAbort);
-          let detailMsg = `Server returned ${res.status}`;
+          const contentType = res.headers?.get?.('content-type') || null;
+          let rawErrText = '';
           try {
-            const data = await res.json();
-            if (data.detail) detailMsg = `Server returned ${res.status}: ${data.detail}`;
-            else if (data.error) detailMsg = `Server returned ${res.status}: ${data.error}`;
+            rawErrText = await res.text();
           } catch {}
+          const { parsed } = parseJsonBodySafely(rawErrText);
+          const detail = (parsed as any)?.detail || (parsed as any)?.error || (parsed as any)?.message || '';
+          const friendly = formatFriendlyHttpError(res.status, {
+            detail,
+            endpoint: endpointPath,
+            contentType,
+            responseBody: rawErrText,
+          });
 
           const code = classifyHttpStatus(res.status);
           const serverState: 'sleeping' | 'awake' = code === 'SERVER_SLEEPING' ? 'sleeping' : 'awake';
@@ -2913,10 +3188,15 @@ export async function downloadVideoFile(
             failoverUsed: isFailoverAttempt,
             errorCategory: code,
             serverState,
+            reachedBackend: true,
+            failureSource: friendly.failureSource,
+            responseBody: rawErrText || undefined,
+            contentType,
+            userMessage: friendly.message,
           });
 
           if (code === 'SERVER_SLEEPING') {
-            lastError = new OmniDropNetworkError(`Server returned ${res.status} (starting up)`, {
+            lastError = new OmniDropNetworkError(friendly.message, {
               code,
               status: res.status,
               serverRole: candidate.role,
@@ -2947,7 +3227,7 @@ export async function downloadVideoFile(
           }
 
           // 4xx / 500 immediate error (do not retry blindly)
-          throw new OmniDropNetworkError(detailMsg, {
+          throw new OmniDropNetworkError(friendly.message, {
             code,
             status: res.status,
             retryable: false,
@@ -3120,6 +3400,23 @@ export async function downloadVideoFile(
           isOffline: isBrowserOffline(),
         });
 
+        const msg =
+          code === 'CANCELLED'
+            ? 'Download cancelled.'
+            : code === 'OFFLINE'
+            ? 'No internet connection.'
+            : streamStarted || code === 'STREAM_INTERRUPTED'
+            ? 'Download was interrupted while transferring. Please retry.'
+            : code === 'DNS_FAILURE'
+            ? 'Could not resolve server address (DNS failure).'
+            : code === 'CONNECT_TIMEOUT'
+            ? 'Connection to server timed out.'
+            : code === 'READ_TIMEOUT'
+            ? 'Server took too long to start download.'
+            : code === 'SSL_ERROR'
+            ? 'Secure connection failed (TLS/SSL).'
+            : err?.message || 'Connection failed';
+
         recordClientNetworkDiagnostic({
           serverRole: candidate.role,
           baseUrl: candidate.baseUrl,
@@ -3130,8 +3427,15 @@ export async function downloadVideoFile(
           status: null,
           retryCount: attempt - 1,
           failoverUsed: isFailoverAttempt,
-          errorCategory: code,
+          errorCategory: streamStarted ? 'STREAM_INTERRUPTED' : code,
           serverState: shouldWakeCode(code) ? 'sleeping' : 'unknown',
+          reachedBackend: streamStarted,
+          failureSource: streamStarted
+            ? 'network connection'
+            : code === 'READ_TIMEOUT'
+            ? 'OmniDrop backend'
+            : 'network connection',
+          userMessage: msg,
         });
 
         if (code === 'CANCELLED') {
@@ -3174,17 +3478,6 @@ export async function downloadVideoFile(
             }
           );
         }
-
-        const msg =
-          code === 'DNS_FAILURE'
-            ? 'Could not resolve server address (DNS failure).'
-            : code === 'CONNECT_TIMEOUT'
-            ? 'Connection to server timed out.'
-            : code === 'READ_TIMEOUT'
-            ? 'Server took too long to start download.'
-            : code === 'SSL_ERROR'
-            ? 'Secure connection failed (TLS/SSL).'
-            : err?.message || 'Connection failed';
 
         lastError = new OmniDropNetworkError(msg, {
           code,

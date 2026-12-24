@@ -345,6 +345,174 @@ class VideoDownloaderPlugin : Plugin() {
             return trimmed.replace("\n", " ").trim().take(120)
         }
 
+        private fun sanitizeSecretText(raw: String): String {
+            var text = raw
+            text = text.replace(Regex("((?:https?://))[^/\\s:@]+:[^/\\s@]+@", RegexOption.IGNORE_CASE), "$1[redacted]@")
+            text = text.replace(Regex("\\b(bearer\\s+)[A-Za-z0-9._~+/=-]{4,}", RegexOption.IGNORE_CASE), "$1[redacted]")
+            text = text.replace(Regex("\\b(basic\\s+)[A-Za-z0-9+/=]{4,}", RegexOption.IGNORE_CASE), "$1[redacted]")
+            text = text.replace(
+                Regex("([\"']?(?:x-api-key|api[_-]?key|admin[_-]?key|authorization|password|passwd|secret|client[_-]?secret|access[_-]?token|refresh[_-]?token|id[_-]?token|token|cookie|set-cookie|session(?:id)?)[\"']?\\s*[:=]\\s*[\"']?)([^\"',\\s;&}\\]]+)", RegexOption.IGNORE_CASE),
+                "$1[redacted]"
+            )
+            text = text.replace(
+                Regex("([?&](?:api[_-]?key|key|token|access[_-]?token|password|secret|sig|signature|auth)=)[^&#\\s]+", RegexOption.IGNORE_CASE),
+                "$1[redacted]"
+            )
+            return text
+        }
+
+        private fun sanitizeBaseUrlForLog(fullUrl: String): String {
+            return try {
+                val parsed = Uri.parse(fullUrl)
+                val scheme = parsed.scheme?.lowercase(Locale.US)?.takeIf { it.isNotBlank() } ?: return ""
+                val host = parsed.host?.takeIf { it.isNotBlank() } ?: return ""
+                val port = parsed.port
+                if (port > 0 && !((scheme == "https" && port == 443) || (scheme == "http" && port == 80))) {
+                    "$scheme://$host:$port"
+                } else {
+                    "$scheme://$host"
+                }
+            } catch (_: Throwable) {
+                ""
+            }
+        }
+
+        private fun sanitizeResponseBodyForLog(rawBody: String?, contentType: String?): String {
+            if (rawBody.isNullOrBlank()) return ""
+            val trimmed = rawBody.trim()
+            val ctLower = contentType?.lowercase(Locale.US) ?: ""
+            val looksHtml = ctLower.contains("text/html") ||
+                Regex("^\\s*<!doctype\\s+html|^\\s*<html[\\s>]", RegexOption.IGNORE_CASE).containsMatchIn(trimmed) ||
+                Regex("<(body|head|script|style|div|pre)\\b", RegexOption.IGNORE_CASE).containsMatchIn(trimmed)
+            val working = if (looksHtml) {
+                val preText = Regex("<pre[^>]*>([\\s\\S]*?)</pre>", RegexOption.IGNORE_CASE)
+                    .find(trimmed)?.groupValues?.getOrNull(1)
+                    ?.replace(Regex("<[^>]+>"), " ")?.replace(Regex("\\s+"), " ")?.trim() ?: ""
+                val titleText = Regex("<title[^>]*>([\\s\\S]*?)</title>", RegexOption.IGNORE_CASE)
+                    .find(trimmed)?.groupValues?.getOrNull(1)
+                    ?.replace(Regex("<[^>]+>"), " ")?.replace(Regex("\\s+"), " ")?.trim() ?: ""
+                when {
+                    preText.isNotBlank() && Regex("cannot (get|post|put|delete|patch)", RegexOption.IGNORE_CASE).containsMatchIn(preText) -> preText
+                    preText.isNotBlank() -> "[HTML] $preText"
+                    titleText.isNotBlank() -> "[HTML: $titleText]"
+                    else -> return "[HTML response omitted]"
+                }
+            } else {
+                try {
+                    val obj = JSONObject(trimmed)
+                    val parts = mutableListOf<String>()
+                    for (k in listOf("error", "detail", "message", "code", "reason", "source")) {
+                        val v = obj.optString(k, "").trim()
+                        if (v.isNotBlank()) parts.add("$k: $v")
+                    }
+                    if (parts.isNotEmpty()) parts.joinToString("; ") else trimmed
+                } catch (_: Throwable) {
+                    trimmed
+                }
+            }
+            val cleaned = sanitizeSecretText(working)
+                .replace(Regex("[\\r\\n\\t]+"), " ")
+                .replace("|", "/")
+                .replace(";", ",")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            return if (cleaned.length > 220) cleaned.take(217) + "..." else cleaned
+        }
+
+        private fun inferFailureSource(
+            errorCategory: String,
+            statusCode: Int,
+            pathOnly: String,
+            detailText: String,
+            bodySnippet: String,
+            contentType: String?
+        ): String {
+            val cat = errorCategory.uppercase(Locale.US)
+            if (cat == "OK") return "unknown"
+            if (cat in listOf("OFFLINE", "DNS_FAILURE", "CONNECT_TIMEOUT", "CONNECTION_RESET", "SSL_ERROR", "STREAM_INTERRUPTED")) {
+                return "network connection"
+            }
+            val combined = "$detailText $bodySnippet".trim()
+            val ep = pathOnly.lowercase(Locale.US)
+            val isHealth = ep.endsWith("/health")
+            val isMedia = ep.endsWith("/info") || ep.endsWith("/download")
+            val isHtml = (contentType?.lowercase(Locale.US)?.contains("text/html") == true) || bodySnippet.startsWith("[HTML")
+            val routeMiss = Regex("cannot (get|post|put|delete|patch)|route not found|endpoint not found|no route|unknown endpoint", RegexOption.IGNORE_CASE).containsMatchIn(combined)
+            val authCue = Regex("api key|x-api-key|unauthorized|invalid key|missing key|forbidden|admin key|authentication|auth required|access denied", RegexOption.IGNORE_CASE).containsMatchIn(combined)
+            val platformCue = Regex("yt-dlp|ytdlp|youtube|youtu\\.be|tiktok|instagram|facebook|fb\\.watch|twitter|x\\.com|reddit|vimeo|private|unavailable|deleted|removed|age[- ]?restrict|geo[- ]?block|copyright|blocked|sign in|login required|cookies? required|bot|captcha|unsupported url|no video formats|format not available|requested format|video not found|media not found|members[- ]only|live event", RegexOption.IGNORE_CASE).containsMatchIn(combined)
+
+            if (statusCode in listOf(401, 502, 503, 504) || cat == "SERVER_SLEEPING") return "OmniDrop backend"
+            if (statusCode > 0) {
+                if (isHealth || routeMiss || (statusCode == 404 && isHtml)) return "OmniDrop backend"
+                if (statusCode == 403 && authCue) return "OmniDrop backend"
+                if (isMedia && platformCue) return "external video platform"
+                if (statusCode == 429 && isMedia && Regex("rate[- ]?limit|too many requests|slow down", RegexOption.IGNORE_CASE).containsMatchIn(combined)) {
+                    return if (Regex("backend|server|quota|ip", RegexOption.IGNORE_CASE).containsMatchIn(combined)) "OmniDrop backend" else "external video platform"
+                }
+                if (statusCode == 404 && isMedia && !isHtml && combined.isBlank()) return "unknown"
+                if (statusCode >= 400) return "OmniDrop backend"
+            }
+            if (cat == "READ_TIMEOUT" || cat == "HTTP_SERVER_ERROR") return "OmniDrop backend"
+            return if (platformCue) "external video platform" else "unknown"
+        }
+
+        private fun formatFriendlyHttpMessage(
+            statusCode: Int,
+            pathOnly: String,
+            detail: String,
+            bodySnippet: String,
+            contentType: String?
+        ): String {
+            val cleanDetail = sanitizeSecretText(detail).replace(Regex("[\\r\\n]+"), " ").trim().take(160)
+            val detailText = if (cleanDetail.isNotBlank() && cleanDetail != statusCode.toString() && !cleanDetail.equals("HTTP $statusCode", ignoreCase = true)) {
+                cleanDetail
+            } else {
+                ""
+            }
+            val ep = pathOnly.lowercase(Locale.US)
+            val isHealth = ep.endsWith("/health")
+            val isMedia = ep.endsWith("/info") || ep.endsWith("/download")
+            val isHtml = (contentType?.lowercase(Locale.US)?.contains("text/html") == true) || bodySnippet.startsWith("[HTML")
+            val routeMiss = Regex("cannot (get|post|put|delete|patch)|route not found|endpoint not found|no route|unknown endpoint", RegexOption.IGNORE_CASE).containsMatchIn("$detailText $bodySnippet")
+            val source = inferFailureSource(if (statusCode in listOf(502, 503, 504)) "SERVER_SLEEPING" else if (statusCode >= 500) "HTTP_SERVER_ERROR" else "HTTP_CLIENT_ERROR", statusCode, pathOnly, detailText, bodySnippet, contentType)
+
+            return when (statusCode) {
+                400 -> if (detailText.isNotBlank()) "Invalid request (HTTP 400): $detailText" else "Invalid request or unsupported video link (HTTP 400)."
+                401 -> if (detailText.isNotBlank()) "Authentication required (HTTP 401): $detailText" else "Backend rejected the request (HTTP 401). An API key or valid authorization is required."
+                403 -> if (source == "OmniDrop backend") {
+                    if (detailText.isNotBlank()) "Backend denied access (HTTP 403): $detailText" else "Backend denied access (HTTP 403). Check your server access settings or API key."
+                } else {
+                    if (detailText.isNotBlank()) "Video is private or restricted (HTTP 403): $detailText" else "Video is private, age-restricted, or blocked by the platform (HTTP 403)."
+                }
+                404 -> when {
+                    isHealth || routeMiss || isHtml -> if (detailText.isNotBlank() && !detailText.startsWith("[HTML")) {
+                        "Backend endpoint not found (HTTP 404): $detailText. Check your Backend URL."
+                    } else {
+                        "Backend endpoint $pathOnly was not found (HTTP 404). Check your Backend URL and confirm the server is deployed properly."
+                    }
+                    source == "external video platform" && detailText.isNotBlank() -> "Video not found or unavailable (HTTP 404): $detailText"
+                    source == "external video platform" -> "Video not found or was deleted on the source platform (HTTP 404)."
+                    isMedia && detailText.isNotBlank() -> "Not found (HTTP 404): $detailText"
+                    isMedia -> "Endpoint or video not found (HTTP 404) at $pathOnly. Check your Backend URL or verify the video link still exists."
+                    detailText.isNotBlank() -> "Not found (HTTP 404): $detailText"
+                    else -> "Requested backend endpoint was not found (HTTP 404). Check your Backend URL."
+                }
+                429 -> if (source == "external video platform") {
+                    if (detailText.isNotBlank()) "Platform rate limit reached (HTTP 429): $detailText" else "The video platform is temporarily rate limiting requests (HTTP 429). Wait a bit and try again."
+                } else {
+                    if (detailText.isNotBlank()) "Too many requests (HTTP 429): $detailText" else "Too many requests sent to the server (HTTP 429). Wait a moment and try again."
+                }
+                500 -> if (detailText.isNotBlank()) "Server error (HTTP 500): $detailText" else "OmniDrop backend hit an internal error while processing this request (HTTP 500)."
+                502, 503, 504 -> if (detailText.isNotBlank() && !Regex("^(bad gateway|service unavailable|gateway timeout)$", RegexOption.IGNORE_CASE).containsMatchIn(detailText)) {
+                    "Server is starting up or temporarily unavailable (HTTP $statusCode): $detailText"
+                } else {
+                    "Server is starting up or temporarily unavailable (HTTP $statusCode). Wait a moment and retry."
+                }
+                in listOf(301, 302, 303, 307, 308) -> "Redirect $statusCode"
+                else -> if (detailText.isNotBlank()) "Server returned HTTP $statusCode: $detailText" else "Request failed with HTTP $statusCode."
+            }
+        }
+
         fun logNetworkEvent(
             context: Context?,
             method: String,
@@ -359,17 +527,22 @@ class VideoDownloaderPlugin : Plugin() {
             retryCount: Int = 0,
             failoverUsed: Boolean = false,
             errorCategory: String = "",
-            serverState: String = ""
+            serverState: String = "",
+            reachedBackend: Boolean? = null,
+            failureSource: String = "",
+            responseBody: String? = null,
+            contentType: String? = null
         ) {
             if (context == null) return
             try {
                 val uriParsed = try { Uri.parse(fullUrl) } catch (_: Throwable) { null }
                 val pathOnly = uriParsed?.path?.takeIf { it.isNotBlank() } ?: "/"
                 val hostOnly = uriParsed?.host?.takeIf { it.isNotBlank() } ?: ""
+                val safeBaseUrl = sanitizeBaseUrlForLog(fullUrl)
                 val timeStr = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
                 val statusStr = if (statusCode > 0) statusCode.toString() else "ERR"
                 val detailStr = if (!errorText.isNullOrBlank()) {
-                    errorText.replace("\n", " ").replace("|", "/").trim().take(80)
+                    sanitizeSecretText(errorText).replace("\n", " ").replace("|", "/").trim().take(160)
                 } else {
                     "OK"
                 }
@@ -384,7 +557,19 @@ class VideoDownloaderPlugin : Plugin() {
                 val catTag = errorCategory.ifBlank { if (statusCode in 200..299) "ok" else "unknown" }
                 val stateTag = serverState.ifBlank { "unknown" }
                 val foTag = if (failoverUsed) "FO" else "-"
-                val entry = "$timeStr | $serverTag | $method $pathOnly | $netTag | $statusStr | c:${connectMs}ms ttfb:${ttfbMs}ms tot:${elapsedMs}ms | r:$retryCount $foTag | $catTag | $stateTag | $detailStr"
+                val reached = reachedBackend ?: (statusCode > 0)
+                val safeBody = sanitizeResponseBodyForLog(responseBody, contentType)
+                val resolvedSource = failureSource.ifBlank {
+                    inferFailureSource(catTag, statusCode, pathOnly, if (detailStr == "OK") "" else detailStr, safeBody, contentType)
+                }
+                val extras = mutableListOf<String>()
+                if (safeBaseUrl.isNotBlank()) extras.add("url=$safeBaseUrl")
+                extras.add("reached=${if (reached) "yes" else "no"}")
+                if (resolvedSource.isNotBlank() && resolvedSource != "unknown") extras.add("source=$resolvedSource")
+                if (safeBody.isNotBlank()) extras.add("body=$safeBody")
+                if (detailStr != "OK") extras.add("msg=${detailStr.replace(";", ",")}")
+                val extraSuffix = if (extras.isNotEmpty()) " | ${extras.joinToString(" ; ")}" else ""
+                val entry = "$timeStr | $serverTag | $method $pathOnly | $netTag | $statusStr | c:${connectMs}ms ttfb:${ttfbMs}ms tot:${elapsedMs}ms | r:$retryCount $foTag | $catTag | $stateTag | ${detailStr.take(80)}$extraSuffix"
                 synchronized(networkLogLock) {
                     val file = File(context.filesDir, NETWORK_LOG_FILE)
                     val lines = if (file.exists()) {
@@ -615,6 +800,8 @@ class VideoDownloaderPlugin : Plugin() {
                     try { conn?.disconnect() } catch (_: Throwable) {}
                     val rawErrText = errBytes?.toString(Charsets.UTF_8) ?: ""
                     val detail = extractJsonErrorDetail(rawErrText)
+                    val safeBody = sanitizeResponseBodyForLog(rawErrText, cType)
+                    val reqPathOnly = try { Uri.parse(currentUrl).path?.takeIf { it.isNotBlank() } ?: "/" } catch (_: Throwable) { "/" }
                     val isSleeping = code in listOf(502, 503, 504)
                     val errCategory = when {
                         isSleeping -> "SERVER_SLEEPING"
@@ -622,17 +809,16 @@ class VideoDownloaderPlugin : Plugin() {
                         else -> "HTTP_CLIENT_ERROR"
                     }
                     val serverState = if (isSleeping) "sleeping" else "awake"
-                    val friendly = when (code) {
-                        502, 503, 504 -> "Server returned $code (starting up)"
-                        301, 302, 303, 307, 308 -> "Redirect $code"
-                        else -> if (detail.isNotBlank()) "Server returned $code: $detail" else "Server returned $code"
-                    }
+                    val friendly = formatFriendlyHttpMessage(code, reqPathOnly, detail, safeBody, cType)
+                    val source = inferFailureSource(errCategory, code, reqPathOnly, detail, safeBody, cType)
                     logNetworkEvent(
                         context, currentMethod, currentUrl, code, elapsed, friendly,
                         serverRole = serverRole, transport = netSnap.transport,
                         connectMs = connectDurationMs, ttfbMs = ttfbMs,
                         retryCount = retryCount, failoverUsed = failoverUsed,
-                        errorCategory = errCategory, serverState = serverState
+                        errorCategory = errCategory, serverState = serverState,
+                        reachedBackend = true, failureSource = source,
+                        responseBody = rawErrText.ifBlank { null }, contentType = cType
                     )
                     return HttpResponseData(
                         statusCode = code,
@@ -740,12 +926,14 @@ class VideoDownloaderPlugin : Plugin() {
                         }
                     }
                 }
+                val failSource = if (errCategory == "READ_TIMEOUT") "OmniDrop backend" else "network connection"
                 logNetworkEvent(
                     context, currentMethod, currentUrl, 0, elapsed, friendly,
                     serverRole = serverRole, transport = netSnap.transport,
                     connectMs = connectDurationMs, ttfbMs = ttfbMs,
                     retryCount = retryCount, failoverUsed = failoverUsed,
-                    errorCategory = errCategory, serverState = serverState
+                    errorCategory = errCategory, serverState = serverState,
+                    reachedBackend = false, failureSource = failSource
                 )
                 return HttpResponseData(
                     statusCode = 0,

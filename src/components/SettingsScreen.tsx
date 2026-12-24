@@ -18,6 +18,8 @@ import {
   CheckCircle2,
   AlertCircle,
   Check,
+  Activity,
+  Copy,
 } from 'lucide-react';
 import {
   AccentTheme,
@@ -40,6 +42,12 @@ import {
   validateBackendUrl,
   testDirectBackendConnection,
   DirectConnectionState,
+  NetworkDiagnosticEntry,
+  getRecentErrorDiagnostics,
+  mergeErrorDiagnostics,
+  formatDiagnosticsReport,
+  formatDiagnosticTransportLabel,
+  formatErrorCategoryLabel,
 } from '../services/api';
 import { Capacitor } from '@capacitor/core';
 
@@ -118,6 +126,48 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   const [lastConnectedAt, setLastConnectedAt] = useState<number | undefined>(settings.lastConnectedAt);
   const [isTestingBackend, setIsTestingBackend] = useState<boolean>(false);
   const connAbortRef = React.useRef<AbortController | null>(null);
+
+  // Connection Diagnostics state (last 20 errors; preserves legacy logs)
+  const [diagnosticErrors, setDiagnosticErrors] = useState<NetworkDiagnosticEntry[]>([]);
+  const [isLoadingDiagnostics, setIsLoadingDiagnostics] = useState<boolean>(false);
+  const [diagnosticsCopied, setDiagnosticsCopied] = useState<boolean>(false);
+  const [diagnosticsCopyError, setDiagnosticsCopyError] = useState<string | null>(null);
+
+  const loadDiagnostics = useCallback(async () => {
+    setIsLoadingDiagnostics(true);
+    try {
+      const structured = getRecentErrorDiagnostics(20);
+      const nativeRes = await VideoDownloader.getNetworkLog().catch(() => ({ log: '' }));
+      const merged = mergeErrorDiagnostics(structured, nativeRes?.log || '', 20);
+      setDiagnosticErrors(merged);
+    } finally {
+      setIsLoadingDiagnostics(false);
+    }
+  }, []);
+
+  const handleCopyDiagnostics = async () => {
+    setDiagnosticsCopyError(null);
+    const report = formatDiagnosticsReport(diagnosticErrors);
+    try {
+      if (navigator?.clipboard?.writeText) {
+        await navigator.clipboard.writeText(report);
+      } else {
+        const textarea = document.createElement('textarea');
+        textarea.value = report;
+        textarea.setAttribute('readonly', 'true');
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.select();
+        document.execCommand('copy');
+        document.body.removeChild(textarea);
+      }
+      setDiagnosticsCopied(true);
+      setTimeout(() => setDiagnosticsCopied(false), 2500);
+    } catch {
+      setDiagnosticsCopyError('Could not copy diagnostics on this device.');
+    }
+  };
 
   useEffect(() => {
     setBackendUrlInput(settings.backendUrl || '');
@@ -246,6 +296,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
 
   useEffect(() => {
     refreshSystemState();
+    loadDiagnostics();
     VideoDownloader.getAppVersion()
       .then((ver) => {
         if (ver?.versionCode) setInstalledVersion(ver);
@@ -253,10 +304,13 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
       .catch(() => {});
     performUpdateCheck(false);
 
-    const onFocus = () => refreshSystemState();
+    const onFocus = () => {
+      refreshSystemState();
+      loadDiagnostics();
+    };
     window.addEventListener('focus', onFocus);
     return () => window.removeEventListener('focus', onFocus);
-  }, [refreshSystemState]);
+  }, [refreshSystemState, loadDiagnostics]);
 
   const performUpdateCheck = async (force: boolean) => {
     setUpdateStatus('checking');
@@ -460,6 +514,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
         connAbortRef.current = null;
       }
       setIsTestingBackend(false);
+      loadDiagnostics();
     }
   };
 
@@ -807,6 +862,133 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             </span>
           </div>
         </div>
+      </section>
+
+      {/* 0.5 CONNECTION DIAGNOSTICS */}
+      <section className="vis-surface rounded-2xl p-4 space-y-3" aria-label="Connection Diagnostics">
+        <div className="flex items-center justify-between gap-2 pb-2 border-b border-white/[0.06]">
+          <div className="flex items-center gap-2 min-w-0">
+            <Activity className="w-4 h-4 text-accent shrink-0" />
+            <h3 className="text-sm font-bold text-white truncate">Connection Diagnostics</h3>
+          </div>
+          <span className="text-xs text-neutral-400 tabular-nums shrink-0">
+            {diagnosticErrors.length}/20
+          </span>
+        </div>
+
+        <p className="text-xs text-neutral-400 leading-snug">
+          Shows the last 20 network and download errors. API keys, passwords, and tokens are excluded.
+        </p>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={handleCopyDiagnostics}
+            className="vis-btn-secondary flex-1 py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5"
+          >
+            {diagnosticsCopied ? (
+              <Check className="w-3.5 h-3.5 text-emerald-400" />
+            ) : (
+              <Copy className="w-3.5 h-3.5 text-accent" />
+            )}
+            <span>{diagnosticsCopied ? 'Copied Diagnostics' : 'Copy Diagnostics'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={loadDiagnostics}
+            disabled={isLoadingDiagnostics}
+            className="vis-btn-secondary px-3.5 py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 shrink-0"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 text-accent ${isLoadingDiagnostics ? 'animate-spin' : ''}`} />
+            <span>Refresh</span>
+          </button>
+        </div>
+
+        {diagnosticsCopyError && (
+          <div className="p-2.5 rounded-xl bg-red-500/10 border border-red-500/20 text-xs text-red-300">
+            {diagnosticsCopyError}
+          </div>
+        )}
+
+        {diagnosticErrors.length === 0 ? (
+          <div className="p-3 rounded-xl bg-[#1a1a1a] text-xs text-neutral-400">
+            No network or download errors recorded yet.
+          </div>
+        ) : (
+          <div className="space-y-2.5 max-h-96 overflow-y-auto pr-0.5">
+            {diagnosticErrors.map((entry, idx) => {
+              const badgeLabel = formatErrorCategoryLabel(entry);
+              const badgeTone =
+                entry.errorCategory === 'SERVER_SLEEPING'
+                  ? 'bg-amber-500/15 text-amber-300 border-amber-500/25'
+                  : 'bg-red-500/15 text-red-300 border-red-500/25';
+              const targetDisplay = `${entry.method} ${
+                entry.backendUrl ? `${entry.backendUrl}${entry.endpoint}` : entry.endpoint
+              }`;
+              const formattedTime = (() => {
+                const d = new Date(entry.timestamp);
+                if (Number.isNaN(d.getTime())) return entry.timestamp;
+                return d.toLocaleString([], {
+                  month: 'short',
+                  day: 'numeric',
+                  hour: '2-digit',
+                  minute: '2-digit',
+                  second: '2-digit',
+                });
+              })();
+              return (
+                <div
+                  key={`${entry.timestamp}-${entry.endpoint}-${entry.status ?? 'err'}-${idx}`}
+                  className="p-3 rounded-xl bg-[#181818] border border-white/[0.07] space-y-1.5 text-xs"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className={`px-2 py-0.5 rounded-md border font-semibold tabular-nums ${badgeTone}`}>
+                      {badgeLabel}
+                    </span>
+                    <span className="text-[11px] text-neutral-400 tabular-nums shrink-0">
+                      {formattedTime}
+                    </span>
+                  </div>
+
+                  <div className="text-neutral-100 leading-snug break-words">
+                    {entry.userMessage || badgeLabel}
+                  </div>
+
+                  <div className="font-mono text-[11px] text-neutral-300 break-all">
+                    {targetDisplay}
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-x-3 gap-y-1 pt-1 text-[11px] text-neutral-400 border-t border-white/[0.06]">
+                    <div>
+                      <span className="text-neutral-500">Source: </span>
+                      <span className="text-neutral-200">{entry.failureSource || 'unknown'}</span>
+                    </div>
+                    <div>
+                      <span className="text-neutral-500">Network: </span>
+                      <span className="text-neutral-200">{formatDiagnosticTransportLabel(entry.transport)}</span>
+                    </div>
+                    <div>
+                      <span className="text-neutral-500">Reached backend: </span>
+                      <span className={entry.reachedBackend ? 'text-emerald-300' : 'text-red-300'}>
+                        {entry.reachedBackend ? 'Yes' : 'No'}
+                      </span>
+                    </div>
+                    <div className="tabular-nums">
+                      <span className="text-neutral-500">Duration: </span>
+                      <span className="text-neutral-200">{entry.totalDurationMs} ms</span>
+                    </div>
+                  </div>
+
+                  {entry.responseBody && (
+                    <div className="mt-1 p-2 rounded-lg bg-[#111111] border border-white/[0.05] font-mono text-[11px] text-neutral-300 break-words">
+                      {entry.responseBody}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
       </section>
 
       {/* 1. DOWNLOADS */}
