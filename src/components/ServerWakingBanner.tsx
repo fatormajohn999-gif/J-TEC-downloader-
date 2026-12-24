@@ -4,10 +4,17 @@ import { Loader2 } from 'lucide-react';
 interface ServerWakingBannerProps {
   isWaking: boolean;
   attempt?: number;
+  message?: string;
 }
 
-export const ServerWakingBanner: React.FC<ServerWakingBannerProps> = ({ isWaking }) => {
+export const ServerWakingBanner: React.FC<ServerWakingBannerProps> = ({ isWaking, attempt, message }) => {
   if (!isWaking) return null;
+
+  const heading = message && message.trim() ? message : 'Connecting to server.';
+  const subtitle =
+    attempt && attempt > 0
+      ? `Checking server readiness (attempt ${attempt}).`
+      : 'Please wait while the download service responds.';
 
   return (
     <div className="mb-4 p-3.5 rounded-2xl vis-surface flex items-center gap-3 animate-fade-in">
@@ -16,10 +23,10 @@ export const ServerWakingBanner: React.FC<ServerWakingBannerProps> = ({ isWaking
       </div>
       <div className="flex-1 min-w-0">
         <h4 className="text-sm font-semibold text-white truncate">
-          Starting download service...
+          {heading}
         </h4>
         <p className="text-xs text-neutral-400 mt-0.5">
-          Connecting to server, please wait a moment.
+          {subtitle}
         </p>
       </div>
     </div>

@@ -1572,15 +1572,27 @@ function createGatewayStore(options = {}) {
   let lastPersistenceError = null;
   let roundRobinCursor = 0;
   const normId = (id) => normalizeWorkerId(String(id));
+  const MAX_SERVER_LOGS = 1e3;
+  const serverLogs = [];
+  const MAX_ATTRIBUTION_RECORDS = 500;
+  const attributionRecords = [];
+  let testingMode = {
+    active: false,
+    targetWorkerId: null,
+    targetWorkerName: null,
+    startedAt: null,
+    previousStrategy: null
+  };
   function makeDefaultNode(slot) {
     return {
       slot,
       id: slotToWorkerId(slot),
-      name: `Worker ${slot}`,
+      name: `Worker 0${slot}`,
       url: "",
       encryptedApiKey: "",
       enabled: true,
-      priority: slot
+      priority: slot,
+      backendType: "node_express"
     };
   }
   function syncRuntimeStatusOnConfigChange(cfg) {
@@ -1608,7 +1620,10 @@ function createGatewayStore(options = {}) {
         updatedAt: nowFn(),
         settings,
         servers: WORKER_SLOTS.map((slot) => serversMap.get(slotToWorkerId(slot)) || makeDefaultNode(slot)),
-        adminKey: adminKeyState
+        adminKey: adminKeyState,
+        testingMode: { ...testingMode },
+        attributions: attributionRecords.slice(0, 100),
+        logs: serverLogs.slice(0, 200)
       };
       const tmpPath = `${configFilePath}.${process.pid}.${nowFn()}.tmp`;
       fs2.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), { mode: 384 });
@@ -1649,6 +1664,21 @@ function createGatewayStore(options = {}) {
         if (parsed.adminKey) {
           adminKeyState = sanitizeAdminKeyState(parsed.adminKey, nowFn());
         }
+        if (parsed.testingMode && typeof parsed.testingMode.active === "boolean") {
+          testingMode = {
+            active: parsed.testingMode.active,
+            targetWorkerId: parsed.testingMode.targetWorkerId ? normId(parsed.testingMode.targetWorkerId) : null,
+            targetWorkerName: parsed.testingMode.targetWorkerName || null,
+            startedAt: parsed.testingMode.startedAt || null,
+            previousStrategy: parsed.testingMode.previousStrategy || null
+          };
+        }
+        if (Array.isArray(parsed.attributions)) {
+          attributionRecords.push(...parsed.attributions.slice(0, 100));
+        }
+        if (Array.isArray(parsed.logs)) {
+          serverLogs.push(...parsed.logs.slice(0, 200));
+        }
         if (Array.isArray(parsed.servers)) {
           for (const item of parsed.servers) {
             if (!item || !isValidWorkerId(String(item.id || ""))) continue;
@@ -1665,12 +1695,13 @@ function createGatewayStore(options = {}) {
             const nodeCfg = {
               slot: slotNum,
               id: slotToWorkerId(slotNum),
-              name: typeof item.name === "string" && item.name.trim() ? item.name.trim().slice(0, 48) : `Worker ${slotNum}`,
+              name: typeof item.name === "string" && item.name.trim() ? item.name.trim().slice(0, 48) : `Worker 0${slotNum}`,
               url: safeUrl,
               encryptedApiKey: decryptedKey ? encKey : "",
               enabled: typeof item.enabled === "boolean" ? item.enabled : true,
               priority: typeof item.priority === "number" && Number.isFinite(item.priority) ? Math.min(10, Math.max(1, Math.round(item.priority))) : slotNum,
-              maxConcurrentRequests: typeof item.maxConcurrentRequests === "number" && Number.isFinite(item.maxConcurrentRequests) && item.maxConcurrentRequests > 0 ? Math.min(100, Math.max(1, Math.round(item.maxConcurrentRequests))) : void 0
+              maxConcurrentRequests: typeof item.maxConcurrentRequests === "number" && Number.isFinite(item.maxConcurrentRequests) && item.maxConcurrentRequests > 0 ? Math.min(100, Math.max(1, Math.round(item.maxConcurrentRequests))) : void 0,
+              backendType: item.backendType === "python_fastapi" || item.backendType === "unknown" ? item.backendType : "node_express"
             };
             serversMap.set(nodeCfg.id, nodeCfg);
             keyCache.set(nodeCfg.id, decryptedKey);
@@ -1752,6 +1783,7 @@ function createGatewayStore(options = {}) {
       enabled: cfg.enabled,
       priority: cfg.priority,
       maxConcurrentRequests: cfg.maxConcurrentRequests,
+      backendType: cfg.backendType || "node_express",
       healthStatus: effectiveStatus,
       circuitState: effCircuit,
       activeRequests: rt.activeRequests,
@@ -1836,11 +1868,22 @@ function createGatewayStore(options = {}) {
     const now = nowFn();
     const isLongDownload = Boolean(options2?.isLongDownload);
     const cursor = options2?.advanceCursor ? roundRobinCursor++ : roundRobinCursor;
+    const testTarget = options2?.forceWorkerId ? normId(options2.forceWorkerId) : options2?.isTestTraffic && testingMode.active && testingMode.targetWorkerId ? testingMode.targetWorkerId : null;
+    if (testTarget) {
+      const node = getInternalServer(testTarget);
+      if (node && node.url) {
+        return [node];
+      }
+    }
     const healthy = [];
     const recovering = [];
     const halfOpenOrCooledDown = [];
     for (const slot of WORKER_SLOTS) {
-      const node = getInternalServer(slotToWorkerId(slot));
+      const id = slotToWorkerId(slot);
+      if (testingMode.active && testingMode.targetWorkerId === id) {
+        continue;
+      }
+      const node = getInternalServer(id);
       if (!node || !node.enabled || !node.url) continue;
       const cap = getEffectiveConcurrencyLimit(node, isLongDownload);
       const currentLoad = getNodeCurrentLoad(node, isLongDownload);
@@ -1881,7 +1924,13 @@ function createGatewayStore(options = {}) {
     const realId = normId(id);
     const cfg = serversMap.get(realId);
     const rt = runtimeMap.get(realId);
-    if (!cfg || !rt || !cfg.enabled || !cfg.url) {
+    if (!cfg || !rt || !cfg.url) {
+      return { acquired: false, isHalfOpenProbe: false, reason: "NOT_CONFIGURED" };
+    }
+    const isTestProbe = Boolean(
+      options2?.isTestTraffic && testingMode.active && testingMode.targetWorkerId === realId
+    );
+    if (!cfg.enabled && !isTestProbe) {
       return { acquired: false, isHalfOpenProbe: false, reason: "NOT_CONFIGURED" };
     }
     const now = nowFn();
@@ -1975,7 +2024,8 @@ function createGatewayStore(options = {}) {
       totalSuccesses,
       totalErrors,
       avgLatencyMs,
-      lastUpdatedAt: nowFn()
+      lastUpdatedAt: nowFn(),
+      testingMode: { ...testingMode }
     };
   }
   function updateServer(id, input) {
@@ -2014,8 +2064,18 @@ function createGatewayStore(options = {}) {
     if (typeof input.maxConcurrentRequests === "number") {
       next.maxConcurrentRequests = Number.isFinite(input.maxConcurrentRequests) && input.maxConcurrentRequests > 0 ? Math.min(100, Math.max(1, Math.round(input.maxConcurrentRequests))) : void 0;
     }
+    if (input.backendType) {
+      next.backendType = input.backendType;
+    }
     serversMap.set(realId, next);
     syncRuntimeStatusOnConfigChange(next);
+    appendServerLog({
+      serverId: realId,
+      serverName: next.name,
+      eventType: "admin_action",
+      level: "info",
+      message: `Worker ${next.name} (${realId}) configuration updated.`
+    });
     persistConfig();
     return toPublicView(realId);
   }
@@ -2273,6 +2333,188 @@ function createGatewayStore(options = {}) {
     persistConfig();
     return getAdminKeyStatus(authMethodUsed);
   }
+  function appendServerLog(entry) {
+    const cleanLog = {
+      id: entry.id || `log_${nowFn().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
+      timestamp: entry.timestamp || nowFn(),
+      serverId: entry.serverId,
+      serverName: entry.serverName,
+      eventType: entry.eventType,
+      level: entry.level,
+      message: entry.message.slice(0, 300),
+      requestId: entry.requestId,
+      mediaTitle: entry.mediaTitle,
+      mediaType: entry.mediaType,
+      durationMs: entry.durationMs,
+      statusCode: entry.statusCode,
+      errorCode: entry.errorCode,
+      details: entry.details
+    };
+    serverLogs.unshift(cleanLog);
+    if (serverLogs.length > MAX_SERVER_LOGS) {
+      serverLogs.length = MAX_SERVER_LOGS;
+    }
+    return cleanLog;
+  }
+  function getServerLogs(query) {
+    const page = Math.max(1, Number(query.page) || 1);
+    const limit = Math.min(100, Math.max(1, Number(query.limit) || 25));
+    const serverFilter = (query.serverId || "").trim();
+    const eventFilter = (query.eventType || "").trim();
+    const levelFilter = (query.level || "").trim();
+    const searchFilter = (query.search || "").trim().toLowerCase();
+    let filtered = serverLogs;
+    if (serverFilter && serverFilter !== "all") {
+      const norm = normId(serverFilter);
+      filtered = filtered.filter((l) => l.serverId === serverFilter || l.serverId === norm);
+    }
+    if (eventFilter && eventFilter !== "all") {
+      filtered = filtered.filter((l) => l.eventType === eventFilter);
+    }
+    if (levelFilter && levelFilter !== "all") {
+      filtered = filtered.filter((l) => l.level === levelFilter);
+    }
+    if (searchFilter) {
+      filtered = filtered.filter(
+        (l) => l.message.toLowerCase().includes(searchFilter) || l.requestId && l.requestId.toLowerCase().includes(searchFilter) || l.mediaTitle && l.mediaTitle.toLowerCase().includes(searchFilter) || l.serverName && l.serverName.toLowerCase().includes(searchFilter) || l.errorCode && l.errorCode.toLowerCase().includes(searchFilter)
+      );
+    }
+    const total = filtered.length;
+    const startIndex = (page - 1) * limit;
+    const logs = filtered.slice(startIndex, startIndex + limit);
+    return {
+      logs,
+      total,
+      page,
+      limit,
+      totalPages: Math.ceil(total / limit) || 1
+    };
+  }
+  function appendAttribution(record) {
+    attributionRecords.unshift(record);
+    if (attributionRecords.length > MAX_ATTRIBUTION_RECORDS) {
+      attributionRecords.length = MAX_ATTRIBUTION_RECORDS;
+    }
+    appendServerLog({
+      serverId: record.workerId,
+      serverName: record.workerName,
+      eventType: record.status === "success" ? "download_completed" : "download_failed",
+      level: record.status === "success" ? "info" : "error",
+      message: record.status === "success" ? `Download completed in ${record.durationMs}ms: ${record.mediaTitle}` : `Download failed: ${record.errorMessage || record.errorCode || "Unknown error"}`,
+      requestId: record.requestId,
+      mediaTitle: record.mediaTitle,
+      mediaType: record.mediaType,
+      durationMs: record.durationMs,
+      statusCode: record.statusCode,
+      errorCode: record.errorCode
+    });
+    persistConfig();
+  }
+  function getAttributionRecords(query) {
+    const page = Math.max(1, Number(query.page) || 1);
+    const limit = Math.min(100, Math.max(1, Number(query.limit) || 25));
+    const workerFilter = (query.workerId || "").trim();
+    const gatewayFilter = (query.gatewayId || "").trim();
+    const mediaTypeFilter = (query.mediaType || "").trim();
+    const statusFilter = (query.status || "").trim();
+    const searchFilter = (query.search || "").trim().toLowerCase();
+    let filtered = attributionRecords;
+    if (workerFilter && workerFilter !== "all") {
+      const norm = normId(workerFilter);
+      filtered = filtered.filter((r) => r.workerId === workerFilter || r.workerId === norm);
+    }
+    if (gatewayFilter && gatewayFilter !== "all") {
+      filtered = filtered.filter((r) => r.gatewayId === gatewayFilter);
+    }
+    if (mediaTypeFilter && mediaTypeFilter !== "all") {
+      filtered = filtered.filter((r) => r.mediaType === mediaTypeFilter);
+    }
+    if (statusFilter && statusFilter !== "all") {
+      filtered = filtered.filter((r) => r.status === statusFilter);
+    }
+    if (searchFilter) {
+      filtered = filtered.filter(
+        (r) => r.mediaTitle.toLowerCase().includes(searchFilter) || r.requestId.toLowerCase().includes(searchFilter) || r.workerName.toLowerCase().includes(searchFilter) || r.errorMessage && r.errorMessage.toLowerCase().includes(searchFilter)
+      );
+    }
+    const total = filtered.length;
+    const startIndex = (page - 1) * limit;
+    const records = filtered.slice(startIndex, startIndex + limit);
+    return {
+      records,
+      total,
+      page,
+      limit,
+      totalPages: Math.ceil(total / limit) || 1
+    };
+  }
+  function setTestingMode(active, targetWorkerId) {
+    if (active) {
+      if (!targetWorkerId || !isValidWorkerId(targetWorkerId)) {
+        throw new Error("A valid worker ID is required to start single-worker testing mode.");
+      }
+      const realId = normId(targetWorkerId);
+      const targetNode = serversMap.get(realId);
+      if (!targetNode || !targetNode.url) {
+        throw new Error(`Worker ${targetWorkerId} is not configured with a server URL.`);
+      }
+      testingMode = {
+        active: true,
+        targetWorkerId: realId,
+        targetWorkerName: targetNode.name,
+        startedAt: nowFn(),
+        previousStrategy: settings.routingStrategy
+      };
+      appendServerLog({
+        serverId: instanceId,
+        serverName: `Gateway (${instanceId})`,
+        eventType: "admin_action",
+        level: "warn",
+        message: `Single-worker testing mode activated for ${targetNode.name} (${realId}). Normal worker selection paused for test traffic.`
+      });
+    } else {
+      const prevTarget = testingMode.targetWorkerName || testingMode.targetWorkerId;
+      testingMode = {
+        active: false,
+        targetWorkerId: null,
+        targetWorkerName: null,
+        startedAt: null,
+        previousStrategy: null
+      };
+      appendServerLog({
+        serverId: instanceId,
+        serverName: `Gateway (${instanceId})`,
+        eventType: "admin_action",
+        level: "info",
+        message: `Single-worker testing mode exited (previously targeting ${prevTarget || "none"}). Normal routing restored.`
+      });
+    }
+    persistConfig();
+    return { ...testingMode };
+  }
+  function getTestingMode() {
+    return { ...testingMode };
+  }
+  function bulkSetWorkersEnabled(enabled) {
+    for (const slot of WORKER_SLOTS) {
+      const id = slotToWorkerId(slot);
+      const cfg = serversMap.get(id);
+      if (cfg) {
+        cfg.enabled = enabled;
+        serversMap.set(id, cfg);
+        syncRuntimeStatusOnConfigChange(cfg);
+      }
+    }
+    appendServerLog({
+      serverId: instanceId,
+      serverName: `Gateway (${instanceId})`,
+      eventType: "admin_action",
+      level: enabled ? "info" : "warn",
+      message: enabled ? "All workers enabled by administrator." : "All workers disabled by administrator."
+    });
+    persistConfig();
+    return getPublicServers();
+  }
   return {
     getPublicServers,
     getPublicServer: (id) => toPublicView(id),
@@ -2295,6 +2537,13 @@ function createGatewayStore(options = {}) {
     bootstrapAdminKey,
     rotateAdminKey,
     revokePreviousAdminKey,
+    appendServerLog,
+    getServerLogs,
+    appendAttribution,
+    getAttributionRecords,
+    setTestingMode,
+    getTestingMode,
+    bulkSetWorkersEnabled,
     nowFn,
     meta: {
       instanceId,
@@ -2738,9 +2987,20 @@ function createGatewayProxy(store) {
   const activeIdempotencyKeys = /* @__PURE__ */ new Set();
   async function handleProxyRequest(req, res, options) {
     const isLongDownload = Boolean(options.isLongDownload);
+    const isTestTraffic = req.headers["x-omnidrop-test-mode"] === "true" || Boolean(req.headers["x-omnidrop-force-worker"]);
+    const forceWorkerRaw = req.headers["x-omnidrop-force-worker"];
+    const forceWorkerId = typeof forceWorkerRaw === "string" && forceWorkerRaw.trim() ? forceWorkerRaw.trim() : void 0;
     const idempotencyHeader = String(
       req.headers["x-idempotency-key"] || req.headers["x-request-id"] || ""
     ).trim();
+    const uniqueRequestId = idempotencyHeader || `req_${store.nowFn().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    const reqBodyObj = req.body && typeof req.body === "object" ? req.body : {};
+    const quality = String(reqBodyObj.quality || "best");
+    const isAudio = quality === "audio";
+    const mediaType = isAudio ? "audio" : "video";
+    const mediaTitle = String(
+      reqBodyObj.title || reqBodyObj.url || (isLongDownload ? "Media Download" : "Media Info")
+    ).slice(0, 100);
     if (isLongDownload && idempotencyHeader) {
       if (activeIdempotencyKeys.has(idempotencyHeader)) {
         return res.status(409).json({
@@ -2772,7 +3032,9 @@ function createGatewayProxy(store) {
       const gatewaySettings = store.getPublicSettings();
       const candidates = store.getInternalRankedCandidates({
         isLongDownload,
-        advanceCursor: true
+        advanceCursor: true,
+        isTestTraffic,
+        forceWorkerId
       });
       if (candidates.length === 0) {
         const allServers = store.getPublicServers().filter((s) => s.enabled && Boolean(s.url));
@@ -2806,7 +3068,7 @@ function createGatewayProxy(store) {
           break;
         }
         const worker = candidates[i];
-        const slot = store.tryAcquireWorkerSlot(worker.id, { isLongDownload });
+        const slot = store.tryAcquireWorkerSlot(worker.id, { isLongDownload, isTestTraffic });
         if (!slot.acquired) {
           if (slot.reason === "WORKER_AT_CAPACITY") {
             lastFailureMessage = "Workers are currently busy";
@@ -2883,10 +3145,10 @@ function createGatewayProxy(store) {
           const workerReq = attempt.workerReq;
           const statusCode = attempt.statusCode || 200;
           if (attempt.kind === "direct_http_response") {
+            const elapsedMs = Number(process.hrtime.bigint() - attemptStartNs) / 1e6;
             if (statusCode >= 500) {
               store.recordProxyFailure(worker.id, `HTTP_${statusCode}`, `Worker returned HTTP ${statusCode}`, false);
             } else {
-              const elapsedMs = Number(process.hrtime.bigint() - attemptStartNs) / 1e6;
               store.recordProxySuccess(worker.id, elapsedMs);
             }
             res.status(statusCode);
@@ -2894,7 +3156,11 @@ function createGatewayProxy(store) {
               const val = upstreamRes.headers[hdr];
               if (val !== void 0) res.setHeader(hdr, val);
             }
+            res.setHeader("X-OmniDrop-Request-Id", uniqueRequestId);
             res.setHeader("X-OmniDrop-Worker", worker.id);
+            res.setHeader("X-OmniDrop-Worker-Name", worker.name);
+            res.setHeader("X-OmniDrop-Gateway", store.meta.instanceId);
+            res.setHeader("X-OmniDrop-Duration-Ms", String(Math.round(elapsedMs)));
             upstreamRes.on("end", releaseSlotOnce);
             upstreamRes.on("close", releaseSlotOnce);
             upstreamRes.on("error", () => {
@@ -2912,7 +3178,10 @@ function createGatewayProxy(store) {
             const val = upstreamRes.headers[hdr];
             if (val !== void 0) res.setHeader(hdr, val);
           }
+          res.setHeader("X-OmniDrop-Request-Id", uniqueRequestId);
           res.setHeader("X-OmniDrop-Worker", worker.id);
+          res.setHeader("X-OmniDrop-Worker-Name", worker.name);
+          res.setHeader("X-OmniDrop-Gateway", store.meta.instanceId);
           let streamFinishedCleanly = false;
           let streamFailed = false;
           await new Promise((resolveStream) => {
@@ -2937,6 +3206,25 @@ function createGatewayProxy(store) {
                   "Upstream stream ended before completion",
                   false
                 );
+                if (isLongDownload) {
+                  store.appendAttribution({
+                    requestId: uniqueRequestId,
+                    timestamp: store.nowFn(),
+                    durationMs: Math.round(Number(process.hrtime.bigint() - attemptStartNs) / 1e6),
+                    mediaTitle,
+                    mediaType,
+                    quality,
+                    platform: String(reqBodyObj.platform || "video"),
+                    gatewayId: store.meta.instanceId,
+                    gatewayName: `Gateway (${store.meta.instanceId})`,
+                    workerId: worker.id,
+                    workerName: worker.name,
+                    status: "failed",
+                    statusCode: 500,
+                    errorCode: "MID_STREAM_TRUNCATED",
+                    errorMessage: "Upstream stream ended before completion"
+                  });
+                }
                 if (!res.writableEnded) {
                   res.destroy(new Error("Upstream stream terminated early"));
                 }
@@ -2947,6 +3235,23 @@ function createGatewayProxy(store) {
               streamFinishedCleanly = true;
               const elapsedMs = Number(process.hrtime.bigint() - attemptStartNs) / 1e6;
               store.recordProxySuccess(worker.id, elapsedMs);
+              if (isLongDownload) {
+                store.appendAttribution({
+                  requestId: uniqueRequestId,
+                  timestamp: store.nowFn(),
+                  durationMs: Math.round(elapsedMs),
+                  mediaTitle,
+                  mediaType,
+                  quality,
+                  platform: String(reqBodyObj.platform || "video"),
+                  gatewayId: store.meta.instanceId,
+                  gatewayName: `Gateway (${store.meta.instanceId})`,
+                  workerId: worker.id,
+                  workerName: worker.name,
+                  status: "success",
+                  statusCode
+                });
+              }
               res.off("close", onClientCloseDuringStream);
               finalize();
             });
@@ -2959,6 +3264,25 @@ function createGatewayProxy(store) {
                 "Stream error after response headers were sent",
                 false
               );
+              if (isLongDownload) {
+                store.appendAttribution({
+                  requestId: uniqueRequestId,
+                  timestamp: store.nowFn(),
+                  durationMs: Math.round(Number(process.hrtime.bigint() - attemptStartNs) / 1e6),
+                  mediaTitle,
+                  mediaType,
+                  quality,
+                  platform: String(reqBodyObj.platform || "video"),
+                  gatewayId: store.meta.instanceId,
+                  gatewayName: `Gateway (${store.meta.instanceId})`,
+                  workerId: worker.id,
+                  workerName: worker.name,
+                  status: "failed",
+                  statusCode: 500,
+                  errorCode: err?.code || "MID_STREAM_ERROR",
+                  errorMessage: "Stream error after response headers were sent"
+                });
+              }
               workerReq.destroy();
               upstreamRes.destroy();
               if (!res.writableEnded) {
@@ -2988,6 +3312,25 @@ function createGatewayProxy(store) {
         }
       }
       if (!res.headersSent) {
+        if (isLongDownload) {
+          store.appendAttribution({
+            requestId: uniqueRequestId,
+            timestamp: store.nowFn(),
+            durationMs: 0,
+            mediaTitle,
+            mediaType,
+            quality,
+            platform: String(reqBodyObj.platform || "video"),
+            gatewayId: store.meta.instanceId,
+            gatewayName: `Gateway (${store.meta.instanceId})`,
+            workerId: candidates[0]?.id || "worker-01",
+            workerName: candidates[0]?.name || "All Workers",
+            status: "failed",
+            statusCode: lastStatus,
+            errorCode: attemptsMade === 0 ? "WORKERS_AT_CAPACITY" : "ALL_WORKERS_UNAVAILABLE",
+            errorMessage: lastFailureMessage
+          });
+        }
         if (lastStatus === 503) {
           res.setHeader("Retry-After", "3");
         }
@@ -3155,7 +3498,8 @@ function createGatewayAdminRouter(options) {
         clearApiKey: Boolean(req.body?.clearApiKey),
         enabled: typeof req.body?.enabled === "boolean" ? req.body.enabled : void 0,
         priority: typeof req.body?.priority === "number" ? req.body.priority : void 0,
-        maxConcurrentRequests: typeof req.body?.maxConcurrentRequests === "number" ? req.body.maxConcurrentRequests : void 0
+        maxConcurrentRequests: typeof req.body?.maxConcurrentRequests === "number" ? req.body.maxConcurrentRequests : void 0,
+        backendType: typeof req.body?.backendType === "string" ? req.body.backendType : void 0
       });
       return res.json({
         server: updated,
@@ -3166,6 +3510,71 @@ function createGatewayAdminRouter(options) {
         error: err instanceof Error ? err.message : "Invalid server configuration"
       });
     }
+  });
+  router.post("/workers/bulk-enable", (_req, res) => {
+    const servers = store.bulkSetWorkersEnabled(true);
+    return res.json({
+      servers,
+      summary: store.getGatewaySummary()
+    });
+  });
+  router.post("/workers/bulk-disable", (_req, res) => {
+    const servers = store.bulkSetWorkersEnabled(false);
+    return res.json({
+      servers,
+      summary: store.getGatewaySummary()
+    });
+  });
+  router.get("/testing-mode", (_req, res) => {
+    return res.json({
+      testingMode: store.getTestingMode()
+    });
+  });
+  router.post("/testing-mode/start", (req, res) => {
+    const workerId = String(req.body?.workerId || "").trim();
+    try {
+      const state = store.setTestingMode(true, workerId);
+      return res.json({
+        ok: true,
+        testingMode: state,
+        summary: store.getGatewaySummary()
+      });
+    } catch (err) {
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : "Failed to start testing mode"
+      });
+    }
+  });
+  router.post("/testing-mode/stop", (_req, res) => {
+    const state = store.setTestingMode(false);
+    return res.json({
+      ok: true,
+      testingMode: state,
+      summary: store.getGatewaySummary()
+    });
+  });
+  router.get("/logs", (req, res) => {
+    const query = {
+      serverId: typeof req.query.serverId === "string" ? req.query.serverId : void 0,
+      eventType: typeof req.query.eventType === "string" ? req.query.eventType : void 0,
+      level: typeof req.query.level === "string" ? req.query.level : void 0,
+      search: typeof req.query.search === "string" ? req.query.search : void 0,
+      page: Number(req.query.page) || 1,
+      limit: Number(req.query.limit) || 25
+    };
+    return res.json(store.getServerLogs(query));
+  });
+  router.get("/attribution", (req, res) => {
+    const query = {
+      workerId: typeof req.query.workerId === "string" ? req.query.workerId : void 0,
+      gatewayId: typeof req.query.gatewayId === "string" ? req.query.gatewayId : void 0,
+      mediaType: typeof req.query.mediaType === "string" ? req.query.mediaType : void 0,
+      status: typeof req.query.status === "string" ? req.query.status : void 0,
+      search: typeof req.query.search === "string" ? req.query.search : void 0,
+      page: Number(req.query.page) || 1,
+      limit: Number(req.query.limit) || 25
+    };
+    return res.json(store.getAttributionRecords(query));
   });
   router.post("/settings", (req, res) => {
     const nextSettings = store.updateSettings(req.body || {});

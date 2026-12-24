@@ -54,9 +54,11 @@ import java.net.UnknownHostException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
+import javax.net.ssl.SSLException
 import org.json.JSONArray
 import org.json.JSONObject
 import android.security.keystore.KeyGenParameterSpec
@@ -281,21 +283,100 @@ class VideoDownloaderPlugin : Plugin() {
             return emptyList()
         }
 
-        fun hasInternetConnection(context: Context?): Boolean {
-            if (context == null) return true
+        data class NetworkSnapshot(
+            val isConnected: Boolean,
+            val isMobileData: Boolean,
+            val isMetered: Boolean,
+            val isValidated: Boolean,
+            val isRoaming: Boolean,
+            val transport: String
+        )
+
+        fun detectNetworkSnapshot(context: Context?): NetworkSnapshot {
+            if (context == null) {
+                return NetworkSnapshot(
+                    isConnected = true,
+                    isMobileData = false,
+                    isMetered = false,
+                    isValidated = false,
+                    isRoaming = false,
+                    transport = "unknown"
+                )
+            }
             return try {
-                val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+                val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                    ?: return NetworkSnapshot(true, false, false, false, false, "unknown")
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    val network = cm.activeNetwork ?: return false
-                    val caps = cm.getNetworkCapabilities(network) ?: return false
-                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    val network = cm.activeNetwork
+                        ?: return NetworkSnapshot(false, false, false, false, false, "unknown")
+                    val caps = cm.getNetworkCapabilities(network)
+                        ?: return NetworkSnapshot(false, false, false, false, false, "unknown")
+                    val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    val isValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                    val isMetered = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+                    val isRoaming = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING)
+                    } else {
+                        false
+                    }
+                    var isMobile = false
+                    val transport = when {
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> {
+                            isMobile = true
+                            "cellular"
+                        }
+                        else -> "unknown"
+                    }
+                    NetworkSnapshot(
+                        isConnected = hasInternet,
+                        isMobileData = isMobile,
+                        isMetered = isMetered,
+                        isValidated = isValidated,
+                        isRoaming = isRoaming,
+                        transport = transport
+                    )
                 } else {
                     @Suppress("DEPRECATION")
-                    cm.activeNetworkInfo?.isConnected == true
+                    val info = cm.activeNetworkInfo
+                    if (info != null && info.isConnected) {
+                        @Suppress("DEPRECATION")
+                        val isMobile = info.type == ConnectivityManager.TYPE_MOBILE
+                        @Suppress("DEPRECATION")
+                        val transport = when (info.type) {
+                            ConnectivityManager.TYPE_WIFI -> "wifi"
+                            ConnectivityManager.TYPE_ETHERNET -> "ethernet"
+                            ConnectivityManager.TYPE_MOBILE -> "cellular"
+                            else -> "unknown"
+                        }
+                        @Suppress("DEPRECATION")
+                        NetworkSnapshot(
+                            isConnected = true,
+                            isMobileData = isMobile,
+                            isMetered = isMobile,
+                            isValidated = true,
+                            isRoaming = info.isRoaming,
+                            transport = transport
+                        )
+                    } else {
+                        NetworkSnapshot(false, false, false, false, false, "unknown")
+                    }
                 }
             } catch (_: Throwable) {
-                true
+                NetworkSnapshot(true, false, false, false, false, "unknown")
             }
+        }
+
+        fun computeBackoffDelayMs(attempt: Int, baseMs: Long = 1500L, maxMs: Long = 8000L): Long {
+            val exp = minOf(maxMs.toDouble(), baseMs.toDouble() * Math.pow(1.6, (attempt - 1).coerceAtLeast(0).toDouble()))
+            val jitterSpan = exp * 0.25
+            val jitterOffset = (Math.random() * 2.0 - 1.0) * jitterSpan
+            return Math.max(250L, Math.round(exp + jitterOffset))
+        }
+
+        fun hasInternetConnection(context: Context?): Boolean {
+            return detectNetworkSnapshot(context).isConnected
         }
 
         fun extractJsonErrorDetail(raw: String?): String {
@@ -323,24 +404,40 @@ class VideoDownloaderPlugin : Plugin() {
             fullUrl: String,
             statusCode: Int,
             elapsedMs: Long,
-            errorText: String?
+            errorText: String?,
+            serverRole: String = "",
+            transport: String = "",
+            connectMs: Long = 0L,
+            ttfbMs: Long = 0L,
+            retryCount: Int = 0,
+            failoverUsed: Boolean = false,
+            errorCategory: String = "",
+            serverState: String = ""
         ) {
             if (context == null) return
             try {
-                val pathOnly = try {
-                    val p = Uri.parse(fullUrl).path
-                    if (!p.isNullOrBlank()) p else "/"
-                } catch (_: Throwable) {
-                    "/"
-                }
+                val uriParsed = try { Uri.parse(fullUrl) } catch (_: Throwable) { null }
+                val pathOnly = uriParsed?.path?.takeIf { it.isNotBlank() } ?: "/"
+                val hostOnly = uriParsed?.host?.takeIf { it.isNotBlank() } ?: ""
                 val timeStr = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
                 val statusStr = if (statusCode > 0) statusCode.toString() else "ERR"
                 val detailStr = if (!errorText.isNullOrBlank()) {
-                    errorText.replace("\n", " ").trim().take(90)
+                    errorText.replace("\n", " ").replace("|", "/").trim().take(80)
                 } else {
                     "OK"
                 }
-                val entry = "$timeStr | $method $pathOnly | $statusStr | ${elapsedMs}ms | $detailStr"
+                val serverTag = if (serverRole.isNotBlank() && hostOnly.isNotBlank()) {
+                    "$serverRole:$hostOnly"
+                } else if (serverRole.isNotBlank()) {
+                    serverRole
+                } else {
+                    hostOnly.ifBlank { "server" }
+                }
+                val netTag = transport.ifBlank { "unknown" }
+                val catTag = errorCategory.ifBlank { if (statusCode in 200..299) "ok" else "unknown" }
+                val stateTag = serverState.ifBlank { "unknown" }
+                val foTag = if (failoverUsed) "FO" else "-"
+                val entry = "$timeStr | $serverTag | $method $pathOnly | $netTag | $statusStr | c:${connectMs}ms ttfb:${ttfbMs}ms tot:${elapsedMs}ms | r:$retryCount $foTag | $catTag | $stateTag | $detailStr"
                 synchronized(networkLogLock) {
                     val file = File(context.filesDir, NETWORK_LOG_FILE)
                     val lines = if (file.exists()) {
@@ -349,7 +446,7 @@ class VideoDownloaderPlugin : Plugin() {
                         mutableListOf()
                     }
                     lines.add(entry)
-                    val trimmed = if (lines.size > 20) lines.takeLast(20) else lines
+                    val trimmed = if (lines.size > 40) lines.takeLast(40) else lines
                     file.writeText(trimmed.joinToString("\n") + "\n", Charsets.UTF_8)
                 }
             } catch (_: Throwable) {}
@@ -365,48 +462,123 @@ class VideoDownloaderPlugin : Plugin() {
             readTimeoutMs: Int = 180000,
             streamBody: Boolean = false,
             followRedirects: Boolean = true,
+            serverRole: String = "",
+            retryCount: Int = 0,
+            failoverUsed: Boolean = false,
             connectionRefCallback: ((HttpURLConnection) -> Unit)? = null
         ): HttpResponseData {
             val startMs = System.currentTimeMillis()
+            val netSnap = detectNetworkSnapshot(context)
             var conn: HttpURLConnection? = null
+            var connectDurationMs = 0L
+            var ttfbMs = 0L
+            var currentUrl = url
+            var currentMethod = method
+            var currentBody = body
+            val maxRedirects = 5
+
             try {
-                conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                    this.requestMethod = method
-                    this.connectTimeout = connectTimeoutMs
-                    this.readTimeout = readTimeoutMs
-                    this.instanceFollowRedirects = followRedirects
-                    this.doInput = true
-                    this.setRequestProperty("Connection", "keep-alive")
-                    for ((k, v) in headers) {
-                        this.setRequestProperty(k, v)
-                    }
-                    if (body != null) {
-                        this.doOutput = true
-                        if (!headers.containsKey("Content-Type")) {
-                            this.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                var redirectCount = 0
+                var code = 0
+                while (true) {
+                    val parsedUrl = URL(currentUrl)
+                    val currentScheme = parsedUrl.protocol.lowercase(Locale.US)
+                    val attemptConnectStart = System.currentTimeMillis()
+                    conn = (parsedUrl.openConnection() as HttpURLConnection).apply {
+                        this.requestMethod = currentMethod
+                        this.connectTimeout = connectTimeoutMs
+                        this.readTimeout = readTimeoutMs
+                        // Handle redirects manually so HTTPS->HTTP downgrades are blocked
+                        this.instanceFollowRedirects = false
+                        this.doInput = true
+                        this.setRequestProperty("Connection", "keep-alive")
+                        for ((k, v) in headers) {
+                            // Never forward API keys across cross-origin redirects
+                            if (redirectCount > 0 && k.equals("x-api-key", ignoreCase = true)) {
+                                continue
+                            }
+                            this.setRequestProperty(k, v)
+                        }
+                        if (currentBody != null) {
+                            this.doOutput = true
+                            if (!headers.containsKey("Content-Type")) {
+                                this.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                            }
                         }
                     }
-                }
-                connectionRefCallback?.invoke(conn)
+                    connectionRefCallback?.invoke(conn)
 
-                if (body != null) {
-                    conn.outputStream.use { os ->
-                        os.write(body.toByteArray(Charsets.UTF_8))
-                        os.flush()
+                    // Establish socket/TLS connection separately to record connect latency
+                    conn.connect()
+                    connectDurationMs = System.currentTimeMillis() - attemptConnectStart
+
+                    if (currentBody != null) {
+                        conn.outputStream.use { os ->
+                            os.write(currentBody.toByteArray(Charsets.UTF_8))
+                            os.flush()
+                        }
                     }
+
+                    code = conn.responseCode
+                    ttfbMs = System.currentTimeMillis() - startMs
+
+                    if (followRedirects && code in listOf(301, 302, 303, 307, 308) && redirectCount < maxRedirects) {
+                        val loc = conn.getHeaderField("Location")
+                        if (!loc.isNullOrBlank()) {
+                            val resolved = URL(parsedUrl, loc)
+                            val nextScheme = resolved.protocol.lowercase(Locale.US)
+                            // Prevent insecure HTTPS -> HTTP downgrade on redirect
+                            if (currentScheme == "https" && nextScheme != "https") {
+                                try { conn.disconnect() } catch (_: Throwable) {}
+                                val elapsed = System.currentTimeMillis() - startMs
+                                val msg = "Blocked insecure redirect from HTTPS to HTTP"
+                                logNetworkEvent(
+                                    context, currentMethod, currentUrl, code, elapsed, msg,
+                                    serverRole = serverRole, transport = netSnap.transport,
+                                    connectMs = connectDurationMs, ttfbMs = ttfbMs,
+                                    retryCount = retryCount, failoverUsed = failoverUsed,
+                                    errorCategory = "SSL_ERROR", serverState = "unknown"
+                                )
+                                return HttpResponseData(
+                                    statusCode = code,
+                                    contentType = null,
+                                    elapsedMs = elapsed,
+                                    errorDetail = msg,
+                                    isConnectionError = true,
+                                    friendlyError = msg,
+                                    locationHeader = loc,
+                                    connectDurationMs = connectDurationMs,
+                                    ttfbMs = ttfbMs,
+                                    errorCategory = "SSL_ERROR",
+                                    activeTransport = netSnap.transport,
+                                    serverState = "unknown",
+                                    retryCount = retryCount,
+                                    failoverUsed = failoverUsed
+                                )
+                            }
+                            if (code == 303) {
+                                currentMethod = "GET"
+                                currentBody = null
+                            }
+                            try { conn.disconnect() } catch (_: Throwable) {}
+                            currentUrl = resolved.toString()
+                            redirectCount++
+                            continue
+                        }
+                    }
+                    break
                 }
 
-                val code = conn.responseCode
                 val elapsed = System.currentTimeMillis() - startMs
-                val cType: String? = conn.contentType
-                val cLen = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                val cType: String? = conn?.contentType
+                val cLen = if (conn == null) -1L else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                     conn.contentLengthLong
                 } else {
                     conn.contentLength.toLong()
                 }
                 val respHeaders = LinkedHashMap<String, String>()
                 try {
-                    val rawHeaders = conn.headerFields
+                    val rawHeaders = conn?.headerFields
                     if (rawHeaders != null) {
                         for ((hk, hv) in rawHeaders) {
                             if (hk != null && hv != null && hv.isNotEmpty()) {
@@ -415,11 +587,17 @@ class VideoDownloaderPlugin : Plugin() {
                         }
                     }
                 } catch (_: Throwable) {}
-                val location = conn.getHeaderField("Location") ?: respHeaders["location"]
+                val location = conn?.getHeaderField("Location") ?: respHeaders["location"]
 
-                if (code in 200..299) {
+                if (code in 200..299 && conn != null) {
                     if (streamBody) {
-                        logNetworkEvent(context, method, url, code, elapsed, null)
+                        logNetworkEvent(
+                            context, currentMethod, currentUrl, code, elapsed, null,
+                            serverRole = serverRole, transport = netSnap.transport,
+                            connectMs = connectDurationMs, ttfbMs = ttfbMs,
+                            retryCount = retryCount, failoverUsed = failoverUsed,
+                            errorCategory = "ok", serverState = "awake"
+                        )
                         return HttpResponseData(
                             statusCode = code,
                             contentType = cType,
@@ -435,11 +613,26 @@ class VideoDownloaderPlugin : Plugin() {
                             isNoInternet = false,
                             isConnectionError = false,
                             friendlyError = "",
-                            locationHeader = location
+                            locationHeader = location,
+                            connectDurationMs = connectDurationMs,
+                            ttfbMs = ttfbMs,
+                            isDnsFailure = false,
+                            errorCategory = "ok",
+                            activeTransport = netSnap.transport,
+                            serverState = "awake",
+                            retryCount = retryCount,
+                            failoverUsed = failoverUsed
                         )
                     } else {
                         val bytes = conn.inputStream.use { it.readBytes() }
-                        logNetworkEvent(context, method, url, code, elapsed, null)
+                        val finalElapsed = System.currentTimeMillis() - startMs
+                        logNetworkEvent(
+                            context, currentMethod, currentUrl, code, finalElapsed, null,
+                            serverRole = serverRole, transport = netSnap.transport,
+                            connectMs = connectDurationMs, ttfbMs = ttfbMs,
+                            retryCount = retryCount, failoverUsed = failoverUsed,
+                            errorCategory = "ok", serverState = "awake"
+                        )
                         return HttpResponseData(
                             statusCode = code,
                             contentType = cType,
@@ -448,30 +641,52 @@ class VideoDownloaderPlugin : Plugin() {
                             inputStream = null,
                             connection = null,
                             errorBody = null,
-                            elapsedMs = elapsed,
+                            elapsedMs = finalElapsed,
                             bodyBytes = bytes,
                             errorDetail = null,
                             isTimeout = false,
                             isNoInternet = false,
                             isConnectionError = false,
                             friendlyError = "",
-                            locationHeader = location
+                            locationHeader = location,
+                            connectDurationMs = connectDurationMs,
+                            ttfbMs = ttfbMs,
+                            isDnsFailure = false,
+                            errorCategory = "ok",
+                            activeTransport = netSnap.transport,
+                            serverState = "awake",
+                            retryCount = retryCount,
+                            failoverUsed = failoverUsed
                         )
                     }
                 } else {
                     val errBytes = try {
-                        (conn.errorStream ?: conn.inputStream)?.use { it.readBytes() }
+                        (conn?.errorStream ?: conn?.inputStream)?.use { it.readBytes() }
                     } catch (_: Throwable) {
                         null
                     }
+                    try { conn?.disconnect() } catch (_: Throwable) {}
                     val rawErrText = errBytes?.toString(Charsets.UTF_8) ?: ""
                     val detail = extractJsonErrorDetail(rawErrText)
+                    val isSleeping = code in listOf(502, 503, 504)
+                    val errCategory = when {
+                        isSleeping -> "SERVER_SLEEPING"
+                        code >= 500 -> "HTTP_SERVER_ERROR"
+                        else -> "HTTP_CLIENT_ERROR"
+                    }
+                    val serverState = if (isSleeping) "sleeping" else "awake"
                     val friendly = when (code) {
                         502, 503, 504 -> "Server returned $code (starting up)"
                         301, 302, 303, 307, 308 -> "Redirect $code"
                         else -> if (detail.isNotBlank()) "Server returned $code: $detail" else "Server returned $code"
                     }
-                    logNetworkEvent(context, method, url, code, elapsed, friendly)
+                    logNetworkEvent(
+                        context, currentMethod, currentUrl, code, elapsed, friendly,
+                        serverRole = serverRole, transport = netSnap.transport,
+                        connectMs = connectDurationMs, ttfbMs = ttfbMs,
+                        retryCount = retryCount, failoverUsed = failoverUsed,
+                        errorCategory = errCategory, serverState = serverState
+                    )
                     return HttpResponseData(
                         statusCode = code,
                         contentType = cType,
@@ -487,67 +702,104 @@ class VideoDownloaderPlugin : Plugin() {
                         isNoInternet = false,
                         isConnectionError = false,
                         friendlyError = friendly,
-                        locationHeader = location
+                        locationHeader = location,
+                        connectDurationMs = connectDurationMs,
+                        ttfbMs = ttfbMs,
+                        isDnsFailure = false,
+                        errorCategory = errCategory,
+                        activeTransport = netSnap.transport,
+                        serverState = serverState,
+                        retryCount = retryCount,
+                        failoverUsed = failoverUsed
                     )
                 }
             } catch (t: Throwable) {
                 val elapsed = System.currentTimeMillis() - startMs
                 try { conn?.disconnect() } catch (_: Throwable) {}
-                val online = hasInternetConnection(context)
+                val online = detectNetworkSnapshot(context).isConnected
                 var isTimeout = false
                 var isConnTimeout = false
                 var isNoInternet = false
                 var isConnErr = false
+                var isDns = false
+                var errCategory = "UNKNOWN"
+                var serverState = "unknown"
                 val friendly = when (t) {
                     is SocketTimeoutException -> {
                         isTimeout = true
                         val msgHasConnect = t.message?.contains("connect", ignoreCase = true) == true
-                        isConnTimeout = msgHasConnect || (connectTimeoutMs < readTimeoutMs && elapsed <= (connectTimeoutMs + 2500L))
-                        val isConnectPhase = msgHasConnect || elapsed <= (connectTimeoutMs + 2500L)
-                        val timeoutSec = if (isConnectPhase) {
+                        isConnTimeout = msgHasConnect || (connectDurationMs == 0L && elapsed <= (connectTimeoutMs + 2500L))
+                        errCategory = if (isConnTimeout) "CONNECT_TIMEOUT" else "READ_TIMEOUT"
+                        serverState = "sleeping"
+                        val timeoutSec = if (isConnTimeout) {
                             (connectTimeoutMs / 1000).coerceAtLeast(1)
                         } else {
                             (readTimeoutMs / 1000).coerceAtLeast(1)
                         }
-                        "Timed out after ${timeoutSec}s"
+                        if (isConnTimeout) {
+                            "Connection timed out after ${timeoutSec}s"
+                        } else {
+                            "Server took too long to respond (${timeoutSec}s)"
+                        }
                     }
                     is UnknownHostException -> {
                         if (!online) {
                             isNoInternet = true
+                            errCategory = "OFFLINE"
                             "No internet"
                         } else {
                             isConnErr = true
-                            "Host unreachable (${(t.message ?: "DNS failed").take(50)})"
+                            isDns = true
+                            errCategory = "DNS_FAILURE"
+                            "DNS lookup failed (${(t.message ?: "host unresolved").take(50)})"
                         }
+                    }
+                    is SSLException -> {
+                        isConnErr = true
+                        errCategory = "SSL_ERROR"
+                        "Secure connection failed (TLS/SSL)"
                     }
                     is ConnectException -> {
                         if (!online) {
                             isNoInternet = true
+                            errCategory = "OFFLINE"
                             "No internet"
                         } else {
                             isConnErr = true
+                            errCategory = "CONNECTION_RESET"
+                            serverState = "sleeping"
                             "Connection refused (${(t.message ?: "unreachable").take(50)})"
                         }
                     }
                     is IOException -> {
                         if (!online) {
                             isNoInternet = true
+                            errCategory = "OFFLINE"
                             "No internet"
                         } else {
                             isConnErr = true
+                            errCategory = "CONNECTION_RESET"
                             "Connection error: ${(t.message ?: "I/O failed").take(60)}"
                         }
                     }
                     else -> {
                         if (!online) {
                             isNoInternet = true
+                            errCategory = "OFFLINE"
                             "No internet"
                         } else {
+                            errCategory = "UNKNOWN"
                             "Error: ${(t.message ?: t.javaClass.simpleName).take(70)}"
                         }
                     }
                 }
-                logNetworkEvent(context, method, url, 0, elapsed, friendly)
+                logNetworkEvent(
+                    context, currentMethod, currentUrl, 0, elapsed, friendly,
+                    serverRole = serverRole, transport = netSnap.transport,
+                    connectMs = connectDurationMs, ttfbMs = ttfbMs,
+                    retryCount = retryCount, failoverUsed = failoverUsed,
+                    errorCategory = errCategory, serverState = serverState
+                )
                 return HttpResponseData(
                     statusCode = 0,
                     contentType = null,
@@ -564,7 +816,15 @@ class VideoDownloaderPlugin : Plugin() {
                     isNoInternet = isNoInternet,
                     isConnectionError = isConnErr,
                     friendlyError = friendly,
-                    locationHeader = null
+                    locationHeader = null,
+                    connectDurationMs = connectDurationMs,
+                    ttfbMs = ttfbMs,
+                    isDnsFailure = isDns,
+                    errorCategory = errCategory,
+                    activeTransport = netSnap.transport,
+                    serverState = serverState,
+                    retryCount = retryCount,
+                    failoverUsed = failoverUsed
                 )
             }
         }
@@ -1776,6 +2036,11 @@ class VideoDownloaderPlugin : Plugin() {
             backupBackendUrlOverride: String? = null,
             backupApiKeyOverride: String? = null,
             autoSwitchOverride: Boolean? = null,
+            skipInfoPrefetch: Boolean = false,
+            cachedPlatform: String = "",
+            cachedUploader: String = "",
+            cachedThumbnail: String = "",
+            cachedQualities: List<String> = emptyList(),
             onFinishedCallback: (() -> Unit)? = null
         ) {
             val candidates = buildCandidateServers(
@@ -1825,10 +2090,13 @@ class VideoDownloaderPlugin : Plugin() {
                     val notifyFinish = prefs.getBoolean("notify_download_finish", true)
                     val notifyFail = prefs.getBoolean("notify_download_fail", true)
 
+                    val jobIdempotencyKey = "od-${UUID.randomUUID()}"
+                    var winningFailoverUsed = false
+
                     var downloadResp: HttpResponseData? = null
                     var winningServer: ServerEndpoint = candidates[0]
-                    var thumbnail = ""
-                    var uploader = "Creator"
+                    var thumbnail = cachedThumbnail
+                    var uploader = cachedUploader.ifBlank { "Creator" }
                     var cleanTitle = finalTitle
                     var fileName = ""
                     var isAudio = effectiveQuality.equals("audio", ignoreCase = true)
@@ -1849,62 +2117,67 @@ class VideoDownloaderPlugin : Plugin() {
                         if (control.cancelled.get()) throw InterruptedException("Cancelled")
                         val server = candidates[serverIdx]
                         val hasNextCandidate = serverIdx < candidates.size - 1
+                        val isFailoverAttempt = serverIdx > 0
                         val roleTag = if (server.role == "backup") "[BACKUP] " else ""
                         val currentBaseUrl = server.baseUrl
                         val currentApiKey = server.apiKey
                         val endpoint = "$currentBaseUrl/download"
 
-                        notifyProgressUpdate(10, "${roleTag}CONNECTING... Fetching details")
+                        notifyProgressUpdate(10, if (skipInfoPrefetch) "${roleTag}Connecting to server..." else "${roleTag}CONNECTING... Fetching details")
 
-                        var platform = ""
-                        val availableQualities = HashSet<String>()
+                        var platform = cachedPlatform
+                        val availableQualities = HashSet<String>(cachedQualities.map { it.lowercase(Locale.US) })
                         var infoAbortToNextServer = false
 
-                        try {
-                            val infoEndpoint = "$currentBaseUrl/info"
-                            val infoHeaders = HashMap<String, String>().apply {
-                                this["Content-Type"] = "application/json; charset=UTF-8"
-                                if (currentApiKey.isNotBlank()) {
-                                    this["x-api-key"] = currentApiKey
-                                }
-                            }
-                            val iPayload = JSONObject().apply {
-                                this.put("url", normalizedUrl)
-                            }
-                            val infoResp = httpRequest(
-                                context = appContext,
-                                method = "POST",
-                                url = infoEndpoint,
-                                headers = infoHeaders,
-                                body = iPayload.toString(),
-                                connectTimeoutMs = 25000,
-                                readTimeoutMs = 25000,
-                                streamBody = false,
-                                connectionRefCallback = { control.connection = it }
-                            )
-                            control.connection = null
-                            if (infoResp.statusCode in 200..299) {
-                                val respStr = infoResp.bodyText()
-                                if (respStr.isNotBlank()) {
-                                    val json = JSONObject(respStr)
-                                    if (json.has("title") && !json.optString("title").isNullOrBlank()) {
-                                        finalTitle = json.optString("title")
+                        if (!skipInfoPrefetch) {
+                            try {
+                                val infoEndpoint = "$currentBaseUrl/info"
+                                val infoHeaders = HashMap<String, String>().apply {
+                                    this["Content-Type"] = "application/json; charset=UTF-8"
+                                    if (currentApiKey.isNotBlank()) {
+                                        this["x-api-key"] = currentApiKey
                                     }
-                                    thumbnail = json.optString("thumbnail", "")
-                                    uploader = json.optString("uploader", "Creator")
-                                    platform = json.optString("platform", "")
-                                    val qArr = json.optJSONArray("qualities")
-                                    if (qArr != null) {
-                                        for (qi in 0 until qArr.length()) {
-                                            val qItem = qArr.optString(qi, "").lowercase(Locale.US)
-                                            if (qItem.isNotBlank()) availableQualities.add(qItem)
+                                }
+                                val iPayload = JSONObject().apply {
+                                    this.put("url", normalizedUrl)
+                                }
+                                val infoResp = httpRequest(
+                                    context = appContext,
+                                    method = "POST",
+                                    url = infoEndpoint,
+                                    headers = infoHeaders,
+                                    body = iPayload.toString(),
+                                    connectTimeoutMs = 20000,
+                                    readTimeoutMs = 35000,
+                                    streamBody = false,
+                                    serverRole = server.role,
+                                    failoverUsed = isFailoverAttempt,
+                                    connectionRefCallback = { control.connection = it }
+                                )
+                                control.connection = null
+                                if (infoResp.statusCode in 200..299) {
+                                    val respStr = infoResp.bodyText()
+                                    if (respStr.isNotBlank()) {
+                                        val json = JSONObject(respStr)
+                                        if (json.has("title") && !json.optString("title").isNullOrBlank()) {
+                                            finalTitle = json.optString("title")
+                                        }
+                                        thumbnail = json.optString("thumbnail", thumbnail)
+                                        uploader = json.optString("uploader", uploader)
+                                        platform = json.optString("platform", platform)
+                                        val qArr = json.optJSONArray("qualities")
+                                        if (qArr != null) {
+                                            for (qi in 0 until qArr.length()) {
+                                                val qItem = qArr.optString(qi, "").lowercase(Locale.US)
+                                                if (qItem.isNotBlank()) availableQualities.add(qItem)
+                                            }
                                         }
                                     }
+                                } else if ((infoResp.isConnectionError || infoResp.isConnectTimeout) && hasNextCandidate) {
+                                    infoAbortToNextServer = true
                                 }
-                            } else if ((infoResp.isConnectionError || infoResp.isConnectTimeout) && hasNextCandidate) {
-                                infoAbortToNextServer = true
-                            }
-                        } catch (_: Throwable) {}
+                            } catch (_: Throwable) {}
+                        }
 
                         if (infoAbortToNextServer && hasNextCandidate) {
                             val nextLabel = if (candidates[serverIdx + 1].role == "backup") "backup" else "primary"
@@ -1943,6 +2216,7 @@ class VideoDownloaderPlugin : Plugin() {
                         val dlHeaders = HashMap<String, String>().apply {
                             this["Content-Type"] = "application/json; charset=UTF-8"
                             this["Accept"] = "*/*"
+                            this["x-idempotency-key"] = jobIdempotencyKey
                             if (currentApiKey.isNotBlank()) {
                                 this["x-api-key"] = currentApiKey
                             }
@@ -1988,6 +2262,9 @@ class VideoDownloaderPlugin : Plugin() {
                                 connectTimeoutMs = 30000,
                                 readTimeoutMs = 180000,
                                 streamBody = true,
+                                serverRole = server.role,
+                                retryCount = attempt - 1,
+                                failoverUsed = isFailoverAttempt,
                                 connectionRefCallback = {
                                     connection = it
                                     control.connection = it
@@ -1996,8 +2273,8 @@ class VideoDownloaderPlugin : Plugin() {
 
                             if (control.cancelled.get()) throw InterruptedException("Cancelled")
 
-                            if (resp.statusCode !in 200..299 &&
-                                resp.statusCode !in listOf(0, 502, 503, 504) &&
+                            // Only fall back to best quality on format/media client errors, never auth/server/timeout errors
+                            if (resp.statusCode in listOf(400, 404, 422) &&
                                 fallbackToBest &&
                                 !effectiveQuality.equals("best", ignoreCase = true) &&
                                 !effectiveQuality.equals("audio", ignoreCase = true)
@@ -2018,6 +2295,9 @@ class VideoDownloaderPlugin : Plugin() {
                                     connectTimeoutMs = 30000,
                                     readTimeoutMs = 180000,
                                     streamBody = true,
+                                    serverRole = server.role,
+                                    retryCount = attempt - 1,
+                                    failoverUsed = isFailoverAttempt,
                                     connectionRefCallback = {
                                         connection = it
                                         control.connection = it
@@ -2029,6 +2309,7 @@ class VideoDownloaderPlugin : Plugin() {
                             if (resp.statusCode in 200..299 && resp.inputStream != null) {
                                 downloadResp = resp
                                 winningServer = server
+                                winningFailoverUsed = isFailoverAttempt
                                 break
                             }
 
@@ -2070,6 +2351,7 @@ class VideoDownloaderPlugin : Plugin() {
                             val isWakeRetryable = (
                                 resp.isTimeout ||
                                 resp.isConnectionError ||
+                                resp.isDnsFailure ||
                                 resp.statusCode == 502 ||
                                 resp.statusCode == 503 ||
                                 resp.statusCode == 504
@@ -2101,7 +2383,7 @@ class VideoDownloaderPlugin : Plugin() {
                                     }
                                     throw IOException("Timed out after 5m limit (${resp.friendlyError})")
                                 }
-                                val nextWakeMsg = "${roleTag}SERVER IS WAKING UP... attempt ${attempt + 1}/$maxAttempts"
+                                val nextWakeMsg = "${roleTag}Server is waking up... attempt ${attempt + 1}/$maxAttempts"
                                 notifyProgressUpdate(15 + (attempt * 2), nextWakeMsg)
                                 NotificationHelper.showDownloadProgressNotification(
                                     context = appContext,
@@ -2114,7 +2396,7 @@ class VideoDownloaderPlugin : Plugin() {
                                     statusOverride = nextWakeMsg
                                 )
                                 var slept = 0L
-                                val waitMs = minOf(5000L, remainingMs)
+                                val waitMs = minOf(computeBackoffDelayMs(attempt, 1800L, 9000L), remainingMs)
                                 while (slept < waitMs) {
                                     if (control.cancelled.get()) throw InterruptedException("Cancelled")
                                     val step = minOf(200L, waitMs - slept)
@@ -2352,9 +2634,10 @@ class VideoDownloaderPlugin : Plugin() {
                     inputStream = responseStream
                     val totalBytes = activeResp.contentLength
                     var bytesCopied: Long = 0
-                    var lastSampleBytes: Long = 0
-                    val buffer = ByteArray(8192)
+                    val buffer = ByteArray(32 * 1024)
                     var bytesRead: Int
+                    val speedSamples = java.util.ArrayDeque<Pair<Long, Long>>()
+                    var lastByteTime: Long = System.currentTimeMillis()
                     var lastProgressReportTime: Long = System.currentTimeMillis()
                     var lastNotifUpdateTime: Long = 0L
                     var firstBytesReported = false
@@ -2363,19 +2646,35 @@ class VideoDownloaderPlugin : Plugin() {
                         if (control.cancelled.get()) throw InterruptedException("Cancelled")
                         outputStream.write(buffer, 0, bytesRead)
                         bytesCopied += bytesRead
+                        val now = System.currentTimeMillis()
+                        lastByteTime = now
 
                         if (!firstBytesReported) {
                             firstBytesReported = true
+                            speedSamples.addLast(Pair(now, bytesCopied))
                             notifyProgressUpdate(40, "DOWNLOADING...", 0.0)
                         }
 
-                        val now = System.currentTimeMillis()
                         val elapsedMs = now - lastProgressReportTime
-                        if (elapsedMs > 300) {
-                            val deltaBytes = bytesCopied - lastSampleBytes
-                            val speedMb = (deltaBytes.toDouble() / (1024.0 * 1024.0)) / (elapsedMs.toDouble() / 1000.0)
+                        if (elapsedMs >= 350L) {
+                            speedSamples.addLast(Pair(now, bytesCopied))
+                            val cutoff = now - 3000L
+                            while (speedSamples.size > 2 && speedSamples.first().first < cutoff) {
+                                speedSamples.removeFirst()
+                            }
+                            val speedMb = if (speedSamples.size >= 2 && (now - lastByteTime) <= 2500L) {
+                                val oldest = speedSamples.first()
+                                val dtSec = (now - oldest.first).toDouble() / 1000.0
+                                val dBytes = bytesCopied - oldest.second
+                                if (dtSec >= 0.2 && dBytes > 0L) {
+                                    (dBytes.toDouble() / (1024.0 * 1024.0)) / dtSec
+                                } else {
+                                    0.0
+                                }
+                            } else {
+                                0.0
+                            }
                             lastProgressReportTime = now
-                            lastSampleBytes = bytesCopied
                             val pct = if (totalBytes > 0) {
                                 (40 + (bytesCopied.toDouble() / totalBytes * 55)).toInt().coerceIn(40, 95)
                             } else {
@@ -2387,8 +2686,13 @@ class VideoDownloaderPlugin : Plugin() {
                                 50
                             }
                             val mb = String.format(Locale.US, "%.1f", bytesCopied / (1024.0 * 1024.0))
-                            notifyProgressUpdate(pct, "DOWNLOADING... $mb MB", speedMb)
-                            if (now - lastNotifUpdateTime >= 500L) {
+                            val statusLine = if ((now - lastByteTime) >= 4000L) {
+                                "Waiting for data... $mb MB"
+                            } else {
+                                "DOWNLOADING... $mb MB"
+                            }
+                            notifyProgressUpdate(pct, statusLine, speedMb)
+                            if (now - lastNotifUpdateTime >= 600L) {
                                 lastNotifUpdateTime = now
                                 NotificationHelper.showDownloadProgressNotification(
                                     context = appContext,
@@ -2403,6 +2707,9 @@ class VideoDownloaderPlugin : Plugin() {
                         }
                     }
                     if (control.cancelled.get()) throw InterruptedException("Cancelled")
+                    if (bytesCopied <= 0L) {
+                        throw IOException("Downloaded file is empty")
+                    }
                     outputStream.flush()
                     outputStream.close()
                     outputStream = null
@@ -2493,6 +2800,10 @@ class VideoDownloaderPlugin : Plugin() {
                         this.put("fileName", savedDisplayName)
                         this.put("uri", finalUriStr)
                         this.put("usedServer", winningServer.role)
+                        this.put("requestId", activeResp.headers["x-omnidrop-request-id"] ?: jobIdempotencyKey)
+                        this.put("bytesDownloaded", bytesCopied)
+                        this.put("durationMs", System.currentTimeMillis() - operationStartMs)
+                        this.put("failoverUsed", winningFailoverUsed)
                     }
                     callToResolve?.resolve(res)
 
@@ -3520,6 +3831,18 @@ class VideoDownloaderPlugin : Plugin() {
         } else {
             null
         }
+        val skipInfoPrefetch = call.getBoolean("skipInfoPrefetch", false) ?: false
+        val cachedPlatform = call.getString("cachedPlatform")?.trim() ?: ""
+        val cachedUploader = call.getString("cachedUploader")?.trim() ?: ""
+        val cachedThumbnail = call.getString("cachedThumbnail")?.trim() ?: ""
+        val cachedQualities = ArrayList<String>()
+        val cqArr = call.getArray("cachedQualities")
+        if (cqArr != null) {
+            for (i in 0 until cqArr.length()) {
+                val q = cqArr.optString(i, "").trim()
+                if (q.isNotBlank()) cachedQualities.add(q)
+            }
+        }
 
         if (videoUrl.isNullOrBlank()) {
             call.reject("Missing required parameter: url")
@@ -3557,8 +3880,20 @@ class VideoDownloaderPlugin : Plugin() {
             callToResolve = call,
             backupBackendUrlOverride = backupBackendUrl,
             backupApiKeyOverride = backupApiKey,
-            autoSwitchOverride = autoSwitchToBackup
+            autoSwitchOverride = autoSwitchToBackup,
+            skipInfoPrefetch = skipInfoPrefetch,
+            cachedPlatform = cachedPlatform,
+            cachedUploader = cachedUploader,
+            cachedThumbnail = cachedThumbnail,
+            cachedQualities = cachedQualities
         )
+    }
+
+    @PluginMethod
+    fun cancelDownload(call: PluginCall) {
+        val rawUrl = call.getString("url")?.trim()
+        val cancelled = cancelActiveDownload(context.applicationContext ?: context, rawUrl)
+        call.resolve(JSObject().apply { this.put("cancelled", cancelled) })
     }
 
     private fun executeDownloadPipeline(
@@ -3570,7 +3905,12 @@ class VideoDownloaderPlugin : Plugin() {
         callToResolve: PluginCall? = null,
         backupBackendUrlOverride: String? = null,
         backupApiKeyOverride: String? = null,
-        autoSwitchOverride: Boolean? = null
+        autoSwitchOverride: Boolean? = null,
+        skipInfoPrefetch: Boolean = false,
+        cachedPlatform: String = "",
+        cachedUploader: String = "",
+        cachedThumbnail: String = "",
+        cachedQualities: List<String> = emptyList()
     ) {
         runDownloadPipeline(
             appContext = context.applicationContext,
@@ -3583,6 +3923,11 @@ class VideoDownloaderPlugin : Plugin() {
             backupBackendUrlOverride = backupBackendUrlOverride,
             backupApiKeyOverride = backupApiKeyOverride,
             autoSwitchOverride = autoSwitchOverride,
+            skipInfoPrefetch = skipInfoPrefetch,
+            cachedPlatform = cachedPlatform,
+            cachedUploader = cachedUploader,
+            cachedThumbnail = cachedThumbnail,
+            cachedQualities = cachedQualities,
             onFinishedCallback = null
         )
     }
@@ -5124,51 +5469,14 @@ class VideoDownloaderPlugin : Plugin() {
 
     @PluginMethod
     fun getNetworkStatus(call: PluginCall) {
-        val ctx = context
-        var isMobile = false
-        var isMetered = false
-        var transport = "unknown"
-
-        try {
-            val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            if (cm != null) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    val net = cm.activeNetwork
-                    val caps = if (net != null) cm.getNetworkCapabilities(net) else null
-                    if (caps != null) {
-                        when {
-                            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> transport = "wifi"
-                            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> transport = "ethernet"
-                            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> {
-                                transport = "cellular"
-                                isMobile = true
-                            }
-                        }
-                        isMetered = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
-                    }
-                } else {
-                    @Suppress("DEPRECATION")
-                    val info = cm.activeNetworkInfo
-                    if (info != null) {
-                        @Suppress("DEPRECATION")
-                        when (info.type) {
-                            ConnectivityManager.TYPE_WIFI -> transport = "wifi"
-                            ConnectivityManager.TYPE_ETHERNET -> transport = "ethernet"
-                            ConnectivityManager.TYPE_MOBILE -> {
-                                transport = "cellular"
-                                isMobile = true
-                                isMetered = true
-                            }
-                        }
-                    }
-                }
-            }
-        } catch (_: Throwable) {}
-
+        val snap = detectNetworkSnapshot(context)
         val ret = JSObject().apply {
-            this.put("isMobileData", isMobile)
-            this.put("isMetered", isMetered)
-            this.put("transport", transport)
+            this.put("isMobileData", snap.isMobileData)
+            this.put("isMetered", snap.isMetered)
+            this.put("transport", snap.transport)
+            this.put("isConnected", snap.isConnected)
+            this.put("isValidated", snap.isValidated)
+            this.put("isRoaming", snap.isRoaming)
         }
         call.resolve(ret)
     }
@@ -5843,6 +6151,14 @@ class VideoDownloaderPlugin : Plugin() {
                         this.put("isOffline", false)
                         this.put("serverRole", server.role)
                         this.put("baseUrl", server.baseUrl)
+                        this.put("connectDurationMs", resp.connectDurationMs)
+                        this.put("ttfbMs", resp.ttfbMs)
+                        this.put("errorCategory", resp.errorCategory)
+                        this.put("isConnectTimeout", resp.isConnectTimeout)
+                        this.put("isDnsFailure", resp.isDnsFailure)
+                        this.put("isConnectionError", resp.isConnectionError)
+                        this.put("transport", resp.activeTransport)
+                        this.put("serverState", resp.serverState)
                     }
                     call.resolve(res)
                     return@Thread
@@ -5861,6 +6177,14 @@ class VideoDownloaderPlugin : Plugin() {
                         this.put("isOffline", false)
                         this.put("serverRole", lastHttpTarget.role)
                         this.put("baseUrl", lastHttpTarget.baseUrl)
+                        this.put("connectDurationMs", lastHttpResp.connectDurationMs)
+                        this.put("ttfbMs", lastHttpResp.ttfbMs)
+                        this.put("errorCategory", lastHttpResp.errorCategory)
+                        this.put("isConnectTimeout", false)
+                        this.put("isDnsFailure", false)
+                        this.put("isConnectionError", false)
+                        this.put("transport", lastHttpResp.activeTransport)
+                        this.put("serverState", lastHttpResp.serverState)
                     }
                     call.resolve(res)
                     return@Thread
@@ -5879,10 +6203,175 @@ class VideoDownloaderPlugin : Plugin() {
                     this.put("isOffline", finalNet?.isNoInternet ?: false)
                     this.put("serverRole", finalTarget.role)
                     this.put("baseUrl", finalTarget.baseUrl)
+                    this.put("connectDurationMs", finalNet?.connectDurationMs ?: 0L)
+                    this.put("ttfbMs", finalNet?.ttfbMs ?: 0L)
+                    this.put("errorCategory", finalNet?.errorCategory ?: "UNKNOWN")
+                    this.put("isConnectTimeout", finalNet?.isConnectTimeout ?: false)
+                    this.put("isDnsFailure", finalNet?.isDnsFailure ?: false)
+                    this.put("isConnectionError", finalNet?.isConnectionError ?: false)
+                    this.put("transport", finalNet?.activeTransport ?: "unknown")
+                    this.put("serverState", finalNet?.serverState ?: "unknown")
                 }
                 call.resolve(res)
             } catch (t: Throwable) {
                 call.reject("Native Developer request failed: ${t.javaClass.simpleName}")
+            }
+        }.start()
+    }
+
+    @PluginMethod
+    fun nativeApiRequest(call: PluginCall) {
+        val rawEndpoint = call.getString("endpoint")?.trim() ?: ""
+        val cleanEndpoint = if (rawEndpoint.startsWith("/")) rawEndpoint else "/$rawEndpoint"
+        val isAllowedEndpoint =
+            cleanEndpoint == "/health" ||
+            cleanEndpoint == "/api/health" ||
+            cleanEndpoint == "/info" ||
+            cleanEndpoint == "/api/info"
+        if (!isAllowedEndpoint) {
+            call.reject("Unsupported API endpoint")
+            return
+        }
+
+        val method = (call.getString("method") ?: if (cleanEndpoint.endsWith("/info")) "POST" else "GET")
+            .trim()
+            .uppercase(Locale.US)
+        if (method != "GET" && method != "POST") {
+            call.reject("Unsupported HTTP method")
+            return
+        }
+
+        val bodyStr = if (call.data.has("body") && !call.data.isNull("body")) {
+            call.getString("body")
+        } else {
+            null
+        }
+        val connectTimeoutMs = (call.getInt("connectTimeoutMs", 20000) ?: 20000).coerceIn(2000, 60000)
+        val readTimeoutMs = (call.getInt("readTimeoutMs", 35000) ?: 35000).coerceIn(2000, 120000)
+        val allowFailover = call.getBoolean("allowFailover", true) ?: true
+        val targetRoleOnly = call.getString("targetRole")?.trim()?.lowercase(Locale.US)
+
+        val safeCallerHeaders = HashMap<String, String>()
+        val callerHeadersObj = call.getObject("headers")
+        if (callerHeadersObj != null) {
+            val keys = callerHeadersObj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                if (k.equals("x-api-key", ignoreCase = true)) continue
+                val v = callerHeadersObj.optString(k, "")
+                if (v.isNotBlank()) safeCallerHeaders[k] = v
+            }
+        }
+
+        val ctx = context.applicationContext ?: context
+        Thread {
+            try {
+                val baseCandidates = buildCandidateServers(ctx)
+                val orderedTargets = if (!targetRoleOnly.isNullOrBlank()) {
+                    baseCandidates.filter { it.role == targetRoleOnly }
+                } else {
+                    baseCandidates
+                }
+
+                if (orderedTargets.isEmpty()) {
+                    call.resolve(JSObject().apply {
+                        this.put("ok", false)
+                        this.put("missingConfig", true)
+                        this.put("status", JSONObject.NULL)
+                        this.put("contentType", JSONObject.NULL)
+                        this.put("body", "")
+                        this.put("elapsedMs", 0)
+                        this.put("isTimeout", false)
+                        this.put("isOffline", false)
+                        this.put("serverRole", "primary")
+                        this.put("baseUrl", "")
+                    })
+                    return@Thread
+                }
+
+                val maxTargets = if (allowFailover) orderedTargets.size else 1
+                var lastResp: HttpResponseData? = null
+                var lastTarget: ServerEndpoint = orderedTargets[0]
+                var failoverUsed = false
+
+                for (idx in 0 until maxTargets) {
+                    val server = orderedTargets[idx]
+                    val hasNext = idx < maxTargets - 1
+                    failoverUsed = idx > 0
+                    val baseClean = server.baseUrl.replace(Regex("/api/*$"), "")
+                    val fullUrl = "$baseClean$cleanEndpoint"
+                    val reqHeaders = HashMap<String, String>(safeCallerHeaders)
+                    if (!reqHeaders.keys.any { it.equals("Accept", ignoreCase = true) }) {
+                        reqHeaders["Accept"] = "application/json"
+                    }
+                    if (server.apiKey.isNotBlank()) {
+                        reqHeaders["x-api-key"] = server.apiKey
+                    }
+
+                    val resp = httpRequest(
+                        context = ctx,
+                        method = method,
+                        url = fullUrl,
+                        headers = reqHeaders,
+                        body = bodyStr,
+                        connectTimeoutMs = connectTimeoutMs,
+                        readTimeoutMs = readTimeoutMs,
+                        streamBody = false,
+                        serverRole = server.role,
+                        failoverUsed = failoverUsed
+                    )
+                    lastResp = resp
+                    lastTarget = server
+
+                    if (resp.isNoInternet) {
+                        break
+                    }
+                    if (resp.statusCode in 200..299) {
+                        if (allowFailover && server.role == "backup") {
+                            val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                            if (prefs.getBoolean(PREF_AUTO_SWITCH_BACKUP, true)) {
+                                setStickyActiveRole(ctx, "backup")
+                            }
+                        }
+                        break
+                    }
+                    val shouldTryNext = hasNext && (
+                        resp.statusCode <= 0 ||
+                        resp.statusCode in listOf(502, 503, 504) ||
+                        resp.statusCode >= 500
+                    )
+                    if (shouldTryNext) {
+                        continue
+                    }
+                    break
+                }
+
+                val r = lastResp
+                val ctRaw = r?.contentType?.split(";")?.firstOrNull()?.trim()?.lowercase(Locale.US)
+                call.resolve(JSObject().apply {
+                    this.put("ok", (r?.statusCode ?: 0) > 0)
+                    this.put("missingConfig", false)
+                    this.put("status", if ((r?.statusCode ?: 0) > 0) r!!.statusCode else JSONObject.NULL)
+                    this.put("contentType", ctRaw ?: JSONObject.NULL)
+                    this.put("body", r?.bodyText() ?: "")
+                    this.put("elapsedMs", r?.elapsedMs ?: 0L)
+                    this.put("connectDurationMs", r?.connectDurationMs ?: 0L)
+                    this.put("ttfbMs", r?.ttfbMs ?: 0L)
+                    this.put("isTimeout", r?.isTimeout ?: false)
+                    this.put("isConnectTimeout", r?.isConnectTimeout ?: false)
+                    this.put("isDnsFailure", r?.isDnsFailure ?: false)
+                    this.put("isConnectionError", r?.isConnectionError ?: false)
+                    this.put("isOffline", r?.isNoInternet ?: false)
+                    this.put("errorCategory", r?.errorCategory ?: "UNKNOWN")
+                    this.put("serverState", r?.serverState ?: "unknown")
+                    this.put("transport", r?.activeTransport ?: "unknown")
+                    this.put("serverRole", lastTarget.role)
+                    this.put("baseUrl", lastTarget.baseUrl)
+                    this.put("failoverUsed", failoverUsed)
+                    this.put("friendlyError", r?.friendlyError ?: "")
+                })
+            } catch (t: Throwable) {
+                call.reject("Native API request failed: ${t.javaClass.simpleName}")
             }
         }.start()
     }

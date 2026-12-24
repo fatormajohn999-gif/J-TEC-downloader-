@@ -25,12 +25,19 @@ import {
   ChevronDown,
   ChevronUp,
   Smartphone,
+  Network,
+  Cpu,
+  History,
+  Terminal,
 } from 'lucide-react';
 import { Capacitor } from '@capacitor/core';
 import {
   AppSettings,
+  BackendType,
   CircuitBreakerState,
   DevSessionSummary,
+  DownloadAttributionItem,
+  DownloadHistoryItem,
   GatewayConfigSettings,
   GatewayRoutingStrategy,
   GatewaySummaryData,
@@ -43,14 +50,18 @@ import {
 } from '../types';
 import {
   bootstrapGatewayAdminKey,
+  bulkToggleWorkers,
   checkServerHealth,
   cleanBackendUrl,
+  exportGatewayConfigBundle,
+  fetchDownloadAttributions,
   fetchGatewayAdminOverview,
   GatewayAdminRequestError,
   getEffectivePrimaryUrl,
   getSpeedTestHistory,
   getStickyActiveServer,
   getStickyActiveServerRemainingMs,
+  importGatewayConfigBundle,
   performServerSpeedTest,
   resolveAuthoritativeServerConfig,
   ResolvedAuthoritativeServerConfig,
@@ -59,6 +70,8 @@ import {
   saveGatewayClusterSettings,
   saveGatewayWorkerConfig,
   setStickyActiveServer,
+  startSingleWorkerTestingMode,
+  stopSingleWorkerTestingMode,
   syncGatewayConfigBundle,
   testBothServers,
   triggerGatewayCheckAll,
@@ -70,6 +83,13 @@ import {
   localDevAuth,
 } from '../services/localDevAuth';
 import { VideoDownloader, SystemChecksResult } from '../plugins/videoDownloader';
+import { DeveloperOverviewTab } from './developer/DeveloperOverviewTab';
+import { DeveloperGatewaysTab } from './developer/DeveloperGatewaysTab';
+import { DeveloperWorkersTab, WorkerDraftState } from './developer/DeveloperWorkersTab';
+import { DeveloperHistoryTab } from './developer/DeveloperHistoryTab';
+import { DeveloperLogsTab } from './developer/DeveloperLogsTab';
+import { DeveloperDiagnosticsTab } from './developer/DeveloperDiagnosticsTab';
+import { DeveloperSettingsTab } from './developer/DeveloperSettingsTab';
 
 interface DeveloperScreenProps {
   isOpen: boolean;
@@ -77,10 +97,18 @@ interface DeveloperScreenProps {
   settings: AppSettings;
   onUpdateSettings: (newSettings: AppSettings) => void;
   onRefreshHealth: () => void;
+  downloadHistory?: DownloadHistoryItem[];
   authService?: ReturnType<typeof import('../services/localDevAuth').createLocalDevAuthService>;
 }
 
-type ControlCenterTab = 'home' | 'diagnostics' | 'servers' | 'settings';
+type ControlCenterTab =
+  | 'overview'
+  | 'gateways'
+  | 'workers'
+  | 'history'
+  | 'logs'
+  | 'diagnostics'
+  | 'settings';
 type AuthPhase =
   | 'probing'
   | 'corrupted'
@@ -107,14 +135,56 @@ interface DevServerDiagnostics {
   maxConcurrentInfo?: number;
 }
 
-interface WorkerDraftState {
-  name: string;
-  url: string;
-  apiKey: string;
-  clearApiKey: boolean;
-  enabled: boolean;
-  priority: number;
-  maxConcurrentRequests: number;
+const CANONICAL_WORKER_SLOTS: Array<{ slot: 1 | 2 | 3 | 4; id: WorkerId; defaultName: string }> = [
+  { slot: 1, id: 'worker-01', defaultName: 'Worker 01' },
+  { slot: 2, id: 'worker-02', defaultName: 'Worker 02' },
+  { slot: 3, id: 'worker-03', defaultName: 'Worker 03' },
+  { slot: 4, id: 'worker-04', defaultName: 'Worker 04' },
+];
+
+function createEmptyWorkerView(slot: 1 | 2 | 3 | 4, id: WorkerId, name: string): GatewayWorkerView {
+  return {
+    slot,
+    id,
+    name,
+    url: '',
+    hasApiKey: false,
+    apiKeyHint: '',
+    enabled: false,
+    priority: slot,
+    maxConcurrentRequests: 0,
+    backendType: 'node_express',
+    healthStatus: 'disabled',
+    circuitState: 'closed',
+    activeRequests: 0,
+    lastSuccessfulHealthCheck: null,
+    lastCheckedAt: null,
+    lastLatencyMs: null,
+    avgResponseTimeMs: null,
+    requestCount: 0,
+    successCount: 0,
+    errorCount: 0,
+    consecutiveFailures: 0,
+    circuitOpenUntil: null,
+    lastErrorCode: null,
+    lastErrorReason: null,
+  };
+}
+
+function normalizeFourWorkerSlots(workers: GatewayWorkerView[]): GatewayWorkerView[] {
+  return CANONICAL_WORKER_SLOTS.map(({ slot, id, defaultName }) => {
+    const legacyId = `server-${slot}`;
+    const existing = workers.find((w) => w.id === id || w.id === legacyId || w.slot === slot);
+    if (existing) {
+      return {
+        ...existing,
+        slot,
+        id,
+        backendType: existing.backendType || 'node_express',
+      };
+    }
+    return createEmptyWorkerView(slot, id, defaultName);
+  });
 }
 
 const DEFAULT_GATEWAY_SETTINGS: GatewayConfigSettings = {
@@ -177,13 +247,22 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
   settings,
   onUpdateSettings,
   onRefreshHealth,
+  downloadHistory = [],
   authService = localDevAuth,
 }) => {
   const isNative = Capacitor.isNativePlatform();
   const effectiveSettingsRef = useRef<AppSettings>(settings);
 
   // Navigation & Auth State
-  const [activeTab, setActiveTab] = useState<ControlCenterTab>('home');
+  const [activeTab, setActiveTab] = useState<ControlCenterTab>('overview');
+  const [selectedWorkerId, setSelectedWorkerId] = useState<WorkerId | null>(null);
+  const [selectedGatewayRole, setSelectedGatewayRole] = useState<'gateway-a' | 'gateway-b' | null>(null);
+  const [gatewayAttributions, setGatewayAttributions] = useState<DownloadAttributionItem[]>([]);
+  const [loadingGatewayHistory, setLoadingGatewayHistory] = useState<boolean>(false);
+  const [bulkUpdatingWorkers, setBulkUpdatingWorkers] = useState<boolean>(false);
+  const [savingGateways, setSavingGateways] = useState<boolean>(false);
+  const [gatewayAName, setGatewayAName] = useState<string>(settings.gatewayAName || 'Gateway A');
+  const [gatewayBName, setGatewayBName] = useState<string>(settings.gatewayBName || 'Gateway B');
   const [authPhase, setAuthPhase] = useState<AuthPhase>('probing');
   const [authError, setAuthError] = useState<string>('');
   const [authBusy, setAuthBusy] = useState<boolean>(false);
@@ -320,10 +399,11 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
   }, [isNative, settings]);
 
   const syncWorkersIntoState = useCallback((workers: GatewayWorkerView[]) => {
-    setGatewayWorkers(workers);
+    const normalized = normalizeFourWorkerSlots(workers);
+    setGatewayWorkers(normalized);
     setWorkerDrafts((prev) => {
       const next: Record<string, WorkerDraftState> = {};
-      for (const w of workers) {
+      for (const w of normalized) {
         next[w.id] = {
           name: prev[w.id]?.name ?? w.name,
           url: w.url || '',
@@ -332,6 +412,7 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
           enabled: w.enabled,
           priority: w.priority,
           maxConcurrentRequests: w.maxConcurrentRequests ?? 0,
+          backendType: w.backendType || 'node_express',
         };
       }
       return next;
@@ -346,12 +427,14 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
       gatewayUrl: cleanPrimary,
       backendUrl: cleanPrimary,
       apiKey: apiKey.trim(),
+      gatewayAName: gatewayAName.trim() || 'Gateway A',
       backupBackendUrl: cleanBackup,
       backupApiKey: backupApiKey.trim(),
+      gatewayBName: gatewayBName.trim() || 'Gateway B',
       autoSwitchToBackup,
       keepBackupAwake,
     };
-  }, [gatewayUrlInput, settings, apiKey, backupBackendUrl, backupApiKey, autoSwitchToBackup, keepBackupAwake]);
+  }, [gatewayUrlInput, settings, apiKey, gatewayAName, backupBackendUrl, backupApiKey, gatewayBName, autoSwitchToBackup, keepBackupAwake]);
 
   const loadGatewayOverview = useCallback(
     async (overrideAdminKey?: string) => {
@@ -552,8 +635,10 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
     effectiveSettingsRef.current = settings;
     setGatewayUrlInput(getEffectivePrimaryUrl(settings));
     setApiKey(settings.apiKey || '');
+    setGatewayAName(settings.gatewayAName || 'Gateway A');
     setBackupBackendUrl(settings.backupBackendUrl || '');
     setBackupApiKey(settings.backupApiKey || '');
+    setGatewayBName(settings.gatewayBName || 'Gateway B');
     setAutoSwitchToBackup(settings.autoSwitchToBackup ?? true);
     setKeepBackupAwake(settings.keepBackupAwake ?? false);
     setGatewayEndpointMissing(false);
@@ -570,8 +655,10 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
       gatewayUrl: cleanPrimary,
       backendUrl: cleanPrimary,
       apiKey: apiKey.trim(),
+      gatewayAName: gatewayAName.trim() || 'Gateway A',
       backupBackendUrl: backupBackendUrl.trim(),
       backupApiKey: backupApiKey.trim(),
+      gatewayBName: gatewayBName.trim() || 'Gateway B',
       autoSwitchToBackup,
       keepBackupAwake,
       ...overrides,
@@ -906,6 +993,7 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
           enabled: draft.enabled,
           priority: draft.priority,
           maxConcurrentRequests: draft.maxConcurrentRequests,
+          backendType: draft.backendType,
         },
         {
           gatewayAdminKey: gatewayAdminKey.trim() || undefined,
@@ -935,17 +1023,18 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
         setGatewaySummary(probe.summary);
       }
     } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to save worker config.';
       setWorkerStatusMsg((p) => ({
         ...p,
-        [id]: err instanceof Error ? err.message : 'Failed to save worker config.',
+        [id]: msg,
       }));
+      throw new Error(msg);
     } finally {
       setWorkerBusyId(null);
     }
   };
 
-  const handleSaveGatewaySettings = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleSaveGatewaySettings = async () => {
     setSavingGatewaySettings(true);
     setGatewaySettingsToast('');
     try {
@@ -966,6 +1055,146 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
     } finally {
       setSavingGatewaySettings(false);
     }
+  };
+
+  const handleLoadAttributions = async () => {
+    setLoadingGatewayHistory(true);
+    try {
+      const snapshot = buildCurrentSettingsSnapshot();
+      const res = await fetchDownloadAttributions(
+        snapshot,
+        { page: 1, limit: 200 },
+        { gatewayAdminKey: gatewayAdminKey.trim() || undefined }
+      );
+      setGatewayAttributions(res.records || []);
+    } catch {
+      // Keep local download history intact even if gateway is unreachable
+    } finally {
+      setLoadingGatewayHistory(false);
+    }
+  };
+
+  const handleBulkToggleWorkers = async (enabled: boolean) => {
+    setBulkUpdatingWorkers(true);
+    setGatewayClusterError('');
+    try {
+      const snapshot = buildCurrentSettingsSnapshot();
+      const res = await bulkToggleWorkers(snapshot, enabled, {
+        gatewayAdminKey: gatewayAdminKey.trim() || undefined,
+      });
+      syncWorkersIntoState(res.servers);
+      setGatewaySummary(res.summary);
+    } catch (err: unknown) {
+      setGatewayClusterError(
+        err instanceof Error ? err.message : 'Failed to bulk update worker status.'
+      );
+    } finally {
+      setBulkUpdatingWorkers(false);
+    }
+  };
+
+  const handleStartTestingMode = async (workerId: WorkerId) => {
+    setGatewayClusterError('');
+    try {
+      const snapshot = buildCurrentSettingsSnapshot();
+      const res = await startSingleWorkerTestingMode(snapshot, workerId, {
+        gatewayAdminKey: gatewayAdminKey.trim() || undefined,
+      });
+      setGatewaySummary(res.summary);
+    } catch (err: unknown) {
+      setGatewayClusterError(
+        err instanceof Error ? err.message : 'Failed to activate single-worker testing mode.'
+      );
+      throw err;
+    }
+  };
+
+  const handleStopTestingMode = async () => {
+    setGatewayClusterError('');
+    try {
+      const snapshot = buildCurrentSettingsSnapshot();
+      const res = await stopSingleWorkerTestingMode(snapshot, {
+        gatewayAdminKey: gatewayAdminKey.trim() || undefined,
+      });
+      setGatewaySummary(res.summary);
+    } catch (err: unknown) {
+      setGatewayClusterError(
+        err instanceof Error ? err.message : 'Failed to exit testing mode.'
+      );
+    }
+  };
+
+  const handleSaveGatewaysFromTab = async () => {
+    setSavingGateways(true);
+    try {
+      persistServerSettings();
+      setSavedToast(true);
+      setTimeout(() => setSavedToast(false), 2000);
+      onRefreshHealth();
+      await loadLocalDiagnostics();
+    } finally {
+      setSavingGateways(false);
+    }
+  };
+
+  const handleExportBundle = async (): Promise<string> => {
+    const snapshot = buildCurrentSettingsSnapshot();
+    return exportGatewayConfigBundle(snapshot, {
+      gatewayAdminKey: gatewayAdminKey.trim() || undefined,
+    });
+  };
+
+  const handleImportBundle = async (bundle: string): Promise<void> => {
+    const snapshot = buildCurrentSettingsSnapshot();
+    await importGatewayConfigBundle(snapshot, bundle, {
+      gatewayAdminKey: gatewayAdminKey.trim() || undefined,
+    });
+    await loadGatewayOverview();
+  };
+
+  const handleUpdateWorkerDraft = (id: WorkerId, updates: Partial<WorkerDraftState>) => {
+    setWorkerDrafts((prev) => {
+      const existing = prev[id] || {
+        name: id,
+        url: '',
+        apiKey: '',
+        clearApiKey: false,
+        enabled: false,
+        priority: 1,
+        maxConcurrentRequests: 0,
+        backendType: 'node_express' as BackendType,
+      };
+      return {
+        ...prev,
+        [id]: { ...existing, ...updates },
+      };
+    });
+  };
+
+  const handleResetWorkerDraft = (id: WorkerId) => {
+    const base = normalizeFourWorkerSlots(gatewayWorkers).find((w) => w.id === id);
+    if (!base) return;
+    setWorkerDrafts((prev) => ({
+      ...prev,
+      [id]: {
+        name: base.name,
+        url: base.url || '',
+        apiKey: '',
+        clearApiKey: false,
+        enabled: base.enabled,
+        priority: base.priority,
+        maxConcurrentRequests: base.maxConcurrentRequests ?? 0,
+        backendType: base.backendType || 'node_express',
+      },
+    }));
+  };
+
+  const handleRegenerateTotpFromTab = async (code: string) => {
+    const res = await authService.regenerateRecoveryCodes(code.trim());
+    setSessionMeta(res.session);
+    setActiveSessions(res.sessions);
+    setRevealedRecoveryCodes(res.recoveryCodes);
+    setAuthPhase('recovery_reveal');
   };
 
   const handleGenerateInitialAdminKey = async () => {
@@ -1054,12 +1283,12 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
     }
   };
 
-  const handleSyncGateways = async () => {
+  const handleSyncGateways = async (sourceOverride?: 'primary' | 'backup') => {
     setSyncingGateways(true);
     setGatewaySettingsToast('');
     try {
       const snapshot = buildCurrentSettingsSnapshot();
-      const sourceRole = activeGatewayLabel === 'Gateway B' ? 'backup' : 'primary';
+      const sourceRole = sourceOverride ?? (activeGatewayLabel === 'Gateway B' ? 'backup' : 'primary');
       const res = await syncGatewayConfigBundle(snapshot, {
         gatewayAdminKey: gatewayAdminKey.trim() || undefined,
         previousGatewayAdminKey: previousGatewayAdminKey.trim() || undefined,
@@ -1820,1614 +2049,420 @@ export const DeveloperScreen: React.FC<DeveloperScreenProps> = ({
     );
   }
 
-  // ==================== AUTHENTICATED CONTROL CENTER ====================
+  // ==================== AUTHENTICATED CONTROL CENTER (7 TABS) ====================
+  const displayWorkers = normalizeFourWorkerSlots(gatewayWorkers);
+  const ensuredWorkerDrafts: Record<string, WorkerDraftState> = {};
+  for (const w of displayWorkers) {
+    ensuredWorkerDrafts[w.id] = workerDrafts[w.id] || {
+      name: w.name,
+      url: w.url || "",
+      apiKey: "",
+      clearApiKey: false,
+      enabled: w.enabled,
+      priority: w.priority,
+      maxConcurrentRequests: w.maxConcurrentRequests ?? 0,
+      backendType: w.backendType || "node_express",
+    };
+  }
+
+  const navTabs: Array<{ id: ControlCenterTab; label: string; Icon: React.ComponentType<{ className?: string }> }> = [
+    { id: "overview", label: "Overview", Icon: Home },
+    { id: "gateways", label: "Gateways", Icon: Network },
+    { id: "workers", label: "Workers", Icon: Cpu },
+    { id: "history", label: "History", Icon: History },
+    { id: "logs", label: "Logs", Icon: Terminal },
+    { id: "diagnostics", label: "Diagnostics", Icon: Activity },
+    { id: "settings", label: "Settings", Icon: SlidersHorizontal },
+  ];
+
   return (
-    <div className="fixed inset-0 z-50 bg-black flex flex-col animate-fade-in">
+    <div className="fixed inset-0 z-50 bg-[#09090b] text-neutral-100 flex flex-col animate-fade-in">
       {/* Top Bar */}
-      <div className="sticky top-0 z-20 bg-black/95 backdrop-blur-md border-b border-white/[0.08] px-4 py-3 flex items-center justify-between gap-2 pt-safe">
-        <div className="flex items-center gap-2 min-w-0">
-          <ShieldCheck className="w-4 h-4 text-accent shrink-0" />
+      <header className="sticky top-0 z-20 bg-[#09090b]/95 backdrop-blur-md border-b border-neutral-800/90 px-4 sm:px-6 py-3 flex items-center justify-between gap-3 pt-safe">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="p-2 rounded-xl bg-indigo-500/15 border border-indigo-500/30 text-indigo-400 shrink-0">
+            <ShieldCheck className="w-4 h-4" />
+          </div>
           <div className="min-w-0">
-            <h2 className="text-sm font-bold text-white truncate">OmniDrop Control Center</h2>
-            {gatewaySupported && gatewaySummary && (
-              <div className="text-[11px] text-neutral-400 tabular-nums truncate">
-                {gatewaySummary.onlineCount}/4 Online •{' '}
-                {gatewaySummary.activeServerName || 'No active worker'}
-              </div>
-            )}
+            <div className="flex items-center gap-2">
+              <h2 className="text-sm font-bold text-white truncate">OmniDrop Control Center</h2>
+              {gatewaySummary?.testingMode?.active && (
+                <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 text-[10px] font-bold uppercase">
+                  <AlertTriangle className="w-3 h-3" />
+                  Test Mode
+                </span>
+              )}
+            </div>
+            <div className="text-[11px] text-neutral-400 tabular-nums truncate">
+              {gatewaySupported && gatewaySummary
+                ? `${gatewaySummary.onlineCount}/4 Workers Online • ${activeGatewayLabel}`
+                : `Local Vault Active • ${activeGatewayLabel}`}
+            </div>
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              void loadAuthenticatedDashboard();
+              if (activeTab === "history") void handleLoadAttributions();
+            }}
+            className="h-9 px-3 rounded-xl bg-neutral-900 hover:bg-neutral-800 border border-neutral-800 text-xs text-neutral-300 flex items-center gap-1.5 cursor-pointer"
+            title="Refresh Control Center"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isRunningChecks ? "animate-spin" : ""}`} />
+            <span className="hidden sm:inline">Refresh</span>
+          </button>
           <button
             type="button"
             onClick={handleSignOut}
-            className="h-9 px-2.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] text-xs text-neutral-300 flex items-center gap-1.5"
+            className="h-9 px-3 rounded-xl bg-neutral-900 hover:bg-neutral-800 border border-neutral-800 text-xs text-neutral-300 flex items-center gap-1.5 cursor-pointer"
             aria-label="Sign out"
           >
             <LogOut className="w-3.5 h-3.5" />
-            <span>Sign Out</span>
+            <span className="hidden sm:inline">Sign Out</span>
           </button>
           <button
             type="button"
             onClick={onClose}
-            className="w-9 h-9 rounded-full flex items-center justify-center text-neutral-400 hover:text-white hover:bg-white/[0.06]"
+            className="w-9 h-9 rounded-full flex items-center justify-center text-neutral-400 hover:text-white hover:bg-neutral-800 cursor-pointer"
             aria-label="Close"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
-      </div>
+      </header>
 
-      {/* Main Content */}
-      <div className="flex-1 overflow-y-auto px-4 py-4">
-        <div className="max-w-md mx-auto space-y-4 pb-24">
-          {/* -------------------- TAB 1: HOME -------------------- */}
-          {activeTab === 'home' && (
-            <>
-              {/* Gateway Overview Hero */}
-              <div className="rounded-2xl bg-[#161618] border border-white/[0.08] p-4 space-y-3.5">
-                <div className="flex items-center justify-between gap-2">
-                  <div>
-                    <div className="text-xs text-neutral-400">
-                      Current Active Gateway:{' '}
-                      <span className="text-white font-semibold">
-                        {activeGatewayLabel}
-                        {gatewaySummary?.instanceId ? ` (${gatewaySummary.instanceId})` : ''}
-                      </span>
-                    </div>
-                    <div className="text-lg font-bold text-white flex items-center gap-2 mt-0.5 capitalize">
-                      <span>
-                        {gatewaySummary?.overallStatus ||
-                          (serverReachable === 'online' ? 'Online' : 'Offline')}
-                      </span>
-                      {serverReachable === 'online' && serverPingMs !== null && (
-                        <span className="text-xs font-semibold text-emerald-400 tabular-nums">
-                          {serverPingMs}ms
-                        </span>
-                      )}
-                      {gatewaySummary && (
-                        <span className="text-xs font-semibold text-accent tabular-nums">
-                          {gatewaySummary.onlineCount}/4 Active
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={loadAuthenticatedDashboard}
-                      className="vis-btn-secondary px-3 min-h-[40px] rounded-xl text-xs flex items-center gap-1"
-                    >
-                      <RefreshCw className="w-3.5 h-3.5" />
-                      <span>Refresh</span>
-                    </button>
-                  </div>
-                </div>
-
-                {/* Gateway A & Gateway B Redundancy Status */}
-                {serverProbes && (
-                  <div className="grid grid-cols-2 gap-2 text-xs">
-                    <div className="p-2.5 rounded-xl bg-black/60 border border-white/[0.06]">
-                      <div className="flex items-center justify-between">
-                        <span className="font-semibold text-white">Gateway A</span>
-                        <span
-                          className={`text-[10px] px-1.5 py-0.5 rounded border ${
-                            serverProbes.primary.ok
-                              ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
-                              : 'bg-red-500/15 text-red-300 border-red-500/30'
-                          }`}
-                        >
-                          {serverProbes.primary.ok ? 'Online' : 'Offline'}
-                        </span>
-                      </div>
-                      <div className="text-[11px] text-neutral-400 mt-1 tabular-nums">
-                        {serverProbes.primary.ok
-                          ? `${serverProbes.primary.latencyMs}ms${
-                              serverProbes.primary.gateway?.configuredCount
-                                ? ` • ${serverProbes.primary.gateway.onlineCount ?? 0}/${serverProbes.primary.gateway.configuredCount} peers`
-                                : ''
-                            }`
-                          : serverProbes.primary.error || 'Unreachable'}
-                      </div>
-                    </div>
-
-                    <div className="p-2.5 rounded-xl bg-black/60 border border-white/[0.06]">
-                      <div className="flex items-center justify-between">
-                        <span className="font-semibold text-white">Gateway B</span>
-                        <span
-                          className={`text-[10px] px-1.5 py-0.5 rounded border ${
-                            !serverProbes.backup?.configured
-                              ? 'bg-white/[0.05] text-neutral-400 border-white/[0.1]'
-                              : serverProbes.backup.ok
-                              ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
-                              : 'bg-red-500/15 text-red-300 border-red-500/30'
-                          }`}
-                        >
-                          {!serverProbes.backup?.configured
-                            ? 'Unset'
-                            : serverProbes.backup.ok
-                            ? 'Standby OK'
-                            : 'Offline'}
-                        </span>
-                      </div>
-                      <div className="text-[11px] text-neutral-400 mt-1 tabular-nums">
-                        {!serverProbes.backup?.configured
-                          ? 'Optional failover'
-                          : serverProbes.backup.ok
-                          ? `${serverProbes.backup.latencyMs}ms${
-                              serverProbes.backup.gateway?.configuredCount
-                                ? ` • ${serverProbes.backup.gateway.onlineCount ?? 0}/${serverProbes.backup.gateway.configuredCount} peers`
-                                : ''
-                            }`
-                          : serverProbes.backup.error || 'Unreachable'}
-                      </div>
-                    </div>
-                  </div>
-                )}
-
-                {gatewaySupported && gatewaySummary ? (
-                  <>
-                    <div className="grid grid-cols-4 gap-2 text-center text-xs tabular-nums">
-                      <div className="p-2 rounded-xl bg-black/60 border border-white/[0.06]">
-                        <div className="text-neutral-500 text-[10px]">Requests</div>
-                        <div className="text-white font-bold mt-0.5">
-                          {gatewaySummary.totalRequests}
-                        </div>
-                      </div>
-                      <div className="p-2 rounded-xl bg-black/60 border border-white/[0.06]">
-                        <div className="text-neutral-500 text-[10px]">Success</div>
-                        <div className="text-emerald-400 font-bold mt-0.5">
-                          {gatewaySummary.totalSuccesses}
-                        </div>
-                      </div>
-                      <div className="p-2 rounded-xl bg-black/60 border border-white/[0.06]">
-                        <div className="text-neutral-500 text-[10px]">Errors</div>
-                        <div className="text-red-400 font-bold mt-0.5">
-                          {gatewaySummary.totalErrors}
-                        </div>
-                      </div>
-                      <div className="p-2 rounded-xl bg-black/60 border border-white/[0.06]">
-                        <div className="text-neutral-500 text-[10px]">Avg ms</div>
-                        <div className="text-white font-bold mt-0.5">
-                          {gatewaySummary.avgLatencyMs ?? '—'}
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-neutral-400 pt-1">
-                      <span>
-                        Top Peer:{' '}
-                        <strong className="text-white">
-                          {gatewaySummary.activeServerName || 'None'}
-                        </strong>
-                        {gatewaySummary.strategy ? ` (${gatewaySummary.strategy})` : ''}
-                      </span>
-                      <span className="tabular-nums">
-                        In-Flight: <strong className="text-white">{gatewaySummary.activeRequests ?? 0}</strong>
-                        {typeof gatewaySummary.openCircuitsCount === 'number' &&
-                        gatewaySummary.openCircuitsCount > 0
-                          ? ` • ${gatewaySummary.openCircuitsCount} open circuit`
-                          : ''}
-                      </span>
-                    </div>
-                  </>
-                ) : showMissingEndpointDiagnostic ? (
-                  <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200 space-y-1">
-                    <div className="font-semibold text-amber-100">
-                      Gateway Admin Routes Missing (HTTP 404)
-                    </div>
-                    <p className="text-amber-200/90 leading-relaxed">
-                      Backend <code className="text-white">/health</code> returned HTTP 200, but{' '}
-                      <code className="text-white">/gateway-admin/*</code> returned HTTP 404. This is
-                      not an API key error — redeploy the Gateway service with the latest build. Your
-                      local Developer Options and saved gateway URLs/keys remain unlocked.
-                    </p>
-                  </div>
-                ) : (
-                  <p className="text-xs text-neutral-400">
-                    Developer Control Center unlocked locally ({formatStorageBackendLabel(storageBackend)}).
-                    {gatewayClusterError ? ` ${gatewayClusterError}` : ' Configure Gateway URLs and Admin Key in Settings to inspect all 4 worker peers.'}
-                  </p>
-                )}
-              </div>
-
-              {/* Quick 4 Equal Peer Worker Pool Grid */}
-              {gatewaySupported && gatewayWorkers.length > 0 && (
-                <div className="rounded-2xl bg-[#161618] border border-white/[0.08] p-4 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <h3 className="text-sm font-bold text-white">Equal Peer Workers (1–4)</h3>
-                    <button
-                      type="button"
-                      onClick={handleCheckAllWorkers}
-                      disabled={checkingAllWorkers}
-                      className="text-xs text-accent font-semibold flex items-center gap-1"
-                    >
-                      {checkingAllWorkers && <Loader2 className="w-3 h-3 animate-spin" />}
-                      <span>Probe All</span>
-                    </button>
-                  </div>
-                  <div className="grid grid-cols-2 gap-2">
-                    {gatewayWorkers.map((w) => (
-                      <button
-                        key={w.id}
-                        type="button"
-                        onClick={() => setActiveTab('servers')}
-                        className="p-3 rounded-xl bg-black/60 border border-white/[0.06] text-left space-y-1.5 hover:border-white/[0.16] transition-colors"
-                      >
-                        <div className="flex items-center justify-between gap-1">
-                          <span className="text-xs font-bold text-white truncate">{w.name}</span>
-                          <span
-                            className={`text-[10px] px-1.5 py-0.5 rounded border capitalize ${getHealthBadgeStyle(
-                              w.healthStatus
-                            )}`}
-                          >
-                            {w.healthStatus}
-                          </span>
-                        </div>
-                        <div className="text-[11px] text-neutral-400 tabular-nums flex items-center justify-between">
-                          <span>
-                            DL {w.workerActiveDownloads ?? 0}/{w.workerMaxDownloads ?? '—'}
-                          </span>
-                          <span>
-                            {w.avgResponseTimeMs !== null
-                              ? `${w.avgResponseTimeMs}ms`
-                              : w.lastLatencyMs !== null
-                              ? `${w.lastLatencyMs}ms`
-                              : '—'}
-                          </span>
-                        </div>
-                        <div className="text-[10px] text-neutral-500 flex items-center justify-between">
-                          <span>Circuit: {w.circuitState || 'closed'}</span>
-                          <span className="tabular-nums">
-                            {w.successCount} ok / {w.errorCount} err
-                          </span>
-                        </div>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {/* Owner Security & Active Sessions */}
-              <div className="rounded-2xl bg-[#161618] border border-white/[0.08] p-4 space-y-3.5">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <Smartphone className="w-4 h-4 text-accent" />
-                    <h3 className="text-sm font-bold text-white">Owner Security &amp; Sessions</h3>
-                  </div>
-                  <span className="text-xs text-neutral-400 tabular-nums">
-                    {sessionMeta?.remainingRecoveryCodes ?? 0} backup codes left
-                  </span>
-                </div>
-
-                {sessionActionMsg && (
-                  <div className="p-2.5 rounded-xl bg-white/[0.06] text-xs text-neutral-200">
-                    {sessionActionMsg}
-                  </div>
-                )}
-
-                <div className="space-y-2">
-                  {activeSessions.map((sess) => (
-                    <div
-                      key={sess.id}
-                      className="p-3 rounded-xl bg-black/60 border border-white/[0.06] flex items-center justify-between gap-2 text-xs"
-                    >
-                      <div className="min-w-0">
-                        <div className="font-semibold text-white flex items-center gap-1.5 truncate">
-                          <span className="truncate">{sess.ipHint}</span>
-                          {sess.isCurrent && (
-                            <span className="text-[10px] text-accent font-bold">(This Device)</span>
-                          )}
-                        </div>
-                        <div className="text-[11px] text-neutral-500 truncate mt-0.5">
-                          {sess.userAgent}
-                        </div>
-                      </div>
-                      {!sess.isCurrent && (
-                        <button
-                          type="button"
-                          onClick={() => handleRevokeSession(sess.id)}
-                          className="px-2.5 py-1.5 rounded-lg bg-red-500/15 text-red-300 text-[11px] font-semibold shrink-0"
-                        >
-                          Revoke
-                        </button>
-                      )}
-                    </div>
-                  ))}
-                </div>
-
-                {activeSessions.length > 1 && (
-                  <button
-                    type="button"
-                    onClick={handleRevokeOtherSessions}
-                    className="vis-btn-secondary w-full min-h-[42px] py-2 rounded-xl text-xs text-red-300"
-                  >
-                    Revoke All Other Sessions
-                  </button>
-                )}
-
-                <form
-                  onSubmit={handleRegenerateRecoveryCodes}
-                  className="pt-2 border-t border-white/[0.06] space-y-2"
-                >
-                  <div className="text-xs text-neutral-400">
-                    Regenerate 10 single-use recovery codes (requires current 6-digit TOTP)
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      pattern="[0-9]{6}"
-                      maxLength={6}
-                      value={regenTotpInput}
-                      onChange={(e) => setRegenTotpInput(e.target.value.replace(/\D/g, ''))}
-                      placeholder="6-digit TOTP"
-                      className="vis-input flex-1 px-3 py-2 rounded-xl text-xs font-mono min-h-[42px]"
-                    />
-                    <button
-                      type="submit"
-                      disabled={regenBusy || regenTotpInput.length !== 6}
-                      className="vis-btn-secondary px-3.5 min-h-[42px] rounded-xl text-xs font-semibold disabled:opacity-50"
-                    >
-                      {regenBusy ? 'Rotating...' : 'Regenerate'}
-                    </button>
-                  </div>
-                </form>
-              </div>
-            </>
-          )}
-
-          {/* -------------------- TAB 2: DIAGNOSTICS -------------------- */}
-          {activeTab === 'diagnostics' && (
-            <>
-              {/* Local Owner Security Summary */}
-              {sessionMeta && (
-                <div className="rounded-2xl bg-[#161618] border border-white/[0.08] p-4 space-y-2 text-xs">
-                  <div className="flex items-center justify-between">
-                    <h3 className="text-sm font-bold text-white">Local Security Vault</h3>
-                    <span className="text-emerald-400 font-semibold">Unlocked Locally</span>
-                  </div>
-                  <div className="flex justify-between text-neutral-400">
-                    <span>Storage Protection</span>
-                    <span className="text-white">{formatStorageBackendLabel(sessionMeta.storageBackend)}</span>
-                  </div>
-                  <div className="flex justify-between text-neutral-400">
-                    <span>Owner Account</span>
-                    <span className="text-white">{sessionMeta.email}</span>
-                  </div>
-                </div>
-              )}
-
-              {/* Server Runtime & Keep-Alive */}
-              <div className="rounded-2xl bg-[#161618] border border-white/[0.08] p-4 space-y-3">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <Activity className="w-4 h-4 text-accent" />
-                    <h3 className="text-sm font-bold text-white">Engine &amp; Keep-Alive</h3>
-                  </div>
-                  <span
-                    className={`text-xs font-medium ${
-                      keepAliveStatus.isRunning ? 'text-emerald-400' : 'text-neutral-400'
-                    }`}
-                  >
-                    {keepAliveStatus.isRunning ? 'Keep-Alive On' : 'Idle'}
-                  </span>
-                </div>
-
-                {serverDiagnostics && (
-                  <div className="grid grid-cols-2 gap-2 text-xs">
-                    <div className="p-2.5 rounded-xl bg-black/60 border border-white/[0.06]">
-                      <div className="text-neutral-500">Extractor (yt-dlp)</div>
-                      <div
-                        className={`font-semibold mt-0.5 ${
-                          serverDiagnostics.ytdlpReady ? 'text-emerald-400' : 'text-amber-400'
-                        }`}
-                      >
-                        {serverDiagnostics.ytdlpReady ? 'Ready' : 'Not Bundled / Gateway'}
-                      </div>
-                    </div>
-                    <div className="p-2.5 rounded-xl bg-black/60 border border-white/[0.06]">
-                      <div className="text-neutral-500">Runtime Uptime</div>
-                      <div className="text-white font-semibold mt-0.5 tabular-nums">
-                        {Math.floor(serverDiagnostics.uptimeSeconds / 60)}m ({serverDiagnostics.nodeVersion})
-                      </div>
-                    </div>
-                    {typeof serverDiagnostics.memoryRssMb === 'number' && (
-                      <div className="p-2.5 rounded-xl bg-black/60 border border-white/[0.06]">
-                        <div className="text-neutral-500">Process RSS</div>
-                        <div className="text-white font-semibold mt-0.5 tabular-nums">
-                          {serverDiagnostics.memoryRssMb} MB
-                        </div>
-                      </div>
-                    )}
-                    {typeof serverDiagnostics.activeDownloadJobs === 'number' && (
-                      <div className="p-2.5 rounded-xl bg-black/60 border border-white/[0.06]">
-                        <div className="text-neutral-500">Active Streams</div>
-                        <div className="text-white font-semibold mt-0.5 tabular-nums">
-                          {serverDiagnostics.activeDownloadJobs}/
-                          {serverDiagnostics.maxConcurrentDownloads ?? 2}
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                <div className="grid grid-cols-2 gap-2 text-xs">
-                  <div className="p-2.5 rounded-xl bg-black/60 border border-white/[0.06]">
-                    <div className="text-neutral-500">Last ping</div>
-                    <div className="text-white font-semibold mt-0.5 tabular-nums">
-                      {keepAliveStatus.lastPingTime > 0
-                        ? `${formatClock(keepAliveStatus.lastPingTime)} (${
-                            keepAliveStatus.lastPingMs >= 0
-                              ? `${keepAliveStatus.lastPingMs}ms`
-                              : keepAliveStatus.lastPingStatus
-                          })`
-                        : 'Never'}
-                    </div>
-                  </div>
-                  <div className="p-2.5 rounded-xl bg-black/60 border border-white/[0.06]">
-                    <div className="text-neutral-500">Next ping</div>
-                    <div className="text-white font-semibold mt-0.5 tabular-nums">
-                      {keepAliveStatus.isRunning ? formatClock(keepAliveStatus.nextPingTime) : '—'}
-                    </div>
-                  </div>
-                  <div className="p-2.5 rounded-xl bg-black/60 border border-white/[0.06]">
-                    <div className="text-neutral-500">Pings today</div>
-                    <div className="text-white font-semibold mt-0.5 tabular-nums">
-                      {keepAliveStatus.pingsToday}
-                    </div>
-                  </div>
-                  <div className="p-2.5 rounded-xl bg-black/60 border border-white/[0.06]">
-                    <div className="text-neutral-500">Est. monthly hours</div>
-                    <div className="text-white font-semibold mt-0.5 tabular-nums">
-                      {keepAliveStatus.estimatedHoursThisMonth.toFixed(1)}h
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              {/* Speed Test */}
-              <div className="rounded-2xl bg-[#161618] border border-white/[0.08] p-4 space-y-3">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <Gauge className="w-4 h-4 text-accent" />
-                    <h3 className="text-sm font-bold text-white">Throughput Speed Test</h3>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={handleRunSpeedTest}
-                    disabled={speedTestRunning}
-                    className="vis-btn px-3.5 min-h-[38px] rounded-xl text-xs flex items-center gap-1.5 disabled:opacity-50"
-                  >
-                    {speedTestRunning && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                    <span>{speedTestRunning ? 'Testing...' : 'Run Test'}</span>
-                  </button>
-                </div>
-
-                {speedTestUnsupportedMsg && (
-                  <div className="p-2.5 rounded-xl bg-amber-500/10 text-amber-200 text-xs flex items-center gap-2">
-                    <AlertTriangle className="w-4 h-4 shrink-0" />
-                    <span>{speedTestUnsupportedMsg}</span>
-                  </div>
-                )}
-
-                {speedTestError && (
-                  <div className="p-2.5 rounded-xl bg-red-500/10 text-red-200 text-xs flex items-center gap-2">
-                    <AlertCircle className="w-4 h-4 shrink-0" />
-                    <span>{speedTestError}</span>
-                  </div>
-                )}
-
-                {latestSpeedTest && (
-                  <div className="grid grid-cols-3 gap-2 text-xs text-center">
-                    <div className="p-2.5 rounded-xl bg-black/60 border border-white/[0.06]">
-                      <div className="text-neutral-500">Speed</div>
-                      <div className="text-white font-bold mt-0.5 tabular-nums">
-                        {latestSpeedTest.mbps.toFixed(2)} Mbps
-                      </div>
-                    </div>
-                    <div className="p-2.5 rounded-xl bg-black/60 border border-white/[0.06]">
-                      <div className="text-neutral-500">Avg Latency</div>
-                      <div className="text-white font-bold mt-0.5 tabular-nums">
-                        {latestSpeedTest.avgLatencyMs}ms
-                      </div>
-                    </div>
-                    <div className="p-2.5 rounded-xl bg-black/60 border border-white/[0.06]">
-                      <div className="text-neutral-500">Verdict</div>
-                      <div className="text-accent font-bold mt-0.5">{latestSpeedTest.verdict}</div>
-                    </div>
-                  </div>
-                )}
-
-                {speedTestHistory.length > 0 && (
-                  <div className="space-y-1">
-                    {speedTestHistory.slice(0, 5).map((item, i) => (
-                      <div
-                        key={i}
-                        className="px-3 py-1.5 rounded-xl bg-black/60 border border-white/[0.06] flex items-center justify-between text-xs tabular-nums"
-                      >
-                        <span className="text-neutral-400">{item.serverRole}</span>
-                        <span className="text-white">{item.mbps.toFixed(2)} Mbps</span>
-                        <span className="text-neutral-400">{item.avgLatencyMs}ms</span>
-                        <span className="text-accent">{item.verdict}</span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              {/* Android System Diagnostics (7/7) */}
-              <div className="rounded-2xl bg-[#161618] border border-white/[0.08] p-4 space-y-3">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <ShieldCheck className="w-4 h-4 text-accent" />
-                    <h3 className="text-sm font-bold text-white">Device Checks</h3>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <span className="text-xs text-neutral-400 tabular-nums">
-                      {diagnosticPassedCount}/7 Ready
-                    </span>
-                    <button
-                      type="button"
-                      onClick={loadLocalDiagnostics}
-                      disabled={isRunningChecks}
-                      className="text-xs text-accent font-semibold"
-                    >
-                      Refresh
-                    </button>
-                  </div>
-                </div>
-
-                <div className="space-y-1.5 text-xs">
-                  {[
-                    {
-                      label: 'Gateway reachable',
-                      ok: serverReachable === 'online',
-                      detail: serverReachable === 'online' ? `${serverPingMs ?? 0}ms` : 'Offline',
-                    },
-                    {
-                      label: 'Display over other apps',
-                      ok: systemChecks.overlayGranted,
-                      detail: systemChecks.overlayGranted ? 'Granted' : 'Denied',
-                    },
-                    {
-                      label: 'Notifications',
-                      ok: systemChecks.notificationsGranted,
-                      detail: systemChecks.notificationsGranted ? 'Granted' : 'Disabled',
-                    },
-                    {
-                      label: 'Media access',
-                      ok: systemChecks.mediaGranted,
-                      detail: systemChecks.mediaGranted ? 'Granted' : 'Denied',
-                    },
-                    {
-                      label: 'Install updates',
-                      ok: systemChecks.installUpdatesGranted,
-                      detail: systemChecks.installUpdatesGranted ? 'Allowed' : 'Restricted',
-                    },
-                    {
-                      label: 'Battery unrestricted',
-                      ok: systemChecks.batteryUnrestricted,
-                      detail: systemChecks.batteryUnrestricted ? 'Unrestricted' : 'Optimized',
-                    },
-                    {
-                      label: 'Floating service',
-                      ok: systemChecks.floatingServiceRunning,
-                      detail: systemChecks.floatingServiceRunning ? 'Running' : 'Stopped',
-                    },
-                  ].map((row) => (
-                    <div
-                      key={row.label}
-                      className="px-3 py-2 rounded-xl bg-black/60 border border-white/[0.06] flex items-center justify-between"
-                    >
-                      <span className="text-neutral-200">{row.label}</span>
-                      <span
-                        className={`flex items-center gap-1 ${
-                          row.ok ? 'text-emerald-400' : 'text-amber-400'
-                        }`}
-                      >
-                        {row.ok ? (
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                        ) : (
-                          <AlertCircle className="w-3.5 h-3.5" />
-                        )}
-                        <span>{row.detail}</span>
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-
-              {/* Build Info & Logs */}
-              <div className="rounded-2xl bg-[#161618] border border-white/[0.08] p-4 space-y-3">
-                <div className="flex items-center gap-2">
-                  <Info className="w-4 h-4 text-accent" />
-                  <h3 className="text-sm font-bold text-white">App Version &amp; Logs</h3>
-                </div>
-                <div className="text-xs space-y-1.5 text-neutral-400">
-                  <div className="flex justify-between">
-                    <span>App Identity</span>
-                    <span className="text-white">OmniDrop (com.omnidrop.app)</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span>Version</span>
-                    <span className="text-white tabular-nums">
-                      v1.0.{appVersion.versionCode} ({appVersion.versionName})
-                    </span>
-                  </div>
-                </div>
-
-                <div className="pt-2 border-t border-white/[0.06] space-y-2">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="font-semibold text-white">Crash Log</span>
-                    {crashLog && (
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            await navigator.clipboard.writeText(crashLog);
-                            setCopiedCrash(true);
-                            setTimeout(() => setCopiedCrash(false), 1800);
-                          }}
-                          className="text-accent flex items-center gap-1"
-                        >
-                          <Copy className="w-3 h-3" />
-                          <span>{copiedCrash ? 'Copied' : 'Copy'}</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            await VideoDownloader.clearLastCrash();
-                            setCrashLog('');
-                          }}
-                          className="text-red-400 flex items-center gap-1"
-                        >
-                          <Trash2 className="w-3 h-3" />
-                          <span>Clear</span>
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                  <div className="p-2.5 rounded-xl bg-black border border-white/[0.06] text-[11px] text-neutral-300 max-h-36 overflow-y-auto whitespace-pre-wrap">
-                    {crashLog || 'No crashes recorded.'}
-                  </div>
-                </div>
-
-                <div className="pt-2 border-t border-white/[0.06] space-y-2">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="font-semibold text-white">Network Log</span>
-                    {networkLog && (
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            await navigator.clipboard.writeText(networkLog);
-                            setCopiedNet(true);
-                            setTimeout(() => setCopiedNet(false), 1800);
-                          }}
-                          className="text-accent flex items-center gap-1"
-                        >
-                          <Copy className="w-3 h-3" />
-                          <span>{copiedNet ? 'Copied' : 'Copy'}</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            await VideoDownloader.clearNetworkLog();
-                            setNetworkLog('');
-                          }}
-                          className="text-red-400 flex items-center gap-1"
-                        >
-                          <Trash2 className="w-3 h-3" />
-                          <span>Clear</span>
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                  <div className="p-2.5 rounded-xl bg-black border border-white/[0.06] text-[11px] text-neutral-300 max-h-36 overflow-y-auto whitespace-pre-wrap">
-                    {networkLog || 'No network events recorded.'}
-                  </div>
-                </div>
-              </div>
-            </>
-          )}
-
-          {/* -------------------- TAB 3: SERVERS (4 EQUAL PEER WORKERS) -------------------- */}
-          {activeTab === 'servers' && (
-            <>
-              <div className="flex items-center justify-between gap-2">
-                <div>
-                  <h3 className="text-sm font-bold text-white">4 Equal Peer Download Workers</h3>
-                  <p className="text-xs text-neutral-400">
-                    Global fallback pool via {activeGatewayLabel}. Worker API keys stay encrypted on the Gateway.
-                  </p>
-                </div>
-                {gatewaySupported && (
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    {backupBackendUrl.trim() && (
-                      <button
-                        type="button"
-                        onClick={handleSyncGateways}
-                        disabled={syncingGateways}
-                        className="vis-btn-secondary px-3 min-h-[40px] rounded-xl text-xs font-semibold flex items-center gap-1 disabled:opacity-50"
-                      >
-                        {syncingGateways && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                        <span>Sync A↔B</span>
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={handleCheckAllWorkers}
-                      disabled={checkingAllWorkers}
-                      className="vis-btn px-3.5 min-h-[40px] rounded-xl text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50"
-                    >
-                      {checkingAllWorkers ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <RefreshCw className="w-3.5 h-3.5" />
-                      )}
-                      <span>Test All</span>
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              {!gatewaySupported || gatewayWorkers.length === 0 ? (
-                showMissingEndpointDiagnostic ? (
-                  <div className="rounded-2xl bg-[#161618] border border-amber-500/35 p-4 space-y-3 text-xs text-neutral-300">
-                    <div className="flex items-center gap-2 text-amber-300">
-                      <AlertTriangle className="w-4 h-4 shrink-0" />
-                      <div className="font-semibold text-white">
-                        Gateway Admin Endpoints Missing (HTTP 404)
-                      </div>
-                    </div>
-                    <p className="text-amber-100/90 leading-relaxed">
-                      <code className="text-white">/health</code> is online (HTTP 200), but{' '}
-                      <code className="text-white">/gateway-admin/overview</code> and{' '}
-                      <code className="text-white">/gateway-admin/admin-key/bootstrap</code> returned
-                      HTTP 404.
-                    </p>
-                    <p className="text-neutral-400 leading-relaxed">
-                      This is caused by an older backend deployment or wrong service role (not an
-                      invalid API key or Gateway Admin Key). Redeploy your Gateway service using{' '}
-                      <code className="text-neutral-200">OMNIDROP_ROLE=gateway</code> and the updated
-                      Node build. Saved URLs, API keys, and local Developer Options remain intact.
-                    </p>
-                    <div className="flex items-center gap-2 pt-1">
-                      <button
-                        type="button"
-                        onClick={() => loadGatewayOverview()}
-                        className="vis-btn flex-1 min-h-[42px] rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5"
-                      >
-                        <RefreshCw className="w-3.5 h-3.5" />
-                        <span>Retry Gateway Check</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setActiveTab('settings')}
-                        className="vis-btn-secondary px-3.5 min-h-[42px] rounded-xl text-xs font-semibold"
-                      >
-                        Settings
-                      </button>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="rounded-2xl bg-[#161618] border border-white/[0.08] p-4 space-y-3 text-xs text-neutral-300">
-                    <div className="font-semibold text-white">Unlock Gateway Cluster Control</div>
-                    {gatewayAuthError && (
-                      <div className="p-2.5 rounded-xl bg-red-500/10 border border-red-500/25 text-red-200">
-                        Gateway rejected authentication (HTTP 401/403). Verify your{' '}
-                        <code className="text-white">GATEWAY_ADMIN_KEY</code> (your saved URLs and
-                        keys were preserved).
-                      </div>
-                    )}
-                    <p className="text-neutral-400 leading-relaxed">
-                      {gatewayClusterError ||
-                        'Connect Gateway A (or B) in Settings and enter your Gateway Admin Key to manage all 4 independent worker peers.'}
-                    </p>
-                    <div className="flex items-center gap-2">
-                      <input
-                        type="password"
-                        value={gatewayAdminKey}
-                        onChange={(e) => setGatewayAdminKey(e.target.value)}
-                        placeholder="Enter GATEWAY_ADMIN_KEY (memory-only)"
-                        className="vis-input flex-1 px-3 py-2 rounded-xl text-xs min-h-[42px]"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => loadGatewayOverview()}
-                        className="vis-btn px-4 min-h-[42px] rounded-xl text-xs font-semibold shrink-0"
-                      >
-                        Connect
-                      </button>
-                    </div>
-                    {(serverProbes?.primary?.adminKeyConfigured === false ||
-                      serverProbes?.backup?.adminKeyConfigured === false) && (
-                      <div className="pt-2 border-t border-white/[0.06] space-y-2">
-                        <p className="text-[11px] text-amber-200/90 leading-relaxed">
-                          No Gateway Admin Key is configured on the connected gateway yet. You can generate a 256-bit key now (stores only a salted verifier on the gateway).
-                        </p>
-                        <button
-                          type="button"
-                          onClick={handleGenerateInitialAdminKey}
-                          disabled={adminKeyBusy}
-                          className="vis-btn-secondary w-full min-h-[42px] rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50"
-                        >
-                          {adminKeyBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                          <KeyRound className="w-3.5 h-3.5" />
-                          <span>Generate 256-bit Gateway Admin Key</span>
-                        </button>
-                        {adminKeyError && (
-                          <div className="p-2 rounded-xl bg-red-500/10 text-red-300 text-[11px]">
-                            {adminKeyError}
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )
-              ) : (
-                <div className="space-y-4">
-                  {gatewayWorkers.map((w) => {
-                    const draft = workerDrafts[w.id] || {
-                      name: w.name,
-                      url: w.url,
-                      apiKey: '',
-                      clearApiKey: false,
-                      enabled: w.enabled,
-                      priority: w.priority,
-                      maxConcurrentRequests: w.maxConcurrentRequests ?? 0,
-                    };
-                    const isBusy = workerBusyId === w.id;
-                    const circuitState = w.circuitState || 'closed';
-                    return (
-                      <div
-                        key={w.id}
-                        className="rounded-2xl bg-[#161618] border border-white/[0.08] p-4 space-y-3"
-                      >
-                        <div className="flex items-center justify-between gap-2 pb-2 border-b border-white/[0.06]">
-                          <div className="flex items-center gap-2 min-w-0">
-                            <span className="w-6 h-6 rounded-lg bg-white/[0.06] text-xs font-bold text-white flex items-center justify-center tabular-nums">
-                              {w.slot}
-                            </span>
-                            <div className="min-w-0">
-                              <div className="text-sm font-bold text-white truncate">{w.name}</div>
-                              <div className="text-[11px] text-neutral-400 tabular-nums">
-                                Peer Weight #{w.priority} • {w.successCount} ok / {w.errorCount} err
-                              </div>
-                            </div>
-                          </div>
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            <span
-                              className={`text-[10px] px-2 py-0.5 rounded-lg border uppercase font-semibold ${getCircuitBadgeStyle(
-                                circuitState
-                              )}`}
-                            >
-                              {circuitState.replace('_', '-')}
-                            </span>
-                            <span
-                              className={`text-[11px] px-2 py-0.5 rounded-lg border capitalize ${getHealthBadgeStyle(
-                                w.healthStatus
-                              )}`}
-                            >
-                              {w.healthStatus}
-                            </span>
-                          </div>
-                        </div>
-
-                        <div className="grid grid-cols-2 gap-2 text-xs tabular-nums">
-                          <div className="p-2 rounded-xl bg-black/60 border border-white/[0.06]">
-                            <span className="text-neutral-500">Avg Latency:</span>{' '}
-                            <span className="text-white font-semibold">
-                              {w.avgResponseTimeMs !== null ? `${w.avgResponseTimeMs}ms` : '—'}
-                            </span>
-                          </div>
-                          <div className="p-2 rounded-xl bg-black/60 border border-white/[0.06]">
-                            <span className="text-neutral-500">Downloads / Cap:</span>{' '}
-                            <span className="text-white font-semibold">
-                              {w.workerActiveDownloads ?? 0}/{w.workerMaxDownloads ?? '—'} (req {w.activeRequests ?? 0})
-                            </span>
-                          </div>
-                          <div className="p-2 rounded-xl bg-black/60 border border-white/[0.06]">
-                            <span className="text-neutral-500">Last OK:</span>{' '}
-                            <span className="text-white font-semibold">
-                              {w.lastSuccessfulHealthCheck ? formatClock(w.lastSuccessfulHealthCheck) : 'Never'}
-                            </span>
-                          </div>
-                          <div className="p-2 rounded-xl bg-black/60 border border-white/[0.06]">
-                            <span className="text-neutral-500">Last Fail:</span>{' '}
-                            <span className="text-white font-semibold">
-                              {w.lastFailureAt ? formatClock(w.lastFailureAt) : 'None'}
-                            </span>
-                          </div>
-                        </div>
-
-                        {Array.isArray(w.healthHistory) && w.healthHistory.length > 0 && (
-                          <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-black/50 border border-white/[0.05]">
-                            <span className="text-[10px] text-neutral-500">Recent Checks</span>
-                            <div className="flex items-center gap-1 flex-wrap justify-end">
-                              {w.healthHistory.slice(-15).map((entry, idx) => (
-                                <span
-                                  key={`${w.id}-hh-${idx}`}
-                                  title={`${entry.ok ? 'OK' : entry.errorCode || 'ERR'} (${entry.latencyMs}ms)`}
-                                  className={`w-2 h-2 rounded-full ${
-                                    entry.ok ? 'bg-emerald-400' : 'bg-red-400'
-                                  }`}
-                                />
-                              ))}
-                            </div>
-                          </div>
-                        )}
-
-                        {w.lastErrorReason && (w.healthStatus !== 'healthy' || circuitState !== 'closed') && (
-                          <div className="p-2 rounded-xl bg-red-500/10 border border-red-500/20 text-[11px] text-red-200">
-                            {w.lastErrorCode ? `${w.lastErrorCode}: ` : ''}
-                            {w.lastErrorReason}
-                          </div>
-                        )}
-
-                        <div className="space-y-2.5 text-xs">
-                          <div className="grid grid-cols-4 gap-2">
-                            <div className="col-span-2">
-                              <label className="block text-[11px] text-neutral-400 mb-1">
-                                Peer Name
-                              </label>
-                              <input
-                                type="text"
-                                value={draft.name}
-                                onChange={(e) =>
-                                  setWorkerDrafts((p) => ({
-                                    ...p,
-                                    [w.id]: { ...draft, name: e.target.value },
-                                  }))
-                                }
-                                className="vis-input w-full px-3 py-2 rounded-xl text-xs min-h-[42px]"
-                              />
-                            </div>
-                            <div>
-                              <label className="block text-[11px] text-neutral-400 mb-1">
-                                Weight
-                              </label>
-                              <select
-                                value={draft.priority}
-                                onChange={(e) =>
-                                  setWorkerDrafts((p) => ({
-                                    ...p,
-                                    [w.id]: { ...draft, priority: Number(e.target.value) },
-                                  }))
-                                }
-                                className="vis-input w-full px-2 py-2 rounded-xl text-xs min-h-[42px]"
-                              >
-                                {[1, 2, 3, 4].map((n) => (
-                                  <option key={n} value={n}>
-                                    #{n}
-                                  </option>
-                                ))}
-                              </select>
-                            </div>
-                            <div>
-                              <label className="block text-[11px] text-neutral-400 mb-1">
-                                Max Req
-                              </label>
-                              <input
-                                type="number"
-                                min={0}
-                                max={100}
-                                value={draft.maxConcurrentRequests}
-                                onChange={(e) =>
-                                  setWorkerDrafts((p) => ({
-                                    ...p,
-                                    [w.id]: {
-                                      ...draft,
-                                      maxConcurrentRequests: Math.min(
-                                        100,
-                                        Math.max(0, Number(e.target.value) || 0)
-                                      ),
-                                    },
-                                  }))
-                                }
-                                className="vis-input w-full px-2 py-2 rounded-xl text-xs tabular-nums min-h-[42px]"
-                              />
-                            </div>
-                          </div>
-
-                          <div>
-                            <label className="block text-[11px] text-neutral-400 mb-1">
-                              Worker Endpoint URL
-                            </label>
-                            <input
-                              type="url"
-                              value={draft.url}
-                              onChange={(e) =>
-                                setWorkerDrafts((p) => ({
-                                  ...p,
-                                  [w.id]: { ...draft, url: e.target.value },
-                                }))
-                              }
-                              placeholder={`https://omnidrop-worker-${w.slot}.onrender.com`}
-                              className="vis-input w-full px-3 py-2 rounded-xl text-xs min-h-[42px]"
-                            />
-                          </div>
-
-                          <div>
-                            <div className="flex items-center justify-between text-[11px] text-neutral-400 mb-1">
-                              <span>
-                                Worker x-api-key {w.hasApiKey ? `(${w.apiKeyHint})` : '(none)'}
-                              </span>
-                              {w.hasApiKey && (
-                                <label className="flex items-center gap-1 text-red-300 cursor-pointer">
-                                  <input
-                                    type="checkbox"
-                                    checked={draft.clearApiKey}
-                                    onChange={(e) =>
-                                      setWorkerDrafts((p) => ({
-                                        ...p,
-                                        [w.id]: { ...draft, clearApiKey: e.target.checked },
-                                      }))
-                                    }
-                                    className="accent-red-500"
-                                  />
-                                  <span>Clear key</span>
-                                </label>
-                              )}
-                            </div>
-                            <input
-                              type="password"
-                              value={draft.apiKey}
-                              onChange={(e) =>
-                                setWorkerDrafts((p) => ({
-                                  ...p,
-                                  [w.id]: {
-                                    ...draft,
-                                    apiKey: e.target.value,
-                                    clearApiKey: false,
-                                  },
-                                }))
-                              }
-                              placeholder={
-                                w.hasApiKey
-                                  ? 'Leave blank to keep stored encrypted key'
-                                  : 'Enter worker x-api-key'
-                              }
-                              className="vis-input w-full px-3 py-2 rounded-xl text-xs min-h-[42px]"
-                            />
-                          </div>
-
-                          <label className="flex items-center justify-between py-1 cursor-pointer">
-                            <span className="text-xs text-neutral-200">Peer Enabled in Global Pool</span>
-                            <input
-                              type="checkbox"
-                              checked={draft.enabled}
-                              onChange={(e) =>
-                                setWorkerDrafts((p) => ({
-                                  ...p,
-                                  [w.id]: { ...draft, enabled: e.target.checked },
-                                }))
-                              }
-                              className="accent-orange-500 w-4 h-4"
-                            />
-                          </label>
-                        </div>
-
-                        {workerStatusMsg[w.id] && (
-                          <div className="text-xs text-neutral-200 px-2.5 py-1.5 rounded-xl bg-white/[0.05]">
-                            {workerStatusMsg[w.id]}
-                          </div>
-                        )}
-
-                        <div className="flex items-center gap-2 pt-1">
-                          <button
-                            type="button"
-                            onClick={() => handleSaveWorker(w.id)}
-                            disabled={isBusy}
-                            className="vis-btn flex-1 min-h-[44px] rounded-xl text-xs font-semibold disabled:opacity-50"
-                          >
-                            {isBusy ? 'Saving...' : 'Save Node'}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleCheckSingleWorker(w.id)}
-                            disabled={isBusy}
-                            className="vis-btn-secondary px-4 min-h-[44px] rounded-xl text-xs flex items-center gap-1.5 disabled:opacity-50"
-                          >
-                            <RefreshCw className={`w-3.5 h-3.5 ${isBusy ? 'animate-spin' : ''}`} />
-                            <span>Test</span>
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </>
-          )}
-
-          {/* -------------------- TAB 4: SETTINGS -------------------- */}
-          {activeTab === 'settings' && (
-            <>
-              {/* Gateway Routing & Failover Settings */}
-              {gatewaySupported && (
-                <form
-                  onSubmit={handleSaveGatewaySettings}
-                  className="rounded-2xl bg-[#161618] border border-white/[0.08] p-4 space-y-3"
-                >
-                  <div className="flex items-center justify-between gap-2 pb-2 border-b border-white/[0.06]">
-                    <div className="flex items-center gap-2">
-                      <SlidersHorizontal className="w-4 h-4 text-accent" />
-                      <h3 className="text-sm font-bold text-white">Gateway Routing &amp; Failover</h3>
-                    </div>
-                    <span className="text-[11px] text-neutral-400">
-                      {gatewayPersistenceInfo?.mode === 'persistent_disk'
-                        ? 'Persistent Disk'
-                        : 'Ephemeral'}
-                    </span>
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-2.5 text-xs">
-                    <div>
-                      <label className="block text-[11px] text-neutral-400 mb-1">
-                        Routing Strategy
-                      </label>
-                      <select
-                        value={gatewaySettings.routingStrategy}
-                        onChange={(e) =>
-                          setGatewaySettings((s) => ({
-                            ...s,
-                            routingStrategy: e.target.value as GatewayRoutingStrategy,
-                          }))
-                        }
-                        className="vis-input w-full px-3 py-2 rounded-xl text-xs min-h-[42px]"
-                      >
-                        <option value="adaptive">Adaptive (Load + Latency)</option>
-                        <option value="least_loaded">Least Loaded</option>
-                        <option value="latency">Lowest Latency</option>
-                        <option value="round_robin">Round Robin</option>
-                        <option value="priority">Priority Weight (1→4)</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label className="block text-[11px] text-neutral-400 mb-1">
-                        Max Failover Retries
-                      </label>
-                      <input
-                        type="number"
-                        min={1}
-                        max={4}
-                        value={gatewaySettings.maxRetryAttempts}
-                        onChange={(e) =>
-                          setGatewaySettings((s) => ({
-                            ...s,
-                            maxRetryAttempts: Math.min(4, Math.max(1, Number(e.target.value) || 1)),
-                          }))
-                        }
-                        className="vis-input w-full px-3 py-2 rounded-xl text-xs tabular-nums min-h-[42px]"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] text-neutral-400 mb-1">
-                        Health Check Interval (s)
-                      </label>
-                      <input
-                        type="number"
-                        min={5}
-                        max={300}
-                        value={Math.round(gatewaySettings.healthCheckIntervalMs / 1000)}
-                        onChange={(e) =>
-                          setGatewaySettings((s) => ({
-                            ...s,
-                            healthCheckIntervalMs:
-                              Math.min(300, Math.max(5, Number(e.target.value) || 30)) * 1000,
-                          }))
-                        }
-                        className="vis-input w-full px-3 py-2 rounded-xl text-xs tabular-nums min-h-[42px]"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] text-neutral-400 mb-1">
-                        Connect Timeout (s)
-                      </label>
-                      <input
-                        type="number"
-                        min={1}
-                        max={60}
-                        value={Math.round(gatewaySettings.connectTimeoutMs / 1000)}
-                        onChange={(e) =>
-                          setGatewaySettings((s) => ({
-                            ...s,
-                            connectTimeoutMs:
-                              Math.min(60, Math.max(1, Number(e.target.value) || 10)) * 1000,
-                          }))
-                        }
-                        className="vis-input w-full px-3 py-2 rounded-xl text-xs tabular-nums min-h-[42px]"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] text-neutral-400 mb-1">
-                        Header Timeout (s)
-                      </label>
-                      <input
-                        type="number"
-                        min={3}
-                        max={120}
-                        value={Math.round(gatewaySettings.responseTimeoutMs / 1000)}
-                        onChange={(e) =>
-                          setGatewaySettings((s) => ({
-                            ...s,
-                            responseTimeoutMs:
-                              Math.min(120, Math.max(3, Number(e.target.value) || 45)) * 1000,
-                          }))
-                        }
-                        className="vis-input w-full px-3 py-2 rounded-xl text-xs tabular-nums min-h-[42px]"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] text-neutral-400 mb-1">
-                        Circuit Cooldown (s)
-                      </label>
-                      <input
-                        type="number"
-                        min={5}
-                        max={600}
-                        value={Math.round(gatewaySettings.circuitCooldownMs / 1000)}
-                        onChange={(e) =>
-                          setGatewaySettings((s) => ({
-                            ...s,
-                            circuitCooldownMs:
-                              Math.min(600, Math.max(5, Number(e.target.value) || 30)) * 1000,
-                          }))
-                        }
-                        className="vis-input w-full px-3 py-2 rounded-xl text-xs tabular-nums min-h-[42px]"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] text-neutral-400 mb-1">
-                        Per-Worker Max Concurrent
-                      </label>
-                      <input
-                        type="number"
-                        min={0}
-                        max={100}
-                        value={gatewaySettings.perWorkerMaxConcurrent ?? 0}
-                        onChange={(e) =>
-                          setGatewaySettings((s) => ({
-                            ...s,
-                            perWorkerMaxConcurrent: Math.min(
-                              100,
-                              Math.max(0, Number(e.target.value) || 0)
-                            ),
-                          }))
-                        }
-                        className="vis-input w-full px-3 py-2 rounded-xl text-xs tabular-nums min-h-[42px]"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] text-neutral-400 mb-1">
-                        Half-Open Probes Limit
-                      </label>
-                      <input
-                        type="number"
-                        min={1}
-                        max={5}
-                        value={gatewaySettings.halfOpenMaxProbes ?? 1}
-                        onChange={(e) =>
-                          setGatewaySettings((s) => ({
-                            ...s,
-                            halfOpenMaxProbes: Math.min(5, Math.max(1, Number(e.target.value) || 1)),
-                          }))
-                        }
-                        className="vis-input w-full px-3 py-2 rounded-xl text-xs tabular-nums min-h-[42px]"
-                      />
-                    </div>
-                  </div>
-
-                  <label className="flex items-center justify-between py-1.5 cursor-pointer">
-                    <span className="text-xs text-neutral-200">
-                      Automatic pre-header worker failover
-                    </span>
-                    <input
-                      type="checkbox"
-                      checked={gatewaySettings.failoverEnabled}
-                      onChange={(e) =>
-                        setGatewaySettings((s) => ({ ...s, failoverEnabled: e.target.checked }))
-                      }
-                      className="accent-orange-500 w-4 h-4"
-                    />
-                  </label>
-
-                  {gatewaySettingsToast && (
-                    <div className="p-2.5 rounded-xl bg-white/[0.06] text-xs text-neutral-200">
-                      {gatewaySettingsToast}
-                    </div>
-                  )}
-
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="submit"
-                      disabled={savingGatewaySettings}
-                      className="vis-btn flex-1 min-h-[44px] rounded-xl text-xs font-semibold disabled:opacity-50"
-                    >
-                      {savingGatewaySettings ? 'Saving Rules...' : 'Save Gateway Rules'}
-                    </button>
-                    {backupBackendUrl.trim() && (
-                      <button
-                        type="button"
-                        onClick={handleSyncGateways}
-                        disabled={syncingGateways}
-                        className="vis-btn-secondary px-4 min-h-[44px] rounded-xl text-xs font-semibold disabled:opacity-50"
-                      >
-                        {syncingGateways ? 'Syncing...' : 'Sync A ↔ B'}
-                      </button>
-                    )}
-                  </div>
-                </form>
-              )}
-
-              {/* Client Gateway Connection */}
-              {renderClientGatewayCard()}
-
-              {/* Gateway Admin Key Generation & Zero-Lockout Rotation */}
-              <div className="rounded-2xl bg-[#161618] border border-white/[0.08] p-4 space-y-3">
-                <div className="flex items-center justify-between gap-2 pb-2 border-b border-white/[0.06]">
-                  <div className="flex items-center gap-2">
-                    <KeyRound className="w-4 h-4 text-accent" />
-                    <h3 className="text-sm font-bold text-white">Gateway Admin Key (256-bit)</h3>
-                  </div>
-                  <span
-                    className={`text-[10px] px-2 py-0.5 rounded-lg border font-semibold ${
-                      showMissingEndpointDiagnostic
-                        ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
-                        : adminKeyStatus?.configured
-                        ? adminKeyStatus.envNeedsUpdate
-                          ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
-                          : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
-                        : serverProbes?.primary?.adminKeyConfigured
-                        ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
-                        : 'bg-white/[0.06] text-neutral-400 border-white/[0.1]'
-                    }`}
-                  >
-                    {showMissingEndpointDiagnostic
-                      ? 'Routes Missing (404)'
-                      : adminKeyStatus?.configured
-                      ? adminKeyStatus.envNeedsUpdate
-                        ? 'Env Sync Needed'
-                        : 'Active & Synced'
-                      : serverProbes?.primary?.adminKeyConfigured
-                      ? 'Configured'
-                      : 'Not Set'}
-                  </span>
-                </div>
-
-                <p className="text-xs text-neutral-400 leading-relaxed">
-                  Keys are generated using Node.js <code className="text-neutral-200">crypto.randomBytes(32)</code>{' '}
-                  and only a salted cryptographic verifier is saved on the gateway. Ordinary dashboard unlock and server URL testing never require this key. Configure the exact same generated key as{' '}
-                  <code className="text-neutral-200">GATEWAY_ADMIN_KEY</code> in the environment variables of Gateway A and Gateway B.
-                </p>
-
-                {showMissingEndpointDiagnostic && (
-                  <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200 leading-relaxed">
-                    The connected backend responded to <code className="text-white">/health</code>{' '}
-                    with HTTP 200, but <code className="text-white">/gateway-admin/*</code>{' '}
-                    returned HTTP 404. Redeploy the Gateway service from the latest build before
-                    generating or rotating a Gateway Admin Key (this is not an API key error, and
-                    your saved URLs/keys are preserved).
-                  </div>
-                )}
-
-                {adminKeyStatus?.configured && (
-                  <div className="p-3 rounded-xl bg-black/60 border border-white/[0.06] space-y-1.5 text-[11px] text-neutral-300">
-                    <div className="flex items-center justify-between">
-                      <span className="text-neutral-500">Active Key ID</span>
-                      <span className="font-mono text-white">{adminKeyStatus.activeKeyId || 'env-key'}</span>
-                    </div>
-                    <div className="flex items-center justify-between">
-                      <span className="text-neutral-500">Env (GATEWAY_ADMIN_KEY)</span>
-                      <span className={adminKeyStatus.envMatchesPrimary ? 'text-emerald-400' : 'text-amber-300'}>
-                        {adminKeyStatus.envMatchesPrimary
-                          ? 'Matches Active Key'
-                          : adminKeyStatus.envConfigured
-                          ? 'Outdated — Update Env Var'
-                          : 'Not Set in Env'}
-                      </span>
-                    </div>
-                    {adminKeyStatus.previousKeyGraceActive && adminKeyStatus.previousKeyExpiresAt && (
-                      <div className="flex items-center justify-between text-amber-300 pt-1 border-t border-white/[0.05]">
-                        <span>Previous Key Grace Window</span>
-                        <span className="tabular-nums">
-                          Until {formatClock(adminKeyStatus.previousKeyExpiresAt)}
-                        </span>
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {generatedAdminKeyReveal && (
-                  <div className="p-3.5 rounded-xl bg-black border border-amber-500/40 space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-bold text-amber-300">
-                        Generated 256-bit Admin Key (Shown Once)
-                      </span>
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          await navigator.clipboard.writeText(generatedAdminKeyReveal.adminKey);
-                          setCopiedGeneratedAdminKey(true);
-                          setTimeout(() => setCopiedGeneratedAdminKey(false), 2000);
-                        }}
-                        className="px-2.5 py-1 rounded-lg bg-accent/20 text-accent text-xs font-semibold flex items-center gap-1"
-                      >
-                        <Copy className="w-3.5 h-3.5" />
-                        <span>{copiedGeneratedAdminKey ? 'Copied' : 'Copy'}</span>
-                      </button>
-                    </div>
-                    <div className="p-2.5 rounded-lg bg-white/[0.04] border border-white/[0.08] font-mono text-[11px] text-white break-all select-all">
-                      {generatedAdminKeyReveal.adminKey}
-                    </div>
-                    <p className="text-[11px] text-neutral-300 leading-relaxed">
-                      Save this key now — it will never be shown again. Set{' '}
-                      <code className="text-amber-200">GATEWAY_ADMIN_KEY</code> to this exact value in your Gateway A &amp; Gateway B environment variables before dismissing.
-                    </p>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setGeneratedAdminKeyReveal(null);
-                        setCopiedGeneratedAdminKey(false);
-                      }}
-                      className="vis-btn-secondary w-full min-h-[38px] rounded-xl text-xs font-semibold"
-                    >
-                      I Saved GATEWAY_ADMIN_KEY — Hide Key
-                    </button>
-                  </div>
-                )}
-
-                {adminKeyFeedback && (
-                  <div className="p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-200">
-                    {adminKeyFeedback}
-                  </div>
-                )}
-
-                {adminKeyError && (
-                  <div className="p-2.5 rounded-xl bg-red-500/10 border border-red-500/25 text-xs text-red-200">
-                    {adminKeyError}
-                  </div>
-                )}
-
-                <div className="flex flex-wrap items-center gap-2">
-                  {showMissingEndpointDiagnostic ? (
-                    <button
-                      type="button"
-                      onClick={() => loadGatewayOverview()}
-                      className="vis-btn-secondary flex-1 min-h-[44px] px-4 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5"
-                    >
-                      <RefreshCw className="w-3.5 h-3.5" />
-                      <span>Retry Gateway Check</span>
-                    </button>
-                  ) : !gatewaySupported || !adminKeyStatus?.configured ? (
-                    <button
-                      type="button"
-                      onClick={handleGenerateInitialAdminKey}
-                      disabled={adminKeyBusy}
-                      className="vis-btn flex-1 min-h-[44px] px-4 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50"
-                    >
-                      {adminKeyBusy ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <KeyRound className="w-3.5 h-3.5" />
-                      )}
-                      <span>Generate 256-bit Admin Key</span>
-                    </button>
-                  ) : (
-                    <>
-                      <button
-                        type="button"
-                        onClick={handleRotateAdminKey}
-                        disabled={adminKeyBusy}
-                        className="vis-btn flex-1 min-h-[44px] px-4 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50"
-                      >
-                        {adminKeyBusy ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        ) : (
-                          <RefreshCw className="w-3.5 h-3.5" />
-                        )}
-                        <span>Rotate Key (Zero-Lockout)</span>
-                      </button>
-                      {adminKeyStatus.previousKeyGraceActive && (
-                        <button
-                          type="button"
-                          onClick={handleRevokePreviousAdminKey}
-                          disabled={
-                            adminKeyBusy ||
-                            adminKeyStatus.authMethodUsed === 'previous_verifier' ||
-                            adminKeyStatus.authMethodUsed === 'superseded_env'
-                          }
-                          title={
-                            adminKeyStatus.authMethodUsed === 'previous_verifier' ||
-                            adminKeyStatus.authMethodUsed === 'superseded_env'
-                              ? 'Switch to your new key first before revoking the previous key'
-                              : 'Revoke previous key grace window'
-                          }
-                          className="vis-btn-secondary px-3.5 min-h-[44px] rounded-xl text-xs font-semibold text-red-300 disabled:opacity-50"
-                        >
-                          Revoke Old Key
-                        </button>
-                      )}
-                    </>
-                  )}
-                </div>
-              </div>
-
-              {/* Maintenance Actions */}
-              <div className="rounded-2xl bg-[#161618] border border-white/[0.08] p-4 space-y-3">
-                <h3 className="text-sm font-bold text-white">Local Cache &amp; Maintenance</h3>
-                {maintenanceToast && (
-                  <div className="p-2.5 rounded-xl bg-white/[0.06] text-xs text-neutral-200">
-                    {maintenanceToast}
-                  </div>
-                )}
-                <div className="grid grid-cols-1 gap-2">
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      await VideoDownloader.clearMetadataCache().catch(() => {});
-                      setMaintenanceToast('Thumbnail & metadata cache cleared.');
-                    }}
-                    className="vis-btn-secondary w-full min-h-[44px] py-2 rounded-xl text-xs text-neutral-200 flex items-center justify-center gap-1.5"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    <span>Clear Thumbnail &amp; Metadata Cache</span>
-                  </button>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        await VideoDownloader.resetDownloadStats().catch(() => {});
-                        setMaintenanceToast('Download stats reset.');
-                      }}
-                      className="vis-btn-secondary flex-1 min-h-[44px] py-2 rounded-xl text-xs text-neutral-300 flex items-center justify-center gap-1.5"
-                    >
-                      <RotateCcw className="w-3.5 h-3.5" />
-                      <span>Reset Stats</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        await VideoDownloader.clearFailedLinks().catch(() => {});
-                        setMaintenanceToast('Failed links queue cleared.');
-                      }}
-                      className="vis-btn-secondary flex-1 min-h-[44px] py-2 rounded-xl text-xs text-neutral-300 flex items-center justify-center gap-1.5"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      <span>Clear Failed Links</span>
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </>
-          )}
-        </div>
-      </div>
-
-      {/* Mobile-First Bottom Tab Bar (Home | Diagnostics | Servers | Settings) */}
-      <nav className="sticky bottom-0 z-20 bg-[#0d0d0f]/95 backdrop-blur-md border-t border-white/[0.08] px-2 py-1.5 pb-safe">
-        <div className="max-w-md mx-auto grid grid-cols-4 gap-1">
-          {(
-            [
-              { id: 'home', label: 'Home', Icon: Home },
-              { id: 'diagnostics', label: 'Diagnostics', Icon: Activity },
-              { id: 'servers', label: 'Servers', Icon: Server },
-              { id: 'settings', label: 'Settings', Icon: SlidersHorizontal },
-            ] as const
-          ).map(({ id, label, Icon }) => {
+      {/* Responsive Desktop/Mobile Body */}
+      <div className="flex-1 flex min-h-0 overflow-hidden">
+        {/* Desktop Sidebar Navigation */}
+        <aside className="hidden lg:flex w-60 shrink-0 flex-col border-r border-neutral-800/90 bg-[#0d0d10] p-3 gap-1">
+          <div className="px-3 py-2 text-[10px] font-bold uppercase tracking-wider text-neutral-500">
+            Cluster Management
+          </div>
+          {navTabs.map(({ id, label, Icon }) => {
             const active = activeTab === id;
             return (
               <button
                 key={id}
                 type="button"
-                onClick={() => setActiveTab(id)}
-                className={`min-h-[46px] rounded-xl flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors ${
+                onClick={() => {
+                  setActiveTab(id);
+                  if (id === "history") void handleLoadAttributions();
+                }}
+                className={`w-full px-3 py-2.5 rounded-xl flex items-center gap-3 text-xs font-semibold transition cursor-pointer ${
                   active
-                    ? 'bg-accent/15 text-accent font-semibold'
-                    : 'text-neutral-400 hover:text-white'
+                    ? "bg-indigo-600/20 text-indigo-300 border border-indigo-500/35 shadow-sm"
+                    : "text-neutral-400 hover:text-neutral-100 hover:bg-neutral-800/60 border border-transparent"
+                }`}
+              >
+                <Icon className="w-4 h-4 shrink-0" />
+                <span>{label}</span>
+              </button>
+            );
+          })}
+
+          <div className="mt-auto p-3 rounded-xl bg-neutral-900/70 border border-neutral-800 text-[11px] space-y-1.5">
+            <div className="font-semibold text-neutral-300">2 Gateways • 4 Workers</div>
+            <div className="text-neutral-500 leading-relaxed">
+              Owner auth stays completely offline in encrypted local storage.
+            </div>
+          </div>
+        </aside>
+
+        {/* Main Scrollable Content Area */}
+        <main className="flex-1 overflow-y-auto px-4 sm:px-6 lg:px-8 py-5 pb-24 lg:pb-10">
+          <div className="max-w-6xl mx-auto space-y-5">
+            {/* Persistent Diagnostic Banner when Gateway Admin endpoints return HTTP 404 */}
+            {showMissingEndpointDiagnostic && (
+              <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/35 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-start gap-3">
+                  <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+                  <div className="space-y-1">
+                    <div className="text-xs font-bold text-amber-300">
+                      Gateway Admin Endpoints Missing (HTTP 404)
+                    </div>
+                    <p className="text-xs text-neutral-300">
+                      The reachable server responded to health checks but does not expose{" "}
+                      <code className="font-mono text-amber-200">/gateway-admin/overview</code>.
+                      Redeploy your Gateway backend with the latest build. Your saved URLs and API keys remain intact.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => loadGatewayOverview()}
+                  className="px-4 py-2 text-xs font-bold rounded-xl bg-amber-500 text-neutral-950 hover:bg-amber-400 transition shrink-0 cursor-pointer"
+                >
+                  Retry Gateway Check
+                </button>
+              </div>
+            )}
+
+            {/* Auth Error Banner for Gateway Admin Key (non-404) */}
+            {gatewayAuthError && !showMissingEndpointDiagnostic && (
+              <div className="p-4 rounded-2xl bg-red-500/10 border border-red-500/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-start gap-3">
+                  <Lock className="w-5 h-5 text-red-400 shrink-0 mt-0.5" />
+                  <div>
+                    <div className="text-xs font-bold text-red-300">
+                      Gateway Admin Authentication Required
+                    </div>
+                    <p className="text-xs text-neutral-300 mt-0.5">
+                      {gatewayClusterError || "Enter your GATEWAY_ADMIN_KEY in Settings or Gateways to manage workers and cluster rules."}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("settings")}
+                  className="px-4 py-2 text-xs font-bold rounded-xl bg-neutral-800 hover:bg-neutral-700 text-neutral-100 border border-neutral-700 transition shrink-0 cursor-pointer"
+                >
+                  Open Security Settings
+                </button>
+              </div>
+            )}
+
+            {/* One-Time Generated Admin Key Reveal Banner (visible across tabs until dismissed) */}
+            {generatedAdminKeyReveal && activeTab !== "settings" && (
+              <div className="p-4 rounded-2xl bg-amber-500/15 border-2 border-amber-500/50 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-amber-300 font-bold text-xs uppercase">
+                    <KeyRound className="w-4 h-4" />
+                    <span>Generated 256-bit Admin Key (Shown Once)</span>
+                  </div>
+                  <div className="flex items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => handleRotateAdminKey()}
+                      disabled={adminKeyBusy}
+                      className="text-xs text-amber-200 hover:text-white underline cursor-pointer"
+                    >
+                      Rotate Key (Zero-Lockout)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setGeneratedAdminKeyReveal(null)}
+                      className="text-xs text-amber-200 hover:text-white underline cursor-pointer"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 bg-neutral-950 p-3 rounded-xl border border-amber-500/30">
+                  <span className="font-mono text-xs text-amber-300 select-all break-all flex-1">
+                    {generatedAdminKeyReveal.adminKey}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard.writeText(generatedAdminKeyReveal.adminKey).then(() => {
+                        setCopiedGeneratedAdminKey(true);
+                        setTimeout(() => setCopiedGeneratedAdminKey(false), 2500);
+                      });
+                    }}
+                    className="px-3 py-1.5 text-xs font-bold rounded-lg bg-amber-500 text-neutral-950 hover:bg-amber-400 transition shrink-0 cursor-pointer"
+                  >
+                    {copiedGeneratedAdminKey ? "Copied" : "Copy"}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* -------------------- TAB 1: OVERVIEW -------------------- */}
+            {activeTab === "overview" && (
+              <DeveloperOverviewTab
+                summary={gatewaySummary}
+                workers={displayWorkers}
+                gatewayAProbe={serverProbes?.primary ?? null}
+                gatewayBProbe={serverProbes?.backup ?? null}
+                gatewayAUrl={gatewayUrlInput}
+                gatewayBUrl={backupBackendUrl}
+                gatewayAName={gatewayAName}
+                gatewayBName={gatewayBName}
+                activeGatewayLabel={activeGatewayLabel}
+                onRefreshAll={() => {
+                  void loadAuthenticatedDashboard();
+                }}
+                onNavigateTab={(tab) => {
+                  setActiveTab(tab);
+                  if (tab === "history") void handleLoadAttributions();
+                }}
+                onSelectWorkerDetail={(id) => {
+                  setSelectedWorkerId(id);
+                  setActiveTab("workers");
+                }}
+                onSelectGatewayDetail={(role) => {
+                  setSelectedGatewayRole(role);
+                  setActiveTab("gateways");
+                }}
+                onExitTestingMode={() => {
+                  void handleStopTestingMode();
+                }}
+                refreshing={isRunningChecks || checkingAllWorkers}
+              />
+            )}
+
+            {/* -------------------- TAB 2: GATEWAY MANAGEMENT -------------------- */}
+            {activeTab === "gateways" && (
+              <DeveloperGatewaysTab
+                settings={buildCurrentSettingsSnapshot()}
+                gatewayAUrl={gatewayUrlInput}
+                gatewayBUrl={backupBackendUrl}
+                gatewayAName={gatewayAName}
+                gatewayBName={gatewayBName}
+                gatewayApiKey={apiKey}
+                gatewayBackupApiKey={backupApiKey}
+                gatewayAdminKey={gatewayAdminKey}
+                adminKeyStatus={adminKeyStatus}
+                gatewayAProbe={serverProbes?.primary ?? null}
+                gatewayBProbe={serverProbes?.backup ?? null}
+                activeGatewayLabel={activeGatewayLabel}
+                autoSwitchToBackup={autoSwitchToBackup}
+                keepBackupAwake={keepBackupAwake}
+                onChangeGatewayAUrl={setGatewayUrlInput}
+                onChangeGatewayBUrl={setBackupBackendUrl}
+                onChangeGatewayAName={setGatewayAName}
+                onChangeGatewayBName={setGatewayBName}
+                onChangeGatewayApiKey={setApiKey}
+                onChangeGatewayBackupApiKey={setBackupApiKey}
+                onChangeGatewayAdminKey={setGatewayAdminKey}
+                onChangeAutoSwitch={setAutoSwitchToBackup}
+                onChangeKeepAwake={setKeepBackupAwake}
+                onSaveGateways={handleSaveGatewaysFromTab}
+                onTestConnection={handleTestClientConnection}
+                onSyncCluster={handleSyncGateways}
+                onBootstrapAdminKey={handleGenerateInitialAdminKey}
+                onRotateAdminKey={handleRotateAdminKey}
+                onRevokePreviousKey={handleRevokePreviousAdminKey}
+                onExportBundle={handleExportBundle}
+                onImportBundle={handleImportBundle}
+                testing={testStatus === "testing"}
+                saving={savingGateways}
+                syncing={syncingGateways}
+                selectedGatewayRole={selectedGatewayRole}
+                onSelectGatewayRole={setSelectedGatewayRole}
+              />
+            )}
+
+            {/* -------------------- TAB 3: WORKER MANAGEMENT -------------------- */}
+            {activeTab === "workers" && (
+              <DeveloperWorkersTab
+                workers={displayWorkers}
+                workerDrafts={ensuredWorkerDrafts}
+                testingMode={gatewaySummary?.testingMode ?? null}
+                selectedWorkerId={selectedWorkerId}
+                onSelectWorker={setSelectedWorkerId}
+                onUpdateDraft={handleUpdateWorkerDraft}
+                onSaveWorker={handleSaveWorker}
+                onResetDraft={handleResetWorkerDraft}
+                onCheckWorker={handleCheckSingleWorker}
+                onCheckAllWorkers={handleCheckAllWorkers}
+                onBulkEnableAll={() => handleBulkToggleWorkers(true)}
+                onBulkDisableAll={() => handleBulkToggleWorkers(false)}
+                onStartTestingMode={handleStartTestingMode}
+                onStopTestingMode={handleStopTestingMode}
+                savingWorkerId={workerBusyId}
+                checkingWorkerId={workerBusyId}
+                checkingAll={checkingAllWorkers}
+                bulkUpdating={bulkUpdatingWorkers}
+              />
+            )}
+
+            {/* -------------------- TAB 4: DOWNLOAD HISTORY -------------------- */}
+            {activeTab === "history" && (
+              <DeveloperHistoryTab
+                localHistory={downloadHistory}
+                gatewayAttributions={gatewayAttributions}
+                onRefreshGatewayAttributions={handleLoadAttributions}
+                loadingGatewayHistory={loadingGatewayHistory}
+              />
+            )}
+
+            {/* -------------------- TAB 5: LOGS -------------------- */}
+            {activeTab === "logs" && (
+              <DeveloperLogsTab
+                settings={buildCurrentSettingsSnapshot()}
+                gatewayAdminKey={gatewayAdminKey}
+                crashLog={crashLog}
+                networkLog={networkLog}
+              />
+            )}
+
+            {/* -------------------- TAB 6: DIAGNOSTICS -------------------- */}
+            {activeTab === "diagnostics" && (
+              <DeveloperDiagnosticsTab
+                summary={gatewaySummary}
+                workers={displayWorkers}
+                gatewayAProbe={serverProbes?.primary ?? null}
+                gatewayBProbe={serverProbes?.backup ?? null}
+                activeGatewayLabel={activeGatewayLabel}
+                serverDiagnostics={serverDiagnostics}
+                systemChecks={systemChecks}
+                isRunningChecks={isRunningChecks}
+                keepAliveStatus={keepAliveStatus}
+                speedTestRunning={speedTestRunning}
+                speedTestHistory={speedTestHistory}
+                latestSpeedTest={latestSpeedTest}
+                speedTestError={speedTestError}
+                speedTestUnsupportedMsg={speedTestUnsupportedMsg}
+                onRunSpeedTest={handleRunSpeedTest}
+                onRefreshDiagnostics={loadLocalDiagnostics}
+                isNative={isNative}
+              />
+            )}
+
+            {/* -------------------- TAB 7: SYSTEM SETTINGS -------------------- */}
+            {activeTab === "settings" && (
+              <DeveloperSettingsTab
+                gatewaySettings={gatewaySettings}
+                onChangeGatewaySettings={setGatewaySettings}
+                onSaveGatewaySettings={handleSaveGatewaySettings}
+                savingSettings={savingGatewaySettings}
+                settingsToast={gatewaySettingsToast}
+                gatewayAdminKey={gatewayAdminKey}
+                adminKeyStatus={adminKeyStatus}
+                onChangeGatewayAdminKey={setGatewayAdminKey}
+                onBootstrapAdminKey={handleGenerateInitialAdminKey}
+                onRotateAdminKey={handleRotateAdminKey}
+                onRevokePreviousKey={handleRevokePreviousAdminKey}
+                adminKeyBusy={adminKeyBusy}
+                adminKeyError={adminKeyError}
+                adminKeyFeedback={adminKeyFeedback}
+                generatedKeyReveal={generatedAdminKeyReveal}
+                onSyncCluster={handleSyncGateways}
+                onExportBundle={handleExportBundle}
+                onImportBundle={handleImportBundle}
+                syncingGateways={syncingGateways}
+                sessionMeta={sessionMeta}
+                storageBackend={storageBackend}
+                activeSessions={activeSessions}
+                onRegenerateTotp={handleRegenerateTotpFromTab}
+                onSignOut={handleSignOut}
+              />
+            )}
+          </div>
+        </main>
+      </div>
+
+      {/* Mobile Scrollable Bottom Tab Bar */}
+      <nav className="lg:hidden sticky bottom-0 z-20 bg-[#0d0d10]/95 backdrop-blur-md border-t border-neutral-800/90 px-2 py-1.5 pb-safe">
+        <div className="flex items-center gap-1 overflow-x-auto no-scrollbar">
+          {navTabs.map(({ id, label, Icon }) => {
+            const active = activeTab === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => {
+                  setActiveTab(id);
+                  if (id === "history") void handleLoadAttributions();
+                }}
+                className={`min-w-[68px] flex-1 min-h-[46px] px-2 rounded-xl flex flex-col items-center justify-center gap-0.5 text-[10px] font-semibold transition-colors shrink-0 cursor-pointer ${
+                  active
+                    ? "bg-indigo-600/20 text-indigo-300 border border-indigo-500/35"
+                    : "text-neutral-400 hover:text-white border border-transparent"
                 }`}
               >
                 <Icon className="w-4 h-4" />

@@ -17,7 +17,7 @@ import { BootSplash } from './components/BootSplash';
 import { FirstRunSetupModal, SETUP_COMPLETED_STORAGE_KEY } from './components/FirstRunSetupModal';
 import { DeveloperScreen } from './components/DeveloperScreen';
 import { AppSettings, AppUpdateInfo, DownloadHistoryItem, PlatformType } from './types';
-import { checkServerHealth, isSupportedUrl } from './services/api';
+import { checkServerHealth, isSupportedUrl, getLastDownloadAttribution } from './services/api';
 import { sanitizeMediaThumbnailSrc } from './utils/thumbnail';
 import { VideoDownloader } from './plugins/videoDownloader';
 import {
@@ -145,6 +145,7 @@ export default function App() {
 
   const [isWakingServer, setIsWakingServer] = useState(false);
   const [wakingAttempt, setWakingAttempt] = useState(1);
+  const [wakingMessage, setWakingMessage] = useState<string>('Connecting to server.');
 
   const [pendingUrl, setPendingUrl] = useState<string>('');
   const [detectedClipboardUrl, setDetectedClipboardUrl] = useState<string>('');
@@ -418,12 +419,20 @@ export default function App() {
     platform: PlatformType;
     fileName: string;
   }) => {
+    const attr = getLastDownloadAttribution();
     const newItem: DownloadHistoryItem = {
       ...item,
       thumbnail: sanitizeMediaThumbnailSrc(item.thumbnail) ?? '',
       id: Math.random().toString(36).substring(2, 9),
       downloadedAt: Date.now(),
       savedAt: Date.now(),
+      workerId: attr?.workerId,
+      workerName: attr?.workerName,
+      gatewayId: attr?.gatewayId,
+      requestId: attr?.requestId,
+      durationMs: attr?.durationMs,
+      status: 'success',
+      mediaType: item.quality === 'audio' ? 'audio' : 'video',
     };
     const updated = [newItem, ...history.filter((h) => h.url !== item.url)].slice(0, 200);
     setHistory(updated);
@@ -559,7 +568,7 @@ export default function App() {
 
       {/* Main View Area */}
       <main className="flex-1 w-full max-w-md mx-auto px-4 pt-3 overflow-x-clip">
-        <ServerWakingBanner isWaking={isWakingServer} attempt={wakingAttempt} />
+        <ServerWakingBanner isWaking={isWakingServer} attempt={wakingAttempt} message={wakingMessage} />
 
         {notifBanner && (
           <div className="mb-3 rounded-2xl border border-white/[0.1] bg-[#161616] px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs text-neutral-100">
@@ -584,6 +593,12 @@ export default function App() {
               onWakeServerStart={() => {
                 setIsWakingServer(true);
                 setWakingAttempt(1);
+                setWakingMessage('Connecting to server.');
+              }}
+              onWakeServerStatus={(status) => {
+                setIsWakingServer(true);
+                if (status.attempt > 0) setWakingAttempt(status.attempt);
+                if (status.message) setWakingMessage(status.message);
               }}
               onWakeServerEnd={() => {
                 setIsWakingServer(false);
@@ -642,6 +657,7 @@ export default function App() {
         settings={settings}
         onUpdateSettings={handleUpdateSettings}
         onRefreshHealth={refreshHealth}
+        downloadHistory={history}
       />
 
       {/* Bottom Navigation */}

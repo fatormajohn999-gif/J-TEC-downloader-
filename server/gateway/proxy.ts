@@ -286,9 +286,30 @@ export function createGatewayProxy(store: GatewayStore) {
     options: { upstreamPath: string; isLongDownload?: boolean }
   ) {
     const isLongDownload = Boolean(options.isLongDownload);
+    const isTestTraffic =
+      req.headers['x-omnidrop-test-mode'] === 'true' ||
+      Boolean(req.headers['x-omnidrop-force-worker']);
+    const forceWorkerRaw = req.headers['x-omnidrop-force-worker'];
+    const forceWorkerId =
+      typeof forceWorkerRaw === 'string' && forceWorkerRaw.trim()
+        ? (forceWorkerRaw.trim() as any)
+        : undefined;
+
     const idempotencyHeader = String(
       req.headers['x-idempotency-key'] || req.headers['x-request-id'] || ''
     ).trim();
+
+    const uniqueRequestId =
+      idempotencyHeader ||
+      `req_${store.nowFn().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+
+    const reqBodyObj = req.body && typeof req.body === 'object' ? req.body : {};
+    const quality = String((reqBodyObj as any).quality || 'best');
+    const isAudio = quality === 'audio';
+    const mediaType: 'video' | 'audio' = isAudio ? 'audio' : 'video';
+    const mediaTitle = String(
+      (reqBodyObj as any).title || (reqBodyObj as any).url || (isLongDownload ? 'Media Download' : 'Media Info')
+    ).slice(0, 100);
 
     if (isLongDownload && idempotencyHeader) {
       if (activeIdempotencyKeys.has(idempotencyHeader)) {
@@ -323,6 +344,8 @@ export function createGatewayProxy(store: GatewayStore) {
       const candidates = store.getInternalRankedCandidates({
         isLongDownload,
         advanceCursor: true,
+        isTestTraffic,
+        forceWorkerId,
       });
 
       if (candidates.length === 0) {
@@ -370,7 +393,7 @@ export function createGatewayProxy(store: GatewayStore) {
         }
 
         const worker = candidates[i];
-        const slot = store.tryAcquireWorkerSlot(worker.id, { isLongDownload });
+        const slot = store.tryAcquireWorkerSlot(worker.id, { isLongDownload, isTestTraffic });
         if (!slot.acquired) {
           if (slot.reason === 'WORKER_AT_CAPACITY') {
             lastFailureMessage = 'Workers are currently busy';
@@ -456,10 +479,10 @@ export function createGatewayProxy(store: GatewayStore) {
 
           // Forward non-retryable HTTP errors (e.g., 400, 403, 404, 429, 500) directly once headers arrive
           if (attempt.kind === 'direct_http_response') {
+            const elapsedMs = Number(process.hrtime.bigint() - attemptStartNs) / 1_000_000;
             if (statusCode >= 500) {
               store.recordProxyFailure(worker.id, `HTTP_${statusCode}`, `Worker returned HTTP ${statusCode}`, false);
             } else {
-              const elapsedMs = Number(process.hrtime.bigint() - attemptStartNs) / 1_000_000;
               store.recordProxySuccess(worker.id, elapsedMs);
             }
             res.status(statusCode);
@@ -467,7 +490,11 @@ export function createGatewayProxy(store: GatewayStore) {
               const val = upstreamRes.headers[hdr];
               if (val !== undefined) res.setHeader(hdr, val);
             }
+            res.setHeader('X-OmniDrop-Request-Id', uniqueRequestId);
             res.setHeader('X-OmniDrop-Worker', worker.id);
+            res.setHeader('X-OmniDrop-Worker-Name', worker.name);
+            res.setHeader('X-OmniDrop-Gateway', store.meta.instanceId);
+            res.setHeader('X-OmniDrop-Duration-Ms', String(Math.round(elapsedMs)));
             upstreamRes.on('end', releaseSlotOnce);
             upstreamRes.on('close', releaseSlotOnce);
             upstreamRes.on('error', () => {
@@ -487,7 +514,10 @@ export function createGatewayProxy(store: GatewayStore) {
             const val = upstreamRes.headers[hdr];
             if (val !== undefined) res.setHeader(hdr, val);
           }
+          res.setHeader('X-OmniDrop-Request-Id', uniqueRequestId);
           res.setHeader('X-OmniDrop-Worker', worker.id);
+          res.setHeader('X-OmniDrop-Worker-Name', worker.name);
+          res.setHeader('X-OmniDrop-Gateway', store.meta.instanceId);
 
           let streamFinishedCleanly = false;
           let streamFailed = false;
@@ -517,6 +547,25 @@ export function createGatewayProxy(store: GatewayStore) {
                   'Upstream stream ended before completion',
                   false
                 );
+                if (isLongDownload) {
+                  store.appendAttribution({
+                    requestId: uniqueRequestId,
+                    timestamp: store.nowFn(),
+                    durationMs: Math.round(Number(process.hrtime.bigint() - attemptStartNs) / 1_000_000),
+                    mediaTitle,
+                    mediaType,
+                    quality,
+                    platform: String((reqBodyObj as any).platform || 'video'),
+                    gatewayId: store.meta.instanceId,
+                    gatewayName: `Gateway (${store.meta.instanceId})`,
+                    workerId: worker.id,
+                    workerName: worker.name,
+                    status: 'failed',
+                    statusCode: 500,
+                    errorCode: 'MID_STREAM_TRUNCATED',
+                    errorMessage: 'Upstream stream ended before completion',
+                  });
+                }
                 if (!res.writableEnded) {
                   res.destroy(new Error('Upstream stream terminated early'));
                 }
@@ -527,6 +576,23 @@ export function createGatewayProxy(store: GatewayStore) {
               streamFinishedCleanly = true;
               const elapsedMs = Number(process.hrtime.bigint() - attemptStartNs) / 1_000_000;
               store.recordProxySuccess(worker.id, elapsedMs);
+              if (isLongDownload) {
+                store.appendAttribution({
+                  requestId: uniqueRequestId,
+                  timestamp: store.nowFn(),
+                  durationMs: Math.round(elapsedMs),
+                  mediaTitle,
+                  mediaType,
+                  quality,
+                  platform: String((reqBodyObj as any).platform || 'video'),
+                  gatewayId: store.meta.instanceId,
+                  gatewayName: `Gateway (${store.meta.instanceId})`,
+                  workerId: worker.id,
+                  workerName: worker.name,
+                  status: 'success',
+                  statusCode,
+                });
+              }
               res.off('close', onClientCloseDuringStream);
               finalize();
             });
@@ -540,6 +606,25 @@ export function createGatewayProxy(store: GatewayStore) {
                 'Stream error after response headers were sent',
                 false
               );
+              if (isLongDownload) {
+                store.appendAttribution({
+                  requestId: uniqueRequestId,
+                  timestamp: store.nowFn(),
+                  durationMs: Math.round(Number(process.hrtime.bigint() - attemptStartNs) / 1_000_000),
+                  mediaTitle,
+                  mediaType,
+                  quality,
+                  platform: String((reqBodyObj as any).platform || 'video'),
+                  gatewayId: store.meta.instanceId,
+                  gatewayName: `Gateway (${store.meta.instanceId})`,
+                  workerId: worker.id,
+                  workerName: worker.name,
+                  status: 'failed',
+                  statusCode: 500,
+                  errorCode: (err as NodeJS.ErrnoException)?.code || 'MID_STREAM_ERROR',
+                  errorMessage: 'Stream error after response headers were sent',
+                });
+              }
               workerReq.destroy();
               upstreamRes.destroy();
               if (!res.writableEnded) {
@@ -572,6 +657,25 @@ export function createGatewayProxy(store: GatewayStore) {
       }
 
       if (!res.headersSent) {
+        if (isLongDownload) {
+          store.appendAttribution({
+            requestId: uniqueRequestId,
+            timestamp: store.nowFn(),
+            durationMs: 0,
+            mediaTitle,
+            mediaType,
+            quality,
+            platform: String((reqBodyObj as any).platform || 'video'),
+            gatewayId: store.meta.instanceId,
+            gatewayName: `Gateway (${store.meta.instanceId})`,
+            workerId: (candidates[0]?.id || 'worker-01') as any,
+            workerName: candidates[0]?.name || 'All Workers',
+            status: 'failed',
+            statusCode: lastStatus,
+            errorCode: attemptsMade === 0 ? 'WORKERS_AT_CAPACITY' : 'ALL_WORKERS_UNAVAILABLE',
+            errorMessage: lastFailureMessage,
+          });
+        }
         if (lastStatus === 503) {
           res.setHeader('Retry-After', '3');
         }

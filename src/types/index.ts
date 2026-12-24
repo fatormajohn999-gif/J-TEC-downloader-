@@ -55,6 +55,14 @@ export interface DownloadHistoryItem {
   fileName?: string;
   savedAt?: number;
   fileUri?: string;
+  workerId?: WorkerId;
+  workerName?: string;
+  gatewayId?: string;
+  requestId?: string;
+  durationMs?: number;
+  status?: 'success' | 'failed';
+  mediaType?: 'video' | 'audio';
+  errorMessage?: string;
 }
 
 export type AccentTheme = 'orange' | 'purple' | 'green' | 'amber' | 'red';
@@ -67,8 +75,10 @@ export interface AppSettings {
   gatewayUrl?: string;
   backendUrl: string;
   apiKey: string;
+  gatewayAName?: string;
   backupBackendUrl?: string;
   backupApiKey?: string;
+  gatewayBName?: string;
   autoSwitchToBackup?: boolean;
   keepBackupAwake?: boolean;
   defaultQuality: string;
@@ -138,6 +148,8 @@ export interface WorkerHealthHistoryEntry {
   errorCode?: string | null;
 }
 
+export type BackendType = 'node_express' | 'python_fastapi' | 'unknown';
+
 export interface GatewayWorkerView {
   slot: 1 | 2 | 3 | 4;
   id: WorkerId;
@@ -148,6 +160,7 @@ export interface GatewayWorkerView {
   enabled: boolean;
   priority: number;
   maxConcurrentRequests?: number;
+  backendType?: BackendType;
   healthStatus: WorkerHealthStatus;
   circuitState?: CircuitBreakerState;
   activeRequests?: number;
@@ -187,6 +200,59 @@ export interface GatewayConfigSettings {
   perWorkerMaxConcurrent?: number;
 }
 
+export interface TestingModeInfo {
+  active: boolean;
+  targetWorkerId: WorkerId | null;
+  targetWorkerName?: string | null;
+  startedAt?: number | null;
+  previousStrategy?: GatewayRoutingStrategy | null;
+}
+
+export interface ServerLogItem {
+  id: string;
+  timestamp: number;
+  serverId: string;
+  serverName: string;
+  eventType:
+    | 'health_check'
+    | 'download_started'
+    | 'download_completed'
+    | 'download_failed'
+    | 'info_request'
+    | 'routing_event'
+    | 'circuit_breaker'
+    | 'admin_action';
+  level: 'info' | 'warn' | 'error';
+  message: string;
+  requestId?: string;
+  mediaTitle?: string;
+  mediaType?: 'video' | 'audio';
+  durationMs?: number;
+  statusCode?: number;
+  errorCode?: string;
+  details?: Record<string, unknown>;
+  isLocalEvent?: boolean;
+}
+
+export interface DownloadAttributionItem {
+  requestId: string;
+  timestamp: number;
+  durationMs: number;
+  mediaTitle: string;
+  mediaType: 'video' | 'audio';
+  quality: string;
+  platform: string;
+  gatewayId: string;
+  gatewayName: string;
+  workerId: WorkerId;
+  workerName: string;
+  status: 'success' | 'failed' | 'in_progress';
+  statusCode?: number;
+  errorCode?: string;
+  errorMessage?: string;
+  bytesTransferred?: number;
+}
+
 export interface GatewaySummaryData {
   instanceId?: string;
   overallStatus: 'healthy' | 'degraded' | 'offline' | 'unconfigured';
@@ -206,6 +272,7 @@ export interface GatewaySummaryData {
   totalErrors: number;
   avgLatencyMs: number | null;
   lastUpdatedAt: number;
+  testingMode?: TestingModeInfo;
 }
 
 export interface GatewayAdminKeyStatus {

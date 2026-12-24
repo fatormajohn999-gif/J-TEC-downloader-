@@ -19,7 +19,15 @@ data class HttpResponseData(
     val isNoInternet: Boolean = false,
     val isConnectionError: Boolean = false,
     val friendlyError: String = "",
-    val locationHeader: String? = headers["location"]
+    val locationHeader: String? = headers["location"],
+    val connectDurationMs: Long = 0L,
+    val ttfbMs: Long = 0L,
+    val isDnsFailure: Boolean = false,
+    val errorCategory: String = "",
+    val activeTransport: String = "unknown",
+    val serverState: String = "unknown",
+    val retryCount: Int = 0,
+    val failoverUsed: Boolean = false
 ) {
     fun bodyText(): String = bodyBytes?.toString(Charsets.UTF_8) ?: errorBody ?: ""
 }

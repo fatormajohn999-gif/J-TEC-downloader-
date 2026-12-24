@@ -79,6 +79,8 @@ export interface GatewaySettings {
   perWorkerMaxConcurrent: number;
 }
 
+export type BackendType = 'node_express' | 'python_fastapi' | 'unknown';
+
 export interface WorkerNodeConfig {
   slot: WorkerSlot;
   id: WorkerId;
@@ -88,6 +90,7 @@ export interface WorkerNodeConfig {
   enabled: boolean;
   priority: number;
   maxConcurrentRequests?: number;
+  backendType?: BackendType;
 }
 
 export interface WorkerNodeRuntime {
@@ -129,6 +132,7 @@ export interface WorkerNodePublicView {
   enabled: boolean;
   priority: number;
   maxConcurrentRequests?: number;
+  backendType?: BackendType;
   healthStatus: WorkerHealthStatus;
   circuitState: CircuitBreakerState;
   activeRequests: number;
@@ -159,6 +163,63 @@ export interface WorkerNodeUpdateInput {
   enabled?: boolean;
   priority?: number;
   maxConcurrentRequests?: number;
+  backendType?: BackendType;
+}
+
+export type ServerLogEventType =
+  | 'health_check'
+  | 'download_started'
+  | 'download_completed'
+  | 'download_failed'
+  | 'info_request'
+  | 'routing_event'
+  | 'circuit_breaker'
+  | 'admin_action';
+
+export type ServerLogLevel = 'info' | 'warn' | 'error';
+
+export interface ServerLogEntry {
+  id: string;
+  timestamp: number;
+  serverId: string; // e.g. 'worker-01', 'gateway-a'
+  serverName: string;
+  eventType: ServerLogEventType;
+  level: ServerLogLevel;
+  message: string;
+  requestId?: string;
+  mediaTitle?: string;
+  mediaType?: 'video' | 'audio';
+  durationMs?: number;
+  statusCode?: number;
+  errorCode?: string;
+  details?: Record<string, unknown>;
+}
+
+export interface DownloadAttributionRecord {
+  requestId: string;
+  timestamp: number;
+  durationMs: number;
+  mediaTitle: string;
+  mediaType: 'video' | 'audio';
+  quality: string;
+  platform: string;
+  gatewayId: string;
+  gatewayName: string;
+  workerId: WorkerId;
+  workerName: string;
+  status: 'success' | 'failed' | 'in_progress';
+  statusCode?: number;
+  errorCode?: string;
+  errorMessage?: string;
+  bytesTransferred?: number;
+}
+
+export interface TestingModeState {
+  active: boolean;
+  targetWorkerId: WorkerId | null;
+  targetWorkerName?: string | null;
+  startedAt?: number | null;
+  previousStrategy?: GatewayRoutingStrategy | null;
 }
 
 export interface GatewaySummary {
@@ -180,6 +241,7 @@ export interface GatewaySummary {
   totalErrors: number;
   avgLatencyMs: number | null;
   lastUpdatedAt: number;
+  testingMode?: TestingModeState;
 }
 
 export interface PersistedGatewayConfig {
@@ -188,4 +250,7 @@ export interface PersistedGatewayConfig {
   settings: GatewaySettings;
   servers: WorkerNodeConfig[];
   adminKey?: PersistedGatewayAdminKeyState;
+  testingMode?: TestingModeState;
+  attributions?: DownloadAttributionRecord[];
+  logs?: ServerLogEntry[];
 }

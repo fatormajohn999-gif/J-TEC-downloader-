@@ -188,6 +188,7 @@ export function createGatewayAdminRouter(options: GatewayAdminRouterOptions): Ro
           typeof req.body?.maxConcurrentRequests === 'number'
             ? req.body.maxConcurrentRequests
             : undefined,
+        backendType: typeof req.body?.backendType === 'string' ? req.body.backendType : undefined,
       });
       return res.json({
         server: updated,
@@ -198,6 +199,78 @@ export function createGatewayAdminRouter(options: GatewayAdminRouterOptions): Ro
         error: err instanceof Error ? err.message : 'Invalid server configuration',
       });
     }
+  });
+
+  router.post('/workers/bulk-enable', (_req: Request, res: Response) => {
+    const servers = store.bulkSetWorkersEnabled(true);
+    return res.json({
+      servers,
+      summary: store.getGatewaySummary(),
+    });
+  });
+
+  router.post('/workers/bulk-disable', (_req: Request, res: Response) => {
+    const servers = store.bulkSetWorkersEnabled(false);
+    return res.json({
+      servers,
+      summary: store.getGatewaySummary(),
+    });
+  });
+
+  router.get('/testing-mode', (_req: Request, res: Response) => {
+    return res.json({
+      testingMode: store.getTestingMode(),
+    });
+  });
+
+  router.post('/testing-mode/start', (req: Request, res: Response) => {
+    const workerId = String(req.body?.workerId || '').trim();
+    try {
+      const state = store.setTestingMode(true, workerId as any);
+      return res.json({
+        ok: true,
+        testingMode: state,
+        summary: store.getGatewaySummary(),
+      });
+    } catch (err) {
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to start testing mode',
+      });
+    }
+  });
+
+  router.post('/testing-mode/stop', (_req: Request, res: Response) => {
+    const state = store.setTestingMode(false);
+    return res.json({
+      ok: true,
+      testingMode: state,
+      summary: store.getGatewaySummary(),
+    });
+  });
+
+  router.get('/logs', (req: Request, res: Response) => {
+    const query = {
+      serverId: typeof req.query.serverId === 'string' ? req.query.serverId : undefined,
+      eventType: typeof req.query.eventType === 'string' ? req.query.eventType : undefined,
+      level: typeof req.query.level === 'string' ? req.query.level : undefined,
+      search: typeof req.query.search === 'string' ? req.query.search : undefined,
+      page: Number(req.query.page) || 1,
+      limit: Number(req.query.limit) || 25,
+    };
+    return res.json(store.getServerLogs(query));
+  });
+
+  router.get('/attribution', (req: Request, res: Response) => {
+    const query = {
+      workerId: typeof req.query.workerId === 'string' ? req.query.workerId : undefined,
+      gatewayId: typeof req.query.gatewayId === 'string' ? req.query.gatewayId : undefined,
+      mediaType: typeof req.query.mediaType === 'string' ? req.query.mediaType : undefined,
+      status: typeof req.query.status === 'string' ? req.query.status : undefined,
+      search: typeof req.query.search === 'string' ? req.query.search : undefined,
+      page: Number(req.query.page) || 1,
+      limit: Number(req.query.limit) || 25,
+    };
+    return res.json(store.getAttributionRecords(query));
   });
 
   router.post('/settings', (req: Request, res: Response) => {

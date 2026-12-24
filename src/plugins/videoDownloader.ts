@@ -22,6 +22,9 @@ export interface NetworkStatusResult {
   isMobileData: boolean;
   isMetered: boolean;
   transport: 'wifi' | 'cellular' | 'ethernet' | 'unknown';
+  isConnected?: boolean;
+  isValidated?: boolean;
+  isRoaming?: boolean;
 }
 
 export interface StorageUsageResult {
@@ -143,7 +146,21 @@ export interface VideoDownloaderPlugin {
     backupBackendUrl?: string;
     backupApiKey?: string;
     autoSwitchToBackup?: boolean;
-  }): Promise<{ fileName: string; usedServer?: 'primary' | 'backup' }>;
+    skipInfoPrefetch?: boolean;
+    cachedPlatform?: string;
+    cachedUploader?: string;
+    cachedThumbnail?: string;
+    cachedQualities?: string[];
+    cachedDuration?: number;
+  }): Promise<{
+    fileName: string;
+    usedServer?: 'primary' | 'backup';
+    requestId?: string;
+    bytesDownloaded?: number;
+    durationMs?: number;
+    failoverUsed?: boolean;
+  }>;
+  cancelDownload(options?: { url?: string }): Promise<{ cancelled: boolean }>;
   getNativeHistory(): Promise<{ history: DownloadHistoryItem[] }>;
   clearNativeHistory(): Promise<{ cleared: boolean }>;
   getFailedLinks(): Promise<{ failedLinks: FailedDownloadItem[] }>;
@@ -221,6 +238,46 @@ export interface VideoDownloaderPlugin {
     isOffline: boolean;
     serverRole: 'primary' | 'backup';
     baseUrl: string;
+    connectDurationMs?: number;
+    ttfbMs?: number;
+    errorCategory?: string;
+    isConnectTimeout?: boolean;
+    isDnsFailure?: boolean;
+    isConnectionError?: boolean;
+    transport?: string;
+    serverState?: string;
+  }>;
+  nativeApiRequest(options: {
+    endpoint: '/health' | '/api/health' | '/info' | '/api/info';
+    method?: 'GET' | 'POST';
+    headers?: Record<string, string>;
+    body?: string;
+    connectTimeoutMs?: number;
+    readTimeoutMs?: number;
+    allowFailover?: boolean;
+    targetRole?: 'primary' | 'backup';
+  }): Promise<{
+    ok: boolean;
+    missingConfig?: boolean;
+    unsupportedWeb?: boolean;
+    status: number | null;
+    contentType: string | null;
+    body: string;
+    elapsedMs: number;
+    connectDurationMs?: number;
+    ttfbMs?: number;
+    isTimeout: boolean;
+    isConnectTimeout?: boolean;
+    isDnsFailure?: boolean;
+    isConnectionError?: boolean;
+    isOffline: boolean;
+    errorCategory?: string;
+    serverState?: string;
+    transport?: string;
+    serverRole: 'primary' | 'backup';
+    baseUrl: string;
+    failoverUsed?: boolean;
+    friendlyError?: string;
   }>;
   addListener(
     eventName: 'onUrlReceived',
@@ -446,6 +503,7 @@ const VideoDownloaderWeb: VideoDownloaderPlugin = {
     return { requested: false };
   },
   async getNetworkStatus() {
+    const isConnected = typeof navigator !== 'undefined' ? navigator.onLine !== false : true;
     try {
       const nav = navigator as any;
       const conn = nav?.connection || nav?.mozConnection || nav?.webkitConnection;
@@ -456,10 +514,20 @@ const VideoDownloaderWeb: VideoDownloaderPlugin = {
           isMobileData: isCellular,
           isMetered: isCellular || Boolean(conn.saveData),
           transport: connType === 'wifi' ? 'wifi' : connType === 'cellular' ? 'cellular' : connType === 'ethernet' ? 'ethernet' : 'unknown',
+          isConnected,
+          isValidated: isConnected,
+          isRoaming: false,
         };
       }
     } catch {}
-    return { isMobileData: false, isMetered: false, transport: 'unknown' };
+    return {
+      isMobileData: false,
+      isMetered: false,
+      transport: 'unknown',
+      isConnected,
+      isValidated: isConnected,
+      isRoaming: false,
+    };
   },
   async getStorageUsage() {
     return {
@@ -505,6 +573,9 @@ const VideoDownloaderWeb: VideoDownloaderPlugin = {
   },
   async downloadAndSave() {
     throw new Error('downloadAndSave native method is only available on Android platform.');
+  },
+  async cancelDownload() {
+    return { cancelled: false };
   },
   async getNativeHistory() {
     return { history: [] };
@@ -746,6 +817,21 @@ const VideoDownloaderWeb: VideoDownloaderPlugin = {
     }
   },
   async nativeDevRequest() {
+    return {
+      ok: false,
+      missingConfig: false,
+      unsupportedWeb: true,
+      status: null,
+      contentType: null,
+      body: '',
+      elapsedMs: 0,
+      isTimeout: false,
+      isOffline: false,
+      serverRole: 'primary' as const,
+      baseUrl: '',
+    };
+  },
+  async nativeApiRequest() {
     return {
       ok: false,
       missingConfig: false,

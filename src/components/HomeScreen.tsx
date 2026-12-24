@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Clipboard,
   Download,
@@ -16,7 +16,18 @@ import {
 } from 'lucide-react';
 import { Capacitor } from '@capacitor/core';
 import { VideoInfo, AppSettings, PlatformType, DownloadHistoryItem, FailedDownloadItem } from '../types';
-import { isSupportedUrl, fetchVideoInfo, downloadVideoFile, wakeUpServerUntilReady, normalizeUrl, resolveEffectiveQuality } from '../services/api';
+import {
+  isSupportedUrl,
+  fetchVideoInfo,
+  downloadVideoFile,
+  wakeUpServerUntilReady,
+  normalizeUrl,
+  resolveEffectiveQuality,
+  shouldTriggerServerWake,
+  isCancelledError,
+  OmniDropNetworkError,
+  WakeUpStatus,
+} from '../services/api';
 import { VideoDownloader } from '../plugins/videoDownloader';
 import { EmptyState } from './EmptyState';
 import { MediaThumbnail } from './MediaThumbnail';
@@ -36,6 +47,7 @@ interface HomeScreenProps {
   pendingUrl?: string;
   onClearPendingUrl?: () => void;
   onWakeServerStart: () => void;
+  onWakeServerStatus?: (status: WakeUpStatus) => void;
   onWakeServerEnd: () => void;
   recentDownloads?: DownloadHistoryItem[];
 }
@@ -53,6 +65,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   pendingUrl,
   onClearPendingUrl,
   onWakeServerStart,
+  onWakeServerStatus,
   onWakeServerEnd,
   recentDownloads = [],
 }) => {
@@ -70,6 +83,9 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   const [downloadSpeedMb, setDownloadSpeedMb] = useState<number>(0);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
+  const [inlineStatus, setInlineStatus] = useState<string | null>(null);
+  const activeAbortRef = useRef<AbortController | null>(null);
+  const activeDownloadUrlRef = useRef<string>('');
 
   const [duplicateDialog, setDuplicateDialog] = useState<{
     open: boolean;
@@ -130,6 +146,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
     return () => {
       window.removeEventListener('focus', onFocus);
       if (hFailed && typeof hFailed.remove === 'function') hFailed.remove();
+      activeAbortRef.current?.abort();
     };
   }, [loadFailedLinks, refreshNetworkStatus]);
 
@@ -177,11 +194,24 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
     }
   };
 
+  const handleCancelActive = useCallback(() => {
+    if (activeAbortRef.current) {
+      activeAbortRef.current.abort();
+      activeAbortRef.current = null;
+    }
+    if (isNative && activeDownloadUrlRef.current) {
+      VideoDownloader.cancelDownload({ url: activeDownloadUrlRef.current }).catch(() => {});
+    }
+    setInlineStatus(null);
+  }, [isNative]);
+
   const handleClear = () => {
+    handleCancelActive();
     setInputUrl('');
     setVideoInfo(null);
     setErrorMessage(null);
     setSuccessMessage(null);
+    setInlineStatus(null);
     setDuplicateDialog(null);
   };
 
@@ -204,36 +234,83 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
       return;
     }
 
+    handleCancelActive();
+    const controller = new AbortController();
+    activeAbortRef.current = controller;
+
     setErrorMessage(null);
     setSuccessMessage(null);
+    setInlineStatus('Connecting to server.');
     setDuplicateDialog(null);
     setIsLoadingInfo(true);
 
     try {
-      const info = await fetchVideoInfo(url, settings);
+      const info = await fetchVideoInfo(url, settings, {
+        signal: controller.signal,
+        onStatus: (statusMsg) => setInlineStatus(statusMsg),
+      });
       setVideoInfo(info);
+      setInlineStatus(null);
     } catch (err: any) {
-      const msg = err.message || 'Could not load video info';
-      if (msg.includes('waking up') || msg.includes('timeout') || msg.includes('Failed to fetch')) {
+      if (isCancelledError(err) || controller.signal.aborted) {
+        setInlineStatus(null);
+        return;
+      }
+      if (shouldTriggerServerWake(err)) {
         onWakeServerStart();
-        const wokeUp = await wakeUpServerUntilReady(settings);
+        setInlineStatus('Server is waking up.');
+        const wokeUp = await wakeUpServerUntilReady(
+          settings,
+          (attempt) => {
+            onWakeServerStatus?.({
+              phase: attempt <= 1 ? 'connecting' : 'waking',
+              attempt,
+              maxAttempts: 24,
+              elapsedMs: 0,
+              message: attempt <= 1 ? 'Connecting to server.' : 'Server is waking up.',
+            });
+          },
+          {
+            signal: controller.signal,
+            onStatus: (status) => {
+              setInlineStatus(status.message);
+              onWakeServerStatus?.(status);
+            },
+          }
+        );
         onWakeServerEnd();
+        if (controller.signal.aborted) {
+          setInlineStatus(null);
+          return;
+        }
         if (wokeUp) {
           try {
-            const retryInfo = await fetchVideoInfo(url, settings);
+            setInlineStatus('Connection established.');
+            const retryInfo = await fetchVideoInfo(url, settings, {
+              signal: controller.signal,
+              onStatus: (statusMsg) => setInlineStatus(statusMsg),
+            });
             setVideoInfo(retryInfo);
-            setIsLoadingInfo(false);
+            setInlineStatus(null);
             return;
           } catch (retryErr: any) {
-            setErrorMessage(retryErr.message || 'Could not load video details right now.');
+            setInlineStatus(null);
+            if (!isCancelledError(retryErr)) {
+              setErrorMessage(retryErr?.message || 'Could not load video details right now.');
+            }
           }
         } else {
+          setInlineStatus(null);
           setErrorMessage('Could not reach the download service. Please check your connection and try again.');
         }
       } else {
-        setErrorMessage(msg);
+        setInlineStatus(null);
+        setErrorMessage(err?.message || 'Could not load video info');
       }
     } finally {
+      if (activeAbortRef.current === controller) {
+        activeAbortRef.current = null;
+      }
       setIsLoadingInfo(false);
     }
   };
@@ -280,12 +357,18 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
       }
     }
 
+    handleCancelActive();
+    const downloadController = new AbortController();
+    activeAbortRef.current = downloadController;
+    activeDownloadUrlRef.current = targetUrl;
+
     setIsDownloading(true);
     setDownloadProgress(10);
-    setDownloadStatusText('Connecting...');
+    setDownloadStatusText('Connecting to server.');
     setDownloadSpeedMb(0);
     setErrorMessage(null);
     setSuccessMessage(null);
+    setInlineStatus(null);
     setDuplicateDialog(null);
     setMobileDataConfirm(null);
 
@@ -320,6 +403,10 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
           if (typeof speedMb === 'number' && speedMb >= 0) {
             setDownloadSpeedMb(speedMb);
           }
+        },
+        {
+          cachedVideoInfo: videoInfo,
+          signal: downloadController.signal,
         }
       );
 
@@ -329,7 +416,11 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
       try {
         fileName = await runDownload(effectiveQuality);
       } catch (firstErr: any) {
-        if (fallbackAllowed && effectiveQuality !== 'best') {
+        const isFormatClientError =
+          firstErr instanceof OmniDropNetworkError &&
+          firstErr.code === 'HTTP_CLIENT_ERROR' &&
+          (firstErr.status === 400 || firstErr.status === 404 || firstErr.status === 422);
+        if (isFormatClientError && fallbackAllowed && effectiveQuality !== 'best' && effectiveQuality !== 'audio') {
           usedQuality = 'best';
           setDownloadStatusText('Using best available quality...');
           fileName = await runDownload('best');
@@ -360,17 +451,26 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
 
       setSuccessMessage(`Saved ${fileName}`);
     } catch (err: any) {
-      const msg = err?.message || 'Download failed. Please check your internet connection.';
-      setErrorMessage(msg);
-      if (settings.notifyDownloadFail !== false) {
-        try {
-          await VideoDownloader.showDownloadFailedNotification({
-            title: 'Download failed',
-            message: msg.substring(0, 120),
-          });
-        } catch {}
+      if (isCancelledError(err) || downloadController.signal.aborted) {
+        setErrorMessage(null);
+        setDownloadStatusText('Cancelled');
+      } else {
+        const msg = err?.message || 'Download failed. Please check your internet connection.';
+        setErrorMessage(msg);
+        if (settings.notifyDownloadFail !== false) {
+          try {
+            await VideoDownloader.showDownloadFailedNotification({
+              title: 'Download failed',
+              message: msg.substring(0, 120),
+            });
+          } catch {}
+        }
       }
     } finally {
+      if (activeAbortRef.current === downloadController) {
+        activeAbortRef.current = null;
+      }
+      activeDownloadUrlRef.current = '';
       setIsDownloading(false);
       setDownloadSpeedMb(0);
     }
@@ -572,41 +672,53 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         )}
 
         {/* Primary Download CTA */}
-        <button
-          type="button"
-          onClick={() => {
-            if (!videoInfo && inputUrl.trim()) {
-              inspectUrl();
-            } else {
-              handleStartDownload();
-            }
-          }}
-          disabled={isLoadingInfo || isDownloading}
-          className="vis-btn w-full py-3.5 rounded-xl flex items-center justify-center gap-2 text-sm disabled:opacity-50"
-        >
-          {isLoadingInfo ? (
-            <>
-              <Loader2 className="w-4 h-4 animate-spin" />
-              <span>Checking link...</span>
-            </>
-          ) : isDownloading ? (
-            <>
-              <Loader2 className="w-4 h-4 animate-spin" />
-              <span>{videoInfo?.type === 'photo' ? 'Saving photos...' : 'Downloading...'}</span>
-            </>
-          ) : (
-            <>
-              {videoInfo?.type === 'photo' ? <Images className="w-4 h-4" /> : <Download className="w-4 h-4" />}
-              <span>
-                {videoInfo
-                  ? videoInfo.type === 'photo'
-                    ? 'Save Photos'
-                    : 'Download Video'
-                  : 'Download'}
-              </span>
-            </>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              if (!videoInfo && inputUrl.trim()) {
+                inspectUrl();
+              } else {
+                handleStartDownload();
+              }
+            }}
+            disabled={isLoadingInfo || isDownloading}
+            className="vis-btn flex-1 py-3.5 rounded-xl flex items-center justify-center gap-2 text-sm disabled:opacity-50"
+          >
+            {isLoadingInfo ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" />
+                <span className="truncate">{inlineStatus || 'Checking link...'}</span>
+              </>
+            ) : isDownloading ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" />
+                <span>{videoInfo?.type === 'photo' ? 'Saving photos...' : 'Downloading...'}</span>
+              </>
+            ) : (
+              <>
+                {videoInfo?.type === 'photo' ? <Images className="w-4 h-4" /> : <Download className="w-4 h-4" />}
+                <span>
+                  {videoInfo
+                    ? videoInfo.type === 'photo'
+                      ? 'Save Photos'
+                      : 'Download Video'
+                    : 'Download'}
+                </span>
+              </>
+            )}
+          </button>
+          {(isLoadingInfo || isDownloading) && (
+            <button
+              type="button"
+              onClick={handleCancelActive}
+              className="vis-btn-secondary px-3.5 py-3.5 rounded-xl text-xs font-medium text-neutral-300 hover:text-white shrink-0"
+              aria-label="Cancel"
+            >
+              Cancel
+            </button>
           )}
-        </button>
+        </div>
 
         {/* Feedback banners */}
         {errorMessage && (

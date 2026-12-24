@@ -636,6 +636,10 @@ export function createWorkerApp(options: WorkerAppOptions = {}) {
       res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
       res.setHeader('Content-Type', contentType);
       res.setHeader('Content-Length', stat.size);
+      res.setHeader('X-OmniDrop-Request-Id', uniqueId);
+      res.setHeader('X-OmniDrop-Worker', (env.WORKER_ID || 'worker-01').trim());
+      res.setHeader('X-OmniDrop-Worker-Name', (env.WORKER_NAME || 'Worker 01').trim());
+      res.setHeader('X-OmniDrop-Gateway', 'direct-worker');
 
       const fileStream = fs.createReadStream(foundPath);
       const finishStreamCleanup = () => {

@@ -13,8 +13,83 @@ import {
   GatewayAdminKeyStatus,
   GatewayAdminKeyGeneratedResult,
   WorkerId,
+  ServerLogItem,
+  DownloadAttributionItem,
+  TestingModeInfo,
+  BackendType,
 } from '../types';
 import { VideoDownloader } from '../plugins/videoDownloader';
+import {
+  NetworkErrorCode,
+  NetworkOriginHint,
+  WakePhase,
+  WakeUpStatus,
+  NetworkDiagnosticEntry,
+  OmniDropNetworkError,
+  isRetryableCode,
+  shouldWakeCode,
+  shouldFailoverCode,
+  inferOriginHint,
+  shouldTriggerServerWake,
+  isRetryableNetworkError,
+  isCancelledError,
+  classifyHttpStatus,
+  classifyRawError,
+  formatWakeStatusMessage,
+  computeBackoffDelayMs,
+  sleepWithAbort,
+  MovingWindowSpeedTracker,
+  recordClientNetworkDiagnostic,
+  formatDiagnosticLine,
+  getRecentNetworkDiagnostics,
+  clearMemoryNetworkDiagnostics,
+} from './networkReliability';
+
+export type {
+  NetworkErrorCode,
+  NetworkOriginHint,
+  WakePhase,
+  WakeUpStatus,
+  NetworkDiagnosticEntry,
+};
+export {
+  OmniDropNetworkError,
+  isRetryableCode,
+  shouldWakeCode,
+  shouldFailoverCode,
+  inferOriginHint,
+  shouldTriggerServerWake,
+  isRetryableNetworkError,
+  isCancelledError,
+  classifyHttpStatus,
+  classifyRawError,
+  formatWakeStatusMessage,
+  computeBackoffDelayMs,
+  sleepWithAbort,
+  MovingWindowSpeedTracker,
+  recordClientNetworkDiagnostic,
+  formatDiagnosticLine,
+  getRecentNetworkDiagnostics,
+  clearMemoryNetworkDiagnostics,
+};
+
+function getActiveTransportHint(): string {
+  try {
+    const nav = typeof navigator !== 'undefined' ? (navigator as any) : null;
+    const conn = nav?.connection || nav?.mozConnection || nav?.webkitConnection;
+    const type = String(conn?.type || '').toLowerCase();
+    if (type === 'wifi' || type === 'cellular' || type === 'ethernet') return type;
+  } catch {}
+  return 'unknown';
+}
+
+function isBrowserOffline(): boolean {
+  try {
+    return typeof navigator !== 'undefined' && navigator.onLine === false;
+  } catch {
+    return false;
+  }
+}
 
 export const SUPPORTED_DOMAINS = [
   'tiktok.com',
@@ -392,6 +467,14 @@ export interface NativeDevRequestResult {
   isOffline: boolean;
   serverRole: 'primary' | 'backup';
   baseUrl: string;
+  connectDurationMs?: number;
+  ttfbMs?: number;
+  errorCategory?: string;
+  isConnectTimeout?: boolean;
+  isDnsFailure?: boolean;
+  isConnectionError?: boolean;
+  transport?: string;
+  serverState?: string;
 }
 
 export type NativeDevRequestFn = (
@@ -1281,17 +1364,27 @@ function extractGatewayClusterMeta(parsed: unknown): GatewayHealthClusterMeta | 
   };
 }
 
-async function probeEndpointHealth(baseUrl: string, apiKey: string): Promise<ServerHealthProbe> {
+async function probeEndpointHealth(
+  baseUrl: string,
+  apiKey: string,
+  role: 'primary' | 'backup' = 'primary'
+): Promise<ServerHealthProbe & { errorCode?: NetworkErrorCode; serverState?: 'sleeping' | 'awake' | 'unknown' }> {
   const clean = cleanBackendUrl(baseUrl);
   const isNative = Capacitor.isNativePlatform();
   if (!clean && isNative) {
-    return { configured: false, ok: false, latencyMs: 0, error: 'Not configured' };
+    return { configured: false, ok: false, latencyMs: 0, error: 'Not configured', errorCode: 'CONFIG_MISSING', serverState: 'unknown' };
   }
   const targetUrl = clean ? `${clean}/health` : '/api/health';
+  const endpointPath = clean ? '/health' : '/api/health';
+  const transport = getActiveTransportHint();
   const start = performance.now();
+  const controller = new AbortController();
+  let timedOut = false;
+  const timeoutId = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, 15000);
   try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 15000);
     const headers: Record<string, string> = {};
     if (apiKey) {
       headers['x-api-key'] = apiKey;
@@ -1326,6 +1419,20 @@ async function probeEndpointHealth(baseUrl: string, apiKey: string): Promise<Ser
           }
         }
       } catch {}
+      recordClientNetworkDiagnostic({
+        serverRole: role,
+        baseUrl: clean,
+        endpoint: endpointPath,
+        method: 'GET',
+        transport,
+        ttfbMs: latencyMs,
+        totalDurationMs: latencyMs,
+        status: res.status,
+        retryCount: 0,
+        failoverUsed: false,
+        errorCategory: 'ok',
+        serverState: 'awake',
+      });
       return {
         configured: true,
         ok: true,
@@ -1333,24 +1440,88 @@ async function probeEndpointHealth(baseUrl: string, apiKey: string): Promise<Ser
         adminKeyConfigured,
         gatewayAdminMounted,
         gateway: gatewayMeta,
+        serverState: 'awake',
       };
     }
-    return { configured: true, ok: false, latencyMs, error: `HTTP ${res.status}` };
-  } catch (err: any) {
-    const latencyMs = Math.round(performance.now() - start);
+    const errorCode = classifyHttpStatus(res.status);
+    const serverState: 'sleeping' | 'awake' = errorCode === 'SERVER_SLEEPING' ? 'sleeping' : 'awake';
+    recordClientNetworkDiagnostic({
+      serverRole: role,
+      baseUrl: clean,
+      endpoint: endpointPath,
+      method: 'GET',
+      transport,
+      ttfbMs: latencyMs,
+      totalDurationMs: latencyMs,
+      status: res.status,
+      retryCount: 0,
+      failoverUsed: false,
+      errorCategory: errorCode,
+      serverState,
+    });
     return {
       configured: true,
       ok: false,
       latencyMs,
-      error: err?.name === 'AbortError' ? 'Timeout' : (err?.message || 'Offline'),
+      error: errorCode === 'SERVER_SLEEPING' ? `Server starting up (HTTP ${res.status})` : `HTTP ${res.status}`,
+      errorCode,
+      serverState,
+    };
+  } catch (err: any) {
+    clearTimeout(timeoutId);
+    const latencyMs = Math.round(performance.now() - start);
+    const code = classifyRawError(err, {
+      wasTimeout: timedOut,
+      phase: 'connect',
+      isOffline: isBrowserOffline(),
+    });
+    const serverState: 'sleeping' | 'unknown' = shouldWakeCode(code) ? 'sleeping' : 'unknown';
+    recordClientNetworkDiagnostic({
+      serverRole: role,
+      baseUrl: clean,
+      endpoint: endpointPath,
+      method: 'GET',
+      transport,
+      totalDurationMs: latencyMs,
+      status: null,
+      retryCount: 0,
+      failoverUsed: false,
+      errorCategory: code,
+      serverState,
+    });
+    const label =
+      code === 'OFFLINE'
+        ? 'No internet'
+        : code === 'DNS_FAILURE'
+        ? 'DNS lookup failed'
+        : code === 'CONNECT_TIMEOUT' || code === 'READ_TIMEOUT'
+        ? 'Timeout'
+        : 'Offline';
+    return {
+      configured: true,
+      ok: false,
+      latencyMs,
+      error: label,
+      errorCode: code,
+      serverState,
     };
   }
+}
+
+export interface ServerHealthCheckResult {
+  ok: boolean;
+  latencyMs: number;
+  error?: string;
+  serverRole?: 'primary' | 'backup';
+  errorCode?: NetworkErrorCode;
+  serverState?: 'sleeping' | 'awake' | 'unknown';
+  transport?: string;
 }
 
 export async function checkServerHealth(
   settings: AppSettings,
   options?: { nativeDevRequestFn?: NativeDevRequestFn }
-): Promise<{ ok: boolean; latencyMs: number; error?: string; serverRole?: 'primary' | 'backup' }> {
+): Promise<ServerHealthCheckResult> {
   const shouldUseNative = Boolean(options?.nativeDevRequestFn) || Capacitor.isNativePlatform();
   if (shouldUseNative) {
     const nativeFn: NativeDevRequestFn =
@@ -1367,34 +1538,71 @@ export async function checkServerHealth(
         latencyMs: 0,
         error: 'Download service is not configured yet',
         serverRole: nativeRes.serverRole || 'primary',
+        errorCode: 'CONFIG_MISSING',
+        serverState: 'unknown',
       };
     }
     if (!nativeRes.ok || nativeRes.status === null) {
+      const code: NetworkErrorCode = nativeRes.isOffline
+        ? 'OFFLINE'
+        : nativeRes.errorCategory && nativeRes.errorCategory !== 'UNKNOWN'
+        ? (nativeRes.errorCategory as NetworkErrorCode)
+        : nativeRes.isTimeout
+        ? 'CONNECT_TIMEOUT'
+        : 'CONNECTION_RESET';
       return {
         ok: false,
         latencyMs: nativeRes.elapsedMs,
-        error: nativeRes.isTimeout ? 'Timeout' : 'Offline',
+        error: code === 'OFFLINE' ? 'No internet' : nativeRes.isTimeout ? 'Timeout' : 'Offline',
         serverRole: nativeRes.serverRole,
+        errorCode: code,
+        serverState: shouldWakeCode(code) ? 'sleeping' : 'unknown',
+        transport: nativeRes.transport,
       };
     }
     if (nativeRes.status >= 200 && nativeRes.status < 300) {
-      return { ok: true, latencyMs: nativeRes.elapsedMs, serverRole: nativeRes.serverRole };
+      return {
+        ok: true,
+        latencyMs: nativeRes.elapsedMs,
+        serverRole: nativeRes.serverRole,
+        serverState: 'awake',
+        transport: nativeRes.transport,
+      };
     }
+    const code = classifyHttpStatus(nativeRes.status);
     return {
       ok: false,
       latencyMs: nativeRes.elapsedMs,
       error: `HTTP ${nativeRes.status}`,
       serverRole: nativeRes.serverRole,
+      errorCode: code,
+      serverState: code === 'SERVER_SLEEPING' ? 'sleeping' : 'awake',
+      transport: nativeRes.transport,
     };
   }
 
   const isNative = Capacitor.isNativePlatform();
   const target = getActiveServerTarget(settings);
   if (isNative && !target.baseUrl) {
-    return { ok: false, latencyMs: 0, error: 'Download service is not configured yet', serverRole: target.role };
+    return {
+      ok: false,
+      latencyMs: 0,
+      error: 'Download service is not configured yet',
+      serverRole: target.role,
+      errorCode: 'CONFIG_MISSING',
+      serverState: 'unknown',
+    };
   }
-  const res = await probeEndpointHealth(target.baseUrl, target.apiKey);
-  return { ok: res.ok, latencyMs: res.latencyMs, error: res.error, serverRole: target.role };
+  const res = await probeEndpointHealth(target.baseUrl, target.apiKey, target.role);
+  return {
+    ok: res.ok,
+    latencyMs: res.latencyMs,
+    error: res.error,
+    serverRole: target.role,
+    errorCode: res.errorCode,
+    serverState: res.serverState,
+    transport: getActiveTransportHint(),
+  };
 }
 
 async function probeNativeRoleHealth(
@@ -1416,7 +1624,7 @@ async function probeNativeRoleHealth(
       configured: true,
       ok: false,
       latencyMs: res.elapsedMs,
-      error: res.isTimeout ? 'Timeout' : 'Offline',
+      error: res.isOffline ? 'No internet' : res.isDnsFailure ? 'DNS lookup failed' : res.isTimeout ? 'Timeout' : 'Offline',
     };
   }
   if (res.status >= 200 && res.status < 300) {
@@ -1474,7 +1682,7 @@ export async function testBothServers(
           ? probeNativeRoleHealth('primary', nativeFn)
           : Promise.resolve({ configured: false, ok: false, latencyMs: 0, error: 'Not configured' }))
       : primaryUrl || !isNative
-      ? probeEndpointHealth(primaryUrl, primaryKey)
+      ? probeEndpointHealth(primaryUrl, primaryKey, 'primary')
       : Promise.resolve({ configured: false, ok: false, latencyMs: 0, error: 'Not configured' });
 
   const backupPromise: Promise<ServerHealthProbe> =
@@ -1483,7 +1691,7 @@ export async function testBothServers(
           ? probeNativeRoleHealth('backup', nativeFn)
           : Promise.resolve({ configured: false, ok: false, latencyMs: 0, error: 'Not configured' }))
       : backupUrl
-      ? probeEndpointHealth(backupUrl, backupKey)
+      ? probeEndpointHealth(backupUrl, backupKey, 'backup')
       : Promise.resolve({ configured: false, ok: false, latencyMs: 0, error: 'Not configured' });
 
   const [primary, backup] = await Promise.all([primaryPromise, backupPromise]);
@@ -1509,129 +1717,563 @@ export async function testBothServers(
   return { primary, backup, activeServer: nextActive };
 }
 
+export interface WakeUpServerOptions {
+  maxAttempts?: number;
+  maxDurationMs?: number;
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+  signal?: AbortSignal;
+  onStatus?: (status: WakeUpStatus) => void;
+  healthCheckFn?: (settings: AppSettings) => Promise<ServerHealthCheckResult>;
+}
+
 export async function wakeUpServerUntilReady(
   settings: AppSettings,
-  onAttempt?: (count: number) => void
+  onAttempt?: (count: number) => void,
+  options?: WakeUpServerOptions
 ): Promise<boolean> {
   const isNative = Capacitor.isNativePlatform();
-  if (isNative && !getEffectivePrimaryUrl(settings) && !cleanBackendUrl(settings.backupBackendUrl || '')) {
+  if (
+    isNative &&
+    !getEffectivePrimaryUrl(settings) &&
+    !cleanBackendUrl(settings.backupBackendUrl || '')
+  ) {
+    options?.onStatus?.({
+      phase: 'failed',
+      attempt: 0,
+      maxAttempts: 0,
+      elapsedMs: 0,
+      message: 'Download service is not configured yet.',
+      errorCode: 'CONFIG_MISSING',
+    });
     return false;
   }
 
-  const maxAttempts = 24;
+  const maxAttempts = options?.maxAttempts ?? 24;
+  const maxDurationMs = options?.maxDurationMs ?? 120_000;
+  const baseDelayMs = options?.baseDelayMs ?? 1500;
+  const maxDelayMs = options?.maxDelayMs ?? 8000;
+  const signal = options?.signal;
+  const healthFn = options?.healthCheckFn ?? ((s) => checkServerHealth(s));
+  const startedAt = Date.now();
   let attempts = 0;
 
   while (attempts < maxAttempts) {
+    if (signal?.aborted) {
+      options?.onStatus?.({
+        phase: 'cancelled',
+        attempt: attempts,
+        maxAttempts,
+        elapsedMs: Date.now() - startedAt,
+        message: formatWakeStatusMessage('cancelled'),
+        errorCode: 'CANCELLED',
+      });
+      return false;
+    }
+
+    const elapsedMs = Date.now() - startedAt;
+    if (attempts > 0 && elapsedMs >= maxDurationMs) {
+      break;
+    }
+
     attempts++;
-    if (onAttempt) onAttempt(attempts);
-    const health = await checkServerHealth(settings);
+    onAttempt?.(attempts);
+
+    const phase: WakePhase =
+      attempts === 1 ? 'connecting' : attempts <= 3 ? 'waking' : 'waiting';
+    options?.onStatus?.({
+      phase,
+      attempt: attempts,
+      maxAttempts,
+      elapsedMs: Date.now() - startedAt,
+      message: formatWakeStatusMessage(phase, attempts, maxAttempts),
+    });
+
+    const health = await healthFn(settings);
+
+    if (signal?.aborted) {
+      options?.onStatus?.({
+        phase: 'cancelled',
+        attempt: attempts,
+        maxAttempts,
+        elapsedMs: Date.now() - startedAt,
+        message: formatWakeStatusMessage('cancelled'),
+        errorCode: 'CANCELLED',
+      });
+      return false;
+    }
+
     if (health.ok) {
+      options?.onStatus?.({
+        phase: 'established',
+        attempt: attempts,
+        maxAttempts,
+        elapsedMs: Date.now() - startedAt,
+        message: formatWakeStatusMessage('established'),
+        serverRole: health.serverRole,
+      });
       return true;
     }
-    await new Promise((r) => setTimeout(r, 2500));
+
+    // Stop immediately if the device explicitly has no internet connection
+    if (health.errorCode === 'OFFLINE') {
+      options?.onStatus?.({
+        phase: 'failed',
+        attempt: attempts,
+        maxAttempts,
+        elapsedMs: Date.now() - startedAt,
+        message: 'No internet connection.',
+        serverRole: health.serverRole,
+        errorCode: 'OFFLINE',
+      });
+      return false;
+    }
+
+    const remainingMs = maxDurationMs - (Date.now() - startedAt);
+    if (attempts >= maxAttempts || remainingMs <= 0) {
+      break;
+    }
+
+    const delayMs = Math.min(
+      remainingMs,
+      computeBackoffDelayMs(attempts, { baseMs: baseDelayMs, maxMs: maxDelayMs })
+    );
+    const nextPhase: WakePhase =
+      health.serverState === 'sleeping' ? 'waking' : 'retrying';
+    options?.onStatus?.({
+      phase: nextPhase,
+      attempt: attempts,
+      maxAttempts,
+      elapsedMs: Date.now() - startedAt,
+      message: formatWakeStatusMessage(nextPhase, attempts + 1, maxAttempts),
+      serverRole: health.serverRole,
+      errorCode: health.errorCode,
+    });
+
+    try {
+      await sleepWithAbort(delayMs, signal);
+    } catch {
+      options?.onStatus?.({
+        phase: 'cancelled',
+        attempt: attempts,
+        maxAttempts,
+        elapsedMs: Date.now() - startedAt,
+        message: formatWakeStatusMessage('cancelled'),
+        errorCode: 'CANCELLED',
+      });
+      return false;
+    }
   }
+
+  options?.onStatus?.({
+    phase: 'failed',
+    attempt: attempts,
+    maxAttempts,
+    elapsedMs: Date.now() - startedAt,
+    message: formatWakeStatusMessage('failed'),
+  });
   return false;
 }
 
-export async function fetchVideoInfo(url: string, settings: AppSettings): Promise<VideoInfo> {
+export interface FetchVideoInfoOptions {
+  timeoutMs?: number;
+  connectTimeoutMs?: number;
+  maxRetriesPerServer?: number;
+  maxDurationMs?: number;
+  baseRetryDelayMs?: number;
+  maxRetryDelayMs?: number;
+  signal?: AbortSignal;
+  onStatus?: (message: string) => void;
+  nativeApiRequestFn?: typeof VideoDownloader.nativeApiRequest;
+}
+
+function parseVideoInfoPayload(data: any, normalized: string): VideoInfo {
+  if (data.type === 'photo') {
+    return {
+      type: 'photo',
+      title: data.title || 'TikTok Photos',
+      thumbnail: data.thumbnail || '',
+      duration: 0,
+      uploader: data.uploader || 'Creator',
+      qualities: [],
+      platform: 'tiktok',
+      imageCount: data.imageCount || 0,
+      url: normalized,
+    };
+  }
+
+  let rawPlatform = data.platform || detectPlatform(normalized);
+  if (rawPlatform === 'video') rawPlatform = 'other';
+
+  return {
+    type: 'video',
+    title: data.title || 'Untitled Video',
+    thumbnail: data.thumbnail || '',
+    duration: data.duration || 0,
+    uploader: data.uploader || 'Creator',
+    qualities: data.qualities && data.qualities.length > 0 ? data.qualities : ['best', 'audio'],
+    platform: rawPlatform,
+    id: data.id,
+    url: normalized,
+    filesize: typeof data.filesize === 'number' ? data.filesize : undefined,
+    filesize_approx: typeof data.filesize_approx === 'number' ? data.filesize_approx : undefined,
+  };
+}
+
+export async function fetchVideoInfo(
+  url: string,
+  settings: AppSettings,
+  options?: FetchVideoInfoOptions
+): Promise<VideoInfo> {
   const isNative = Capacitor.isNativePlatform();
   const candidates = buildCandidateServers(settings);
 
-  if (isNative && candidates.length === 0) {
-    throw new Error('Download service is not configured on this device.');
+  if (isNative && candidates.length === 0 && !options?.nativeApiRequestFn) {
+    throw new OmniDropNetworkError('Download service is not configured on this device.', {
+      code: 'CONFIG_MISSING',
+      retryable: false,
+      shouldWakeServer: false,
+      shouldFailover: false,
+    });
   }
 
   const normalized = normalizeUrl(url);
-  const targetsToTry = candidates.length > 0 ? candidates : [{ role: 'primary' as const, baseUrl: '', apiKey: (settings.apiKey || '').trim() }];
+  const timeoutMs = options?.timeoutMs ?? 35000;
+  const connectTimeoutMs = options?.connectTimeoutMs ?? 20000;
+  const maxRetriesPerServer = options?.maxRetriesPerServer ?? 2;
+  const maxDurationMs = options?.maxDurationMs ?? 90_000;
+  const baseRetryDelayMs = options?.baseRetryDelayMs ?? 1200;
+  const maxRetryDelayMs = options?.maxRetryDelayMs ?? 4500;
+  const signal = options?.signal;
+  const operationStart = Date.now();
+  const transport = getActiveTransportHint();
 
-  let lastError: Error | null = null;
+  // Route through shared Kotlin HTTP layer on Android native
+  if (isNative || options?.nativeApiRequestFn) {
+    const nativeApiFn =
+      options?.nativeApiRequestFn ?? ((opts) => VideoDownloader.nativeApiRequest(opts));
+    const nativeRes = await nativeApiFn({
+      endpoint: '/info',
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: normalized }),
+      connectTimeoutMs,
+      readTimeoutMs: timeoutMs,
+      allowFailover: settings.autoSwitchToBackup ?? true,
+    });
+
+    if (nativeRes.missingConfig) {
+      throw new OmniDropNetworkError('Download service is not configured on this device.', {
+        code: 'CONFIG_MISSING',
+        retryable: false,
+        shouldWakeServer: false,
+        shouldFailover: false,
+      });
+    }
+
+    if (nativeRes.status !== null && nativeRes.status >= 200 && nativeRes.status < 300) {
+      const { parsed } = parseJsonBodySafely(nativeRes.body || '{}');
+      if (parsed && typeof parsed === 'object') {
+        setStickyActiveServer(nativeRes.serverRole);
+        return parseVideoInfoPayload(parsed, normalized);
+      }
+    }
+
+    if (nativeRes.status !== null && nativeRes.status > 0) {
+      const code = classifyHttpStatus(nativeRes.status);
+      const { parsed } = parseJsonBodySafely(nativeRes.body || '');
+      let errorMsg = (parsed as any)?.detail || (parsed as any)?.error || nativeRes.friendlyError || `Server returned ${nativeRes.status}`;
+      if (!(parsed as any)?.detail && !(parsed as any)?.error) {
+        if (nativeRes.status === 404) errorMsg = 'Video not found or was deleted.';
+        else if (nativeRes.status === 403) errorMsg = 'Video is private or restricted.';
+        else if (code === 'SERVER_SLEEPING') errorMsg = `Server returned ${nativeRes.status} (starting up)`;
+      }
+      throw new OmniDropNetworkError(errorMsg, {
+        code,
+        status: nativeRes.status,
+        serverRole: nativeRes.serverRole,
+        endpoint: '/info',
+        transport: nativeRes.transport || transport,
+        connectDurationMs: nativeRes.connectDurationMs,
+        ttfbMs: nativeRes.ttfbMs,
+        totalDurationMs: nativeRes.elapsedMs,
+        failoverUsed: Boolean(nativeRes.failoverUsed),
+        serverState: code === 'SERVER_SLEEPING' ? 'sleeping' : 'awake',
+      });
+    }
+
+    const code: NetworkErrorCode = nativeRes.isOffline
+      ? 'OFFLINE'
+      : nativeRes.isDnsFailure
+      ? 'DNS_FAILURE'
+      : nativeRes.errorCategory && nativeRes.errorCategory !== 'UNKNOWN'
+      ? (nativeRes.errorCategory as NetworkErrorCode)
+      : nativeRes.isConnectTimeout
+      ? 'CONNECT_TIMEOUT'
+      : nativeRes.isTimeout
+      ? 'READ_TIMEOUT'
+      : 'CONNECTION_RESET';
+
+    const message =
+      code === 'OFFLINE'
+        ? 'No internet connection.'
+        : code === 'DNS_FAILURE'
+        ? 'Could not resolve server address (DNS failure).'
+        : code === 'CONNECT_TIMEOUT'
+        ? 'Connection to server timed out.'
+        : code === 'READ_TIMEOUT'
+        ? 'Server took too long to inspect the video link.'
+        : nativeRes.friendlyError || 'Could not reach the server.';
+
+    throw new OmniDropNetworkError(message, {
+      code,
+      serverRole: nativeRes.serverRole,
+      endpoint: '/info',
+      transport: nativeRes.transport || transport,
+      connectDurationMs: nativeRes.connectDurationMs,
+      ttfbMs: nativeRes.ttfbMs,
+      totalDurationMs: nativeRes.elapsedMs,
+      failoverUsed: Boolean(nativeRes.failoverUsed),
+      serverState: shouldWakeCode(code) ? 'sleeping' : 'unknown',
+    });
+  }
+
+  const targetsToTry =
+    candidates.length > 0
+      ? candidates
+      : [{ role: 'primary' as const, baseUrl: '', apiKey: (settings.apiKey || '').trim() }];
+
+  let lastError: OmniDropNetworkError | null = null;
 
   for (let i = 0; i < targetsToTry.length; i++) {
     const candidate = targetsToTry[i];
+    const hasNextServer = i < targetsToTry.length - 1;
+    const isFailoverAttempt = i > 0;
+    const endpointPath = candidate.baseUrl ? '/info' : '/api/info';
     const targetUrl = candidate.baseUrl ? `${candidate.baseUrl}/info` : '/api/info';
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (candidate.apiKey) {
       headers['x-api-key'] = candidate.apiKey;
     }
 
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 25000);
+    const totalAttemptsForServer = 1 + Math.max(0, maxRetriesPerServer);
+    for (let attempt = 1; attempt <= totalAttemptsForServer; attempt++) {
+      if (signal?.aborted) {
+        throw new OmniDropNetworkError('Cancelled.', {
+          code: 'CANCELLED',
+          retryable: false,
+          shouldWakeServer: false,
+          shouldFailover: false,
+          serverRole: candidate.role,
+          endpoint: endpointPath,
+        });
+      }
 
-    try {
-      const res = await fetch(targetUrl, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ url: normalized }),
-        signal: controller.signal,
-      });
-      clearTimeout(timeoutId);
+      if (attempt > 1) {
+        options?.onStatus?.(formatWakeStatusMessage('retrying', attempt, totalAttemptsForServer));
+      }
 
-      if (!res.ok) {
-        let errorMsg = `Server returned ${res.status}`;
-        try {
-          const data = await res.json();
-          errorMsg = data.detail || data.error || errorMsg;
-        } catch {
-          if (res.status === 404) errorMsg = 'Video not found or was deleted.';
-          else if (res.status === 403) errorMsg = 'Video is private or restricted.';
-          else if (res.status === 502 || res.status === 503 || res.status === 504) errorMsg = `Server returned ${res.status} (starting up)`;
+      const attemptStart = Date.now();
+      const controller = new AbortController();
+      let timedOut = false;
+      let externalAborted = false;
+
+      const onExternalAbort = () => {
+        externalAborted = true;
+        controller.abort();
+      };
+      signal?.addEventListener('abort', onExternalAbort, { once: true });
+      const timeoutId = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, timeoutMs);
+
+      try {
+        const res = await fetch(targetUrl, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ url: normalized }),
+          signal: controller.signal,
+        });
+        clearTimeout(timeoutId);
+        signal?.removeEventListener('abort', onExternalAbort);
+        const elapsedMs = Date.now() - attemptStart;
+
+        if (!res.ok) {
+          let errorMsg = `Server returned ${res.status}`;
+          try {
+            const data = await res.json();
+            errorMsg = data.detail || data.error || errorMsg;
+          } catch {
+            if (res.status === 404) errorMsg = 'Video not found or was deleted.';
+            else if (res.status === 403) errorMsg = 'Video is private or restricted.';
+            else if (res.status === 502 || res.status === 503 || res.status === 504) {
+              errorMsg = `Server returned ${res.status} (starting up)`;
+            }
+          }
+
+          const code = classifyHttpStatus(res.status);
+          const serverState: 'sleeping' | 'awake' = code === 'SERVER_SLEEPING' ? 'sleeping' : 'awake';
+          recordClientNetworkDiagnostic({
+            serverRole: candidate.role,
+            baseUrl: candidate.baseUrl,
+            endpoint: endpointPath,
+            method: 'POST',
+            transport,
+            ttfbMs: elapsedMs,
+            totalDurationMs: elapsedMs,
+            status: res.status,
+            retryCount: attempt - 1,
+            failoverUsed: isFailoverAttempt,
+            errorCategory: code,
+            serverState,
+          });
+
+          const netErr = new OmniDropNetworkError(errorMsg, {
+            code,
+            status: res.status,
+            serverRole: candidate.role,
+            endpoint: endpointPath,
+            transport,
+            ttfbMs: elapsedMs,
+            totalDurationMs: elapsedMs,
+            retryCount: attempt - 1,
+            failoverUsed: isFailoverAttempt,
+            serverState,
+          });
+          lastError = netErr;
+
+          // Never retry 4xx client errors
+          if (code === 'HTTP_CLIENT_ERROR') {
+            throw netErr;
+          }
+
+          const remainingMs = maxDurationMs - (Date.now() - operationStart);
+          if (attempt < totalAttemptsForServer && remainingMs > 0) {
+            const delayMs = Math.min(
+              remainingMs,
+              computeBackoffDelayMs(attempt, { baseMs: baseRetryDelayMs, maxMs: maxRetryDelayMs })
+            );
+            options?.onStatus?.(formatWakeStatusMessage('waking', attempt, totalAttemptsForServer));
+            await sleepWithAbort(delayMs, signal);
+            continue;
+          }
+
+          if (hasNextServer && netErr.shouldFailover) {
+            options?.onStatus?.('Switching to backup server.');
+            break;
+          }
+          throw netErr;
         }
-        const canFailoverStatus = res.status >= 500 && i < targetsToTry.length - 1;
-        if (canFailoverStatus) {
-          lastError = new Error(errorMsg);
+
+        const data = await res.json();
+        const totalElapsed = Date.now() - attemptStart;
+        setStickyActiveServer(candidate.role);
+        recordClientNetworkDiagnostic({
+          serverRole: candidate.role,
+          baseUrl: candidate.baseUrl,
+          endpoint: endpointPath,
+          method: 'POST',
+          transport,
+          ttfbMs: elapsedMs,
+          totalDurationMs: totalElapsed,
+          status: res.status,
+          retryCount: attempt - 1,
+          failoverUsed: isFailoverAttempt,
+          errorCategory: 'ok',
+          serverState: 'awake',
+        });
+        return parseVideoInfoPayload(data, normalized);
+      } catch (err: any) {
+        clearTimeout(timeoutId);
+        signal?.removeEventListener('abort', onExternalAbort);
+
+        if (err instanceof OmniDropNetworkError) {
+          throw err;
+        }
+
+        const elapsedMs = Date.now() - attemptStart;
+        const code = classifyRawError(err, {
+          wasExternalAbort: externalAborted || Boolean(signal?.aborted),
+          wasTimeout: timedOut,
+          phase: 'read',
+          isOffline: isBrowserOffline(),
+        });
+        const serverState: 'sleeping' | 'unknown' = shouldWakeCode(code) ? 'sleeping' : 'unknown';
+
+        recordClientNetworkDiagnostic({
+          serverRole: candidate.role,
+          baseUrl: candidate.baseUrl,
+          endpoint: endpointPath,
+          method: 'POST',
+          transport,
+          totalDurationMs: elapsedMs,
+          status: null,
+          retryCount: attempt - 1,
+          failoverUsed: isFailoverAttempt,
+          errorCategory: code,
+          serverState,
+        });
+
+        const msg =
+          code === 'CANCELLED'
+            ? 'Cancelled.'
+            : code === 'OFFLINE'
+            ? 'No internet connection.'
+            : code === 'DNS_FAILURE'
+            ? 'Could not resolve server address (DNS failure).'
+            : code === 'CONNECT_TIMEOUT'
+            ? 'Connection to server timed out.'
+            : code === 'READ_TIMEOUT'
+            ? 'Server took too long to inspect the video link.'
+            : code === 'SSL_ERROR'
+            ? 'Secure connection failed (TLS/SSL).'
+            : err?.message || 'Connection error while inspecting link.';
+
+        const netErr = new OmniDropNetworkError(msg, {
+          code,
+          serverRole: candidate.role,
+          endpoint: endpointPath,
+          transport,
+          totalDurationMs: elapsedMs,
+          retryCount: attempt - 1,
+          failoverUsed: isFailoverAttempt,
+          serverState,
+          cause: err,
+        });
+        lastError = netErr;
+
+        if (code === 'CANCELLED' || code === 'OFFLINE' || code === 'SSL_ERROR') {
+          throw netErr;
+        }
+
+        // Fail over immediately on DNS/connection-refused when a backup exists
+        if (hasNextServer && (code === 'DNS_FAILURE' || code === 'CONNECT_TIMEOUT' || code === 'CONNECTION_RESET')) {
+          options?.onStatus?.('Switching to backup server.');
+          break;
+        }
+
+        const remainingMs = maxDurationMs - (Date.now() - operationStart);
+        if (isRetryableCode(code) && attempt < totalAttemptsForServer && remainingMs > 0) {
+          const delayMs = Math.min(
+            remainingMs,
+            computeBackoffDelayMs(attempt, { baseMs: baseRetryDelayMs, maxMs: maxRetryDelayMs })
+          );
+          await sleepWithAbort(delayMs, signal);
           continue;
         }
-        throw new Error(errorMsg);
-      }
 
-      const data = await res.json();
-      setStickyActiveServer(candidate.role);
+        if (hasNextServer && netErr.shouldFailover) {
+          options?.onStatus?.('Switching to backup server.');
+          break;
+        }
 
-      if (data.type === 'photo') {
-        return {
-          type: 'photo',
-          title: data.title || 'TikTok Photos',
-          thumbnail: data.thumbnail || '',
-          duration: 0,
-          uploader: data.uploader || 'Creator',
-          qualities: [],
-          platform: 'tiktok',
-          imageCount: data.imageCount || 0,
-          url: normalized,
-        };
+        throw netErr;
       }
-
-      let rawPlatform = data.platform || detectPlatform(normalized);
-      if (rawPlatform === 'video') rawPlatform = 'other';
-
-      return {
-        type: 'video',
-        title: data.title || 'Untitled Video',
-        thumbnail: data.thumbnail || '',
-        duration: data.duration || 0,
-        uploader: data.uploader || 'Creator',
-        qualities: data.qualities && data.qualities.length > 0 ? data.qualities : ['best', 'audio'],
-        platform: rawPlatform,
-        id: data.id,
-        url: normalized,
-        filesize: typeof data.filesize === 'number' ? data.filesize : undefined,
-        filesize_approx: typeof data.filesize_approx === 'number' ? data.filesize_approx : undefined,
-      };
-    } catch (err: any) {
-      clearTimeout(timeoutId);
-      const isTimeoutOrNet = err?.name === 'AbortError' || err instanceof TypeError || /network|fetch|failed to fetch|timeout/i.test(err?.message || '');
-      if (isTimeoutOrNet && i < targetsToTry.length - 1) {
-        lastError = new Error(err?.name === 'AbortError' ? 'Timed out inspecting video link' : (err?.message || 'Connection error'));
-        continue;
-      }
-      if (err?.name === 'AbortError') {
-        throw new Error('Server took too long to inspect the video link.');
-      }
-      throw err;
     }
   }
 
-  throw lastError || new Error('Failed to extract video details.');
+  throw lastError || new OmniDropNetworkError('Failed to extract video details.', { code: 'UNKNOWN' });
 }
 
 export function resolveEffectiveQuality(
@@ -1673,26 +2315,72 @@ export function formatDownloadFileName(
   return `${cleanTitle} [${platClean}]${ext}`;
 }
 
+export interface LastDownloadAttribution {
+  workerId?: WorkerId;
+  workerName?: string;
+  gatewayId?: string;
+  requestId?: string;
+  durationMs?: number;
+}
+let lastDownloadAttribution: LastDownloadAttribution | null = null;
+export function getLastDownloadAttribution(): LastDownloadAttribution | null {
+  return lastDownloadAttribution;
+}
+
+export interface DownloadVideoFileOptions {
+  cachedVideoInfo?: VideoInfo | null;
+  signal?: AbortSignal;
+  maxAttempts?: number;
+  maxDurationMs?: number;
+  requestTimeoutMs?: number;
+  baseRetryDelayMs?: number;
+  maxRetryDelayMs?: number;
+  stallThresholdMs?: number;
+}
+
 export async function downloadVideoFile(
   url: string,
   quality: string,
   title: string,
   settings: AppSettings,
-  onProgress?: (percent: number, statusText: string, speedMb?: number) => void
+  onProgress?: (percent: number, statusText: string, speedMb?: number) => void,
+  options?: DownloadVideoFileOptions
 ): Promise<string> {
   const isNative = Capacitor.isNativePlatform();
   const normalized = normalizeUrl(url);
+  const signal = options?.signal;
+  const cachedInfo = options?.cachedVideoInfo ?? null;
+  const transport = getActiveTransportHint();
 
-  // 1. Native Capacitor platform: Stream straight to gallery via MediaStore Kotlin plugin (with native failover)
+  // 1. Native Capacitor platform: Stream straight to storage via MediaStore Kotlin plugin (with native failover)
   if (isNative) {
     const primaryUrl = getEffectivePrimaryUrl(settings);
     const backupUrl = cleanBackendUrl(settings.backupBackendUrl || '');
     if (!primaryUrl && !backupUrl) {
-      throw new Error('Download service is not configured on this device.');
+      throw new OmniDropNetworkError('Download service is not configured on this device.', {
+        code: 'CONFIG_MISSING',
+        retryable: false,
+        shouldWakeServer: false,
+        shouldFailover: false,
+      });
     }
 
     let progressHandle: any = null;
+    const onAbort = () => {
+      VideoDownloader.cancelDownload({ url: normalized }).catch(() => {});
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
     try {
+      if (signal?.aborted) {
+        throw new OmniDropNetworkError('Download cancelled.', {
+          code: 'CANCELLED',
+          retryable: false,
+          shouldWakeServer: false,
+          shouldFailover: false,
+        });
+      }
+
       if (onProgress) {
         progressHandle = await VideoDownloader.addListener('onDownloadProgress', (data) => {
           onProgress(data.percent, data.statusText, data.speedMb);
@@ -1709,29 +2397,76 @@ export async function downloadVideoFile(
         backupBackendUrl: backupUrl,
         backupApiKey: (settings.backupApiKey || '').trim(),
         autoSwitchToBackup: settings.autoSwitchToBackup ?? true,
+        skipInfoPrefetch: Boolean(cachedInfo),
+        cachedPlatform: cachedInfo?.platform || '',
+        cachedUploader: cachedInfo?.uploader || '',
+        cachedThumbnail: cachedInfo?.thumbnail || '',
+        cachedQualities: cachedInfo?.qualities || [],
+        cachedDuration: cachedInfo?.duration || 0,
       });
 
       if (res?.usedServer) {
         setStickyActiveServer(res.usedServer);
       }
 
-      if (onProgress) onProgress(100, 'Saved to phone gallery!');
+      recordClientNetworkDiagnostic({
+        serverRole: res?.usedServer || 'primary',
+        baseUrl: res?.usedServer === 'backup' ? backupUrl : primaryUrl,
+        endpoint: '/download',
+        method: 'POST',
+        transport,
+        totalDurationMs: res?.durationMs ?? 0,
+        status: 200,
+        retryCount: 0,
+        failoverUsed: Boolean(res?.failoverUsed),
+        errorCategory: 'ok',
+        serverState: 'awake',
+      });
+
+      if (onProgress) onProgress(100, 'Saved to phone gallery!', 0);
       return res.fileName;
+    } catch (err: any) {
+      if (signal?.aborted) {
+        throw new OmniDropNetworkError('Download cancelled.', {
+          code: 'CANCELLED',
+          retryable: false,
+          shouldWakeServer: false,
+          shouldFailover: false,
+        });
+      }
+      if (err instanceof OmniDropNetworkError) {
+        throw err;
+      }
+      const code = classifyRawError(err, { isOffline: isBrowserOffline() });
+      throw new OmniDropNetworkError(err?.message || 'Download failed.', {
+        code,
+        transport,
+        serverState: shouldWakeCode(code) ? 'sleeping' : 'unknown',
+        cause: err,
+      });
     } finally {
+      signal?.removeEventListener('abort', onAbort);
       if (progressHandle && typeof progressHandle.remove === 'function') {
         progressHandle.remove();
       }
     }
   }
 
-  // 2. Web / PWA platform: Failover + wake-up retries + streaming download
+  // 2. Web / PWA platform: Failover + jittered wake-up retries + stream-safe download
   const candidates = buildCandidateServers(settings);
   const targetsToTry =
     candidates.length > 0
       ? candidates
       : [{ role: 'primary' as const, baseUrl: '', apiKey: (settings.apiKey || '').trim() }];
 
-  let lastError: Error | null = null;
+  let lastError: OmniDropNetworkError | null = null;
+  const maxAttempts = options?.maxAttempts ?? 6;
+  const maxDurationMs = options?.maxDurationMs ?? 300_000;
+  const requestTimeoutMs = options?.requestTimeoutMs ?? 180_000;
+  const baseRetryDelayMs = options?.baseRetryDelayMs ?? 1800;
+  const maxRetryDelayMs = options?.maxRetryDelayMs ?? 9000;
+  const stallThresholdMs = options?.stallThresholdMs ?? 4000;
+  const operationStart = Date.now();
 
   const jobIdempotencyKey =
     typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
@@ -1741,6 +2476,8 @@ export async function downloadVideoFile(
   for (let sIdx = 0; sIdx < targetsToTry.length; sIdx++) {
     const candidate = targetsToTry[sIdx];
     const hasNextServer = sIdx < targetsToTry.length - 1;
+    const isFailoverAttempt = sIdx > 0;
+    const endpointPath = candidate.baseUrl ? '/download' : '/api/download';
     const targetUrl = candidate.baseUrl ? `${candidate.baseUrl}/download` : '/api/download';
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -1750,20 +2487,43 @@ export async function downloadVideoFile(
       headers['x-api-key'] = candidate.apiKey;
     }
 
-    const maxAttempts = 6;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (signal?.aborted) {
+        throw new OmniDropNetworkError('Download cancelled.', {
+          code: 'CANCELLED',
+          retryable: false,
+          shouldWakeServer: false,
+          shouldFailover: false,
+          serverRole: candidate.role,
+          endpoint: endpointPath,
+        });
+      }
+
       if (onProgress) {
         const label = candidate.role === 'backup' ? '[BACKUP] ' : '';
         onProgress(
           15,
           attempt === 1
-            ? `${label}CONNECTING...`
-            : `${label}SERVER IS WAKING UP... attempt ${attempt}/${maxAttempts}`
+            ? `${label}Connecting to server.`
+            : `${label}Server is waking up. (${attempt}/${maxAttempts})`
         );
       }
 
+      const attemptStart = Date.now();
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 180000);
+      let timedOut = false;
+      let externalAborted = false;
+      let streamStarted = false;
+
+      const onExternalAbort = () => {
+        externalAborted = true;
+        controller.abort();
+      };
+      signal?.addEventListener('abort', onExternalAbort, { once: true });
+      const timeoutId = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, requestTimeoutMs);
 
       try {
         const res = await fetch(targetUrl, {
@@ -1773,8 +2533,10 @@ export async function downloadVideoFile(
           signal: controller.signal,
         });
         clearTimeout(timeoutId);
+        const headerElapsedMs = Date.now() - attemptStart;
 
         if (!res.ok) {
+          signal?.removeEventListener('abort', onExternalAbort);
           let detailMsg = `Server returned ${res.status}`;
           try {
             const data = await res.json();
@@ -1782,28 +2544,89 @@ export async function downloadVideoFile(
             else if (data.error) detailMsg = `Server returned ${res.status}: ${data.error}`;
           } catch {}
 
-          if (res.status === 502 || res.status === 503 || res.status === 504) {
-            lastError = new Error(`Server returned ${res.status} (starting up)`);
-            if (attempt < maxAttempts) {
+          const code = classifyHttpStatus(res.status);
+          const serverState: 'sleeping' | 'awake' = code === 'SERVER_SLEEPING' ? 'sleeping' : 'awake';
+          recordClientNetworkDiagnostic({
+            serverRole: candidate.role,
+            baseUrl: candidate.baseUrl,
+            endpoint: endpointPath,
+            method: 'POST',
+            transport,
+            ttfbMs: headerElapsedMs,
+            totalDurationMs: headerElapsedMs,
+            status: res.status,
+            retryCount: attempt - 1,
+            failoverUsed: isFailoverAttempt,
+            errorCategory: code,
+            serverState,
+          });
+
+          if (code === 'SERVER_SLEEPING') {
+            lastError = new OmniDropNetworkError(`Server returned ${res.status} (starting up)`, {
+              code,
+              status: res.status,
+              serverRole: candidate.role,
+              endpoint: endpointPath,
+              transport,
+              ttfbMs: headerElapsedMs,
+              totalDurationMs: headerElapsedMs,
+              retryCount: attempt - 1,
+              failoverUsed: isFailoverAttempt,
+              serverState: 'sleeping',
+            });
+            const remainingMs = maxDurationMs - (Date.now() - operationStart);
+            if (attempt < maxAttempts && remainingMs > 0) {
+              const delayMs = Math.min(
+                remainingMs,
+                computeBackoffDelayMs(attempt, { baseMs: baseRetryDelayMs, maxMs: maxRetryDelayMs })
+              );
               if (onProgress) {
                 onProgress(
                   18,
-                  `${candidate.role === 'backup' ? '[BACKUP] ' : ''}SERVER IS WAKING UP... attempt ${attempt + 1}/${maxAttempts}`
+                  `${candidate.role === 'backup' ? '[BACKUP] ' : ''}Server is waking up. (${attempt + 1}/${maxAttempts})`
                 );
               }
-              await new Promise((r) => setTimeout(r, 5000));
+              await sleepWithAbort(delayMs, signal);
               continue;
             }
-            // Exhausted retries on this server
             break;
           }
 
-          // 400 / 403 / 404 / 500 immediate error
-          throw new Error(detailMsg);
+          // 4xx / 500 immediate error (do not retry blindly)
+          throw new OmniDropNetworkError(detailMsg, {
+            code,
+            status: res.status,
+            retryable: false,
+            shouldWakeServer: false,
+            shouldFailover: false,
+            serverRole: candidate.role,
+            endpoint: endpointPath,
+            transport,
+            ttfbMs: headerElapsedMs,
+            totalDurationMs: headerElapsedMs,
+            retryCount: attempt - 1,
+            failoverUsed: isFailoverAttempt,
+            serverState: 'awake',
+          });
         }
 
         // Success -> mark working server
         setStickyActiveServer(candidate.role);
+
+        const respWorkerId = (res.headers.get('x-omnidrop-worker') || '') as WorkerId | '';
+        const respWorkerName = res.headers.get('x-omnidrop-worker-name') || '';
+        const respGateway =
+          res.headers.get('x-omnidrop-gateway') || (candidate.role === 'primary' ? 'gateway-a' : 'gateway-b');
+        const respRequestId = res.headers.get('x-omnidrop-request-id') || jobIdempotencyKey;
+        const respDuration = res.headers.get('x-omnidrop-duration-ms');
+
+        lastDownloadAttribution = {
+          workerId: respWorkerId || undefined,
+          workerName: respWorkerName || undefined,
+          gatewayId: respGateway || undefined,
+          requestId: respRequestId,
+          durationMs: respDuration ? Number(respDuration) : undefined,
+        };
 
         const contentType = res.headers.get('content-type') || '';
         const isZip = contentType.includes('application/zip');
@@ -1815,40 +2638,52 @@ export async function downloadVideoFile(
           serverFileName = filenameMatch[1].trim();
         }
 
-        if (onProgress) onProgress(50, isZip ? 'DOWNLOADING... photos archive' : 'DOWNLOADING...');
+        if (onProgress) onProgress(50, isZip ? 'Downloading photos archive...' : 'Downloading...', 0);
 
         const contentLength = res.headers.get('content-length');
         const totalBytes = contentLength ? parseInt(contentLength, 10) : 0;
 
         let blob: Blob;
-        if (res.body && totalBytes > 0 && typeof ReadableStream !== 'undefined') {
+        if (res.body && typeof res.body.getReader === 'function') {
           const reader = res.body.getReader();
           let receivedBytes = 0;
-          let lastSampleTime = performance.now();
-          let lastSampleBytes = 0;
-          let currentSpeedMb = 0;
+          const speedTracker = new MovingWindowSpeedTracker(3000);
           const chunks: Uint8Array[] = [];
 
           while (true) {
+            if (signal?.aborted) {
+              try {
+                await reader.cancel();
+              } catch {}
+              throw new OmniDropNetworkError('Download cancelled.', {
+                code: 'CANCELLED',
+                retryable: false,
+                shouldWakeServer: false,
+                shouldFailover: false,
+                serverRole: candidate.role,
+                endpoint: endpointPath,
+              });
+            }
             const { done, value } = await reader.read();
             if (done) break;
-            if (value) {
+            if (value && value.length > 0) {
+              streamStarted = true;
               chunks.push(value);
               receivedBytes += value.length;
-              const now = performance.now();
-              const dtSec = (now - lastSampleTime) / 1000;
-              if (dtSec >= 0.25) {
-                const deltaBytes = receivedBytes - lastSampleBytes;
-                currentSpeedMb = deltaBytes / (1024 * 1024) / dtSec;
-                lastSampleTime = now;
-                lastSampleBytes = receivedBytes;
-              }
-              const pct = Math.min(95, Math.round(50 + (receivedBytes / totalBytes) * 45));
+              const nowMs = Date.now();
+              speedTracker.record(receivedBytes, nowMs);
+              const currentSpeedMb = speedTracker.getSpeedMbps(nowMs);
+              const stalled = speedTracker.isStalled(nowMs, stallThresholdMs);
+              const pct =
+                totalBytes > 0
+                  ? Math.min(95, Math.round(50 + (receivedBytes / totalBytes) * 45))
+                  : 75;
               if (onProgress) {
+                const mbText = (receivedBytes / (1024 * 1024)).toFixed(1);
                 onProgress(
                   pct,
-                  `DOWNLOADING... ${(receivedBytes / (1024 * 1024)).toFixed(1)} MB`,
-                  currentSpeedMb
+                  stalled ? `Waiting for data... ${mbText} MB` : `Downloading... ${mbText} MB`,
+                  stalled ? 0 : currentSpeedMb
                 );
               }
             }
@@ -1857,16 +2692,46 @@ export async function downloadVideoFile(
             type: isZip ? 'application/zip' : quality === 'audio' ? 'audio/mpeg' : 'video/mp4',
           });
         } else {
+          streamStarted = true;
           blob = await res.blob();
         }
 
-        if (onProgress) onProgress(98, 'Saving file to device...');
+        signal?.removeEventListener('abort', onExternalAbort);
+
+        if (!blob || blob.size <= 0) {
+          throw new OmniDropNetworkError('Downloaded file was empty.', {
+            code: 'STREAM_INTERRUPTED',
+            retryable: false,
+            shouldWakeServer: false,
+            shouldFailover: false,
+            serverRole: candidate.role,
+            endpoint: endpointPath,
+          });
+        }
+
+        recordClientNetworkDiagnostic({
+          serverRole: candidate.role,
+          baseUrl: candidate.baseUrl,
+          endpoint: endpointPath,
+          method: 'POST',
+          transport,
+          ttfbMs: headerElapsedMs,
+          totalDurationMs: Date.now() - attemptStart,
+          status: res.status,
+          retryCount: attempt - 1,
+          failoverUsed: isFailoverAttempt,
+          errorCategory: 'ok',
+          serverState: 'awake',
+        });
+
+        if (onProgress) onProgress(98, 'Saving file to device...', 0);
 
         const ext = quality === 'audio' ? '.mp3' : '.mp4';
         const inferredPlatform = detectPlatform(normalized);
         let fileName: string;
         if (isZip) {
-          const sanitizedTitle = title.replace(/[^a-zA-Z0-9_\- ]/g, '_').trim().substring(0, 60) || 'TikTok_photos';
+          const sanitizedTitle =
+            title.replace(/[^a-zA-Z0-9_\- ]/g, '_').trim().substring(0, 60) || 'TikTok_photos';
           fileName = serverFileName || `${sanitizedTitle} [TikTok photos].zip`;
         } else if (settings.fileNameStyle && settings.fileNameStyle !== 'title_platform') {
           fileName = formatDownloadFileName(title, inferredPlatform, ext, settings.fileNameStyle);
@@ -1874,52 +2739,138 @@ export async function downloadVideoFile(
           fileName = formatDownloadFileName(title, inferredPlatform, ext, 'title_platform');
         }
 
-        const blobUrl = window.URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = blobUrl;
-        a.download = fileName;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
+        if (typeof document !== 'undefined' && typeof window !== 'undefined' && window.URL?.createObjectURL) {
+          const blobUrl = window.URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = blobUrl;
+          a.download = fileName;
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          setTimeout(() => {
+            window.URL.revokeObjectURL(blobUrl);
+          }, 60000);
+        }
 
-        setTimeout(() => {
-          window.URL.revokeObjectURL(blobUrl);
-        }, 60000);
-
-        if (onProgress) onProgress(100, isZip ? 'Photos ZIP saved!' : 'Saved successfully!');
+        if (onProgress) onProgress(100, isZip ? 'Photos ZIP saved!' : 'Saved successfully!', 0);
         return fileName;
       } catch (err: any) {
         clearTimeout(timeoutId);
-        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-          throw new Error('No internet');
-        }
-        const isAbortTimeout = err?.name === 'AbortError';
-        const isImmediateConnectionOrDns = err instanceof TypeError;
+        signal?.removeEventListener('abort', onExternalAbort);
 
-        if (isImmediateConnectionOrDns) {
-          lastError = new Error(err?.message || 'Connection failed');
-          if (hasNextServer) {
-            if (onProgress) onProgress(20, 'Primary unreachable — switching to BACKUP...');
-            break; // Immediate switch to backup on DNS / connection error
-          }
-          if (attempt < maxAttempts) {
-            await new Promise((r) => setTimeout(r, 5000));
-            continue;
-          }
+        if (err instanceof OmniDropNetworkError) {
+          throw err;
+        }
+
+        const elapsedMs = Date.now() - attemptStart;
+        const code = classifyRawError(err, {
+          wasExternalAbort: externalAborted || Boolean(signal?.aborted),
+          wasTimeout: timedOut,
+          phase: streamStarted ? 'stream' : 'connect',
+          isOffline: isBrowserOffline(),
+        });
+
+        recordClientNetworkDiagnostic({
+          serverRole: candidate.role,
+          baseUrl: candidate.baseUrl,
+          endpoint: endpointPath,
+          method: 'POST',
+          transport,
+          totalDurationMs: elapsedMs,
+          status: null,
+          retryCount: attempt - 1,
+          failoverUsed: isFailoverAttempt,
+          errorCategory: code,
+          serverState: shouldWakeCode(code) ? 'sleeping' : 'unknown',
+        });
+
+        if (code === 'CANCELLED') {
+          throw new OmniDropNetworkError('Download cancelled.', {
+            code: 'CANCELLED',
+            retryable: false,
+            shouldWakeServer: false,
+            shouldFailover: false,
+            serverRole: candidate.role,
+            endpoint: endpointPath,
+          });
+        }
+
+        if (code === 'OFFLINE') {
+          throw new OmniDropNetworkError('No internet connection.', {
+            code: 'OFFLINE',
+            retryable: false,
+            shouldWakeServer: false,
+            shouldFailover: false,
+            serverRole: candidate.role,
+            endpoint: endpointPath,
+          });
+        }
+
+        // CRITICAL: Never automatically retry a download once stream bytes have started arriving
+        if (streamStarted || code === 'STREAM_INTERRUPTED') {
+          throw new OmniDropNetworkError(
+            'Download was interrupted while transferring. Please retry.',
+            {
+              code: 'STREAM_INTERRUPTED',
+              retryable: false,
+              shouldWakeServer: false,
+              shouldFailover: false,
+              serverRole: candidate.role,
+              endpoint: endpointPath,
+              totalDurationMs: elapsedMs,
+              retryCount: attempt - 1,
+              failoverUsed: isFailoverAttempt,
+              cause: err,
+            }
+          );
+        }
+
+        const msg =
+          code === 'DNS_FAILURE'
+            ? 'Could not resolve server address (DNS failure).'
+            : code === 'CONNECT_TIMEOUT'
+            ? 'Connection to server timed out.'
+            : code === 'READ_TIMEOUT'
+            ? 'Server took too long to start download.'
+            : code === 'SSL_ERROR'
+            ? 'Secure connection failed (TLS/SSL).'
+            : err?.message || 'Connection failed';
+
+        lastError = new OmniDropNetworkError(msg, {
+          code,
+          serverRole: candidate.role,
+          endpoint: endpointPath,
+          transport,
+          totalDurationMs: elapsedMs,
+          retryCount: attempt - 1,
+          failoverUsed: isFailoverAttempt,
+          serverState: shouldWakeCode(code) ? 'sleeping' : 'unknown',
+          cause: err,
+        });
+
+        if (code === 'SSL_ERROR') {
+          throw lastError;
+        }
+
+        if (hasNextServer && (code === 'DNS_FAILURE' || code === 'CONNECT_TIMEOUT' || code === 'CONNECTION_RESET')) {
+          if (onProgress) onProgress(20, 'Primary unreachable — switching to backup...');
           break;
         }
 
-        if (isAbortTimeout) {
-          lastError = new Error('Timed out after 180s');
-          if (attempt < maxAttempts) {
-            await new Promise((r) => setTimeout(r, 5000));
-            continue;
-          }
-          break;
+        const remainingMs = maxDurationMs - (Date.now() - operationStart);
+        if (isRetryableCode(code) && attempt < maxAttempts && remainingMs > 0) {
+          const delayMs = Math.min(
+            remainingMs,
+            computeBackoffDelayMs(attempt, { baseMs: baseRetryDelayMs, maxMs: maxRetryDelayMs })
+          );
+          await sleepWithAbort(delayMs, signal);
+          continue;
         }
 
-        // Immediate HTTP 4xx/500 error thrown above
-        throw err;
+        if (hasNextServer && lastError.shouldFailover) {
+          break;
+        }
+        throw lastError;
       }
     }
 
@@ -1928,7 +2879,7 @@ export async function downloadVideoFile(
     }
   }
 
-  throw lastError || new Error('Download failed.');
+  throw lastError || new OmniDropNetworkError('Download failed.', { code: 'UNKNOWN' });
 }
 
 export function getSpeedTestHistory(): SpeedTestResult[] {
@@ -2372,6 +3323,7 @@ export async function saveGatewayWorkerConfig(
     enabled?: boolean;
     priority?: number;
     maxConcurrentRequests?: number;
+    backendType?: BackendType;
   },
   options: GatewayAdminClientOptions = {}
 ): Promise<{
@@ -2484,6 +3436,41 @@ export async function syncGatewayConfigBundle(
   };
 }
 
+export async function exportGatewayConfigBundle(
+  settings: AppSettings,
+  options: GatewayAdminClientOptions = {}
+): Promise<string> {
+  const { response } = await executeGatewayAdminRequest(
+    '/config-bundle',
+    { method: 'GET' },
+    settings,
+    options
+  );
+  const exported = await parseGatewayJsonOrThrow<{ bundle: string }>(response);
+  if (!exported.bundle) {
+    throw new Error('Gateway did not return an encrypted configuration bundle.');
+  }
+  return exported.bundle;
+}
+
+export async function importGatewayConfigBundle(
+  settings: AppSettings,
+  bundle: string,
+  options: GatewayAdminClientOptions = {}
+): Promise<{ synced: boolean; activeGatewayRole: 'primary' | 'backup' }> {
+  const { response, activeGatewayRole } = await executeGatewayAdminRequest(
+    '/config-bundle',
+    {
+      method: 'POST',
+      body: JSON.stringify({ bundle, checkNow: true }),
+    },
+    settings,
+    options
+  );
+  const payload = await parseGatewayJsonOrThrow<{ synced: boolean }>(response);
+  return { synced: Boolean(payload.synced), activeGatewayRole };
+}
+
 export async function fetchGatewayAdminKeyStatus(
   settings: AppSettings,
   options: GatewayAdminClientOptions = {}
@@ -2543,6 +3530,166 @@ export async function revokePreviousGatewayAdminKey(
   const payload = await parseGatewayJsonOrThrow<{ revoked: boolean; status: GatewayAdminKeyStatus }>(
     response
   );
+  return { ...payload, activeGatewayRole };
+}
+
+export async function fetchGatewayLogs(
+  settings: AppSettings,
+  query?: {
+    serverId?: string;
+    eventType?: string;
+    level?: string;
+    search?: string;
+    page?: number;
+    limit?: number;
+  },
+  options: GatewayAdminClientOptions = {}
+): Promise<{
+  logs: ServerLogItem[];
+  total: number;
+  page: number;
+  limit: number;
+  totalPages: number;
+  activeGatewayRole: 'primary' | 'backup';
+}> {
+  const params = new URLSearchParams();
+  if (query?.serverId) params.set('serverId', query.serverId);
+  if (query?.eventType) params.set('eventType', query.eventType);
+  if (query?.level) params.set('level', query.level);
+  if (query?.search) params.set('search', query.search);
+  if (query?.page) params.set('page', String(query.page));
+  if (query?.limit) params.set('limit', String(query.limit));
+
+  const queryStr = params.toString() ? `?${params.toString()}` : '';
+  const { response, activeGatewayRole } = await executeGatewayAdminRequest(
+    `/logs${queryStr}`,
+    { method: 'GET' },
+    settings,
+    options
+  );
+  const payload = await parseGatewayJsonOrThrow<{
+    logs: ServerLogItem[];
+    total: number;
+    page: number;
+    limit: number;
+    totalPages: number;
+  }>(response);
+  return { ...payload, activeGatewayRole };
+}
+
+export async function fetchDownloadAttributions(
+  settings: AppSettings,
+  query?: {
+    workerId?: string;
+    gatewayId?: string;
+    mediaType?: string;
+    status?: string;
+    search?: string;
+    page?: number;
+    limit?: number;
+  },
+  options: GatewayAdminClientOptions = {}
+): Promise<{
+  records: DownloadAttributionItem[];
+  total: number;
+  page: number;
+  limit: number;
+  totalPages: number;
+  activeGatewayRole: 'primary' | 'backup';
+}> {
+  const params = new URLSearchParams();
+  if (query?.workerId) params.set('workerId', query.workerId);
+  if (query?.gatewayId) params.set('gatewayId', query.gatewayId);
+  if (query?.mediaType) params.set('mediaType', query.mediaType);
+  if (query?.status) params.set('status', query.status);
+  if (query?.search) params.set('search', query.search);
+  if (query?.page) params.set('page', String(query.page));
+  if (query?.limit) params.set('limit', String(query.limit));
+
+  const queryStr = params.toString() ? `?${params.toString()}` : '';
+  const { response, activeGatewayRole } = await executeGatewayAdminRequest(
+    `/attribution${queryStr}`,
+    { method: 'GET' },
+    settings,
+    options
+  );
+  const payload = await parseGatewayJsonOrThrow<{
+    records: DownloadAttributionItem[];
+    total: number;
+    page: number;
+    limit: number;
+    totalPages: number;
+  }>(response);
+  return { ...payload, activeGatewayRole };
+}
+
+export async function startSingleWorkerTestingMode(
+  settings: AppSettings,
+  workerId: WorkerId,
+  options: GatewayAdminClientOptions = {}
+): Promise<{
+  ok: boolean;
+  testingMode: TestingModeInfo;
+  summary: GatewaySummaryData;
+  activeGatewayRole: 'primary' | 'backup';
+}> {
+  const { response, activeGatewayRole } = await executeGatewayAdminRequest(
+    '/testing-mode/start',
+    { method: 'POST', body: JSON.stringify({ workerId }) },
+    settings,
+    options
+  );
+  const payload = await parseGatewayJsonOrThrow<{
+    ok: boolean;
+    testingMode: TestingModeInfo;
+    summary: GatewaySummaryData;
+  }>(response);
+  return { ...payload, activeGatewayRole };
+}
+
+export async function stopSingleWorkerTestingMode(
+  settings: AppSettings,
+  options: GatewayAdminClientOptions = {}
+): Promise<{
+  ok: boolean;
+  testingMode: TestingModeInfo;
+  summary: GatewaySummaryData;
+  activeGatewayRole: 'primary' | 'backup';
+}> {
+  const { response, activeGatewayRole } = await executeGatewayAdminRequest(
+    '/testing-mode/stop',
+    { method: 'POST', body: '{}' },
+    settings,
+    options
+  );
+  const payload = await parseGatewayJsonOrThrow<{
+    ok: boolean;
+    testingMode: TestingModeInfo;
+    summary: GatewaySummaryData;
+  }>(response);
+  return { ...payload, activeGatewayRole };
+}
+
+export async function bulkToggleWorkers(
+  settings: AppSettings,
+  enabled: boolean,
+  options: GatewayAdminClientOptions = {}
+): Promise<{
+  servers: GatewayWorkerView[];
+  summary: GatewaySummaryData;
+  activeGatewayRole: 'primary' | 'backup';
+}> {
+  const path = enabled ? '/workers/bulk-enable' : '/workers/bulk-disable';
+  const { response, activeGatewayRole } = await executeGatewayAdminRequest(
+    path,
+    { method: 'POST', body: '{}' },
+    settings,
+    options
+  );
+  const payload = await parseGatewayJsonOrThrow<{
+    servers: GatewayWorkerView[];
+    summary: GatewaySummaryData;
+  }>(response);
   return { ...payload, activeGatewayRole };
 }
 
